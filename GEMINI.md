@@ -10,7 +10,7 @@
 
 ### 2.1 Allowed & Adaptive Gemini Live Model Routing
 - **Priority 1 — Primary Fast Voice Model:** `gemini-3.8-live` (plus any newer stable `gemini-*-live` discovered via `models.list()`).
-- **Priority 2 — Complex Reasoning Escalation Model:** `gemini-3.8-live-extended-thinking`.
+- **Priority 2 — Complex Reasoning Escalation Model:** `gemini-3.8-live-extended-thinking` (MUST include `types.ThinkingConfig(thinking_level=types.ThinkingLevel.HIGH)` on `LiveConnectConfig`; omitting `thinking_level` triggers WebSocket `1007` rejection).
 - **Priority 3 — Dynamic Verified Live Fallback:** When Priority 1 & 2 return `404`/`403`/`429` on the active API key, `AdaptiveModelRouter` dynamically selects the highest-ranked `bidiGenerateContent`-capable Gemini model enabled for that key.
 - **Priority 4 — Zero-Error Offline Fallback:** Local `Ollama` model (auto-detected from running local daemon) + local STT/TTS when all cloud keys/models are unavailable.
 - **HARD BAN (Zero Tolerance):** Never reference or instantiate deprecated or non-Live model IDs in runtime code, configs, or defaults:
@@ -45,6 +45,8 @@
 - `pydantic >= 2.0` with `ConfigDict(strict=True, extra="forbid")` for all MCP schemas, tool parameters, and security policy payloads.
 - `asyncio`-first: **never** block the event loop with synchronous I/O, `time.sleep()`, synchronous HTTP (`requests`), or blocking Win32/COM/audio calls (offload blocking OS/COM/FFI calls via `asyncio.to_thread` or dedicated worker threads).
 - Structured JSON logging via `structlog` everywhere; never `print()` in library/daemon code.
+- Never call full Gen-2 `gc.collect()` inside hot per-call Win32/WASAPI/UIA COM scopes (`com_thread_scope()`); explicitly `del` COM interfaces and call at most `gc.collect(0)` before `CoUninitialize()` so stdio roundtrips remain `< 30 ms`.
+- PowerShell 5.1 launchers (`*.ps1`) MUST quote path arguments containing spaces before passing `-ArgumentList` strings to `Start-Process` and must merge session `PATH` cleanly without clobbering existing `.env` overrides.
 
 ### 3.2 Kotlin (Android Companion Spoke)
 - Idiomatic Kotlin with Coroutines (`SupervisorJob`, `Dispatchers.IO`, structured cancellation).
@@ -68,6 +70,8 @@
 
 ## 5. Verification & Gate Commands
 
+- **Zero Suppressions & Live-First Gate Rule:** Never disable or weaken `ruff`, `mypy`, `bandit`, `semgrep`, or `gitleaks` rules or substitute mocks when live hardware, browser UI, or scanners can run cleanly. Always stop temporary Hub/tray listeners after verification so port `8765` has zero orphan processes.
+
 Every Phase 2/3 change MUST pass these checks before claiming completion:
 
 ```powershell
@@ -75,17 +79,19 @@ Every Phase 2/3 change MUST pass these checks before claiming completion:
 uv run pytest -v
 
 # 2. Strict Type Checking
-uv run mypy --strict shared-contracts/shared_contracts security-policy/security_policy audio-pipeline/audio_pipeline core-hub/core_hub workers/workers mcp-adapters/windows/omni_mcp_windows mcp-adapters/macos/omni_mcp_macos mcp-adapters/linux/omni_mcp_linux
+uv run mypy --strict shared-contracts/shared_contracts security-policy/security_policy audio-pipeline/audio_pipeline core-hub/core_hub workers/workers mcp-adapters/windows/omni_mcp_windows mcp-adapters/macos/omni_mcp_macos mcp-adapters/linux/omni_mcp_linux scripts/tray_app.py scripts/health_check.py scripts/benchmark_latency.py scripts/check_zero_stubs.py
 
 # 3. Linting & Formatting
 uv run ruff check .
 
 # 4. Zero-Stub Audit
-uv run python scripts/check_zero_stubs.py
+uv run python scripts/check_zero_stubs.py --strict-dirs
 
-# 5. Security Scanners (run when installed in environment / CI)
-semgrep --config auto --error .
-gitleaks detect --no-git --source .
-trivy fs --severity HIGH,CRITICAL .
-promptfoo eval -c tests/redteam/promptfooconfig.yaml
+# 5. Security Scanners & Red-Team (run when installed in environment / CI)
+uvx semgrep scan --config auto --error --exclude .venv --exclude models --exclude data --exclude logs --exclude certs .
+gitleaks detect --source . --redact --no-banner
+gitleaks detect --no-git --source core-hub --redact --no-banner
+uv run --no-sync bandit -r shared-contracts security-policy audio-pipeline core-hub workers mcp-adapters scripts -ll
+trivy fs . --severity HIGH,CRITICAL --skip-dirs .venv
+$env:PROMPTFOO_DISABLE_TELEMETRY="1"; $env:PROMPTFOO_PYTHON=(Join-Path $PWD ".venv\Scripts\python.exe"); npx -y promptfoo@latest eval -c tests/redteam/promptfooconfig.yaml --no-progress-bar
 ```
