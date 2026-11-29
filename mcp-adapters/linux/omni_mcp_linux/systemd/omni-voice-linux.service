@@ -1,0 +1,31 @@
+[Unit]
+Description=OMNI-VOICE Linux Native MCP Spoke Daemon
+Documentation=https://github.com/omni-voice/omni-voice
+After=graphical-session.target pipewire.service dbus.service
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env uv run --no-sync python -m omni_mcp_linux.server
+Restart=on-failure
+RestartSec=3
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Environment=PYTHONUNBUFFERED=1
+
+# Sandboxing & privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-workers"
+version = "1.0.0"
+description = "Async FocusGuard, NotificationTriageWorker, and SQLite-cached NewsBriefingWorker for OMNI-VOICE"
+requires-python = ">=3.11"
+dependencies = [
+    "aiosqlite>=0.20.0",
+    "defusedxml>=0.7.1",
+    "feedparser>=6.0.11",
+    "httpx>=0.28.0",
+    "psutil>=6.1.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "structlog>=24.4.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["workers"]

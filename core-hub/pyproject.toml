@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-core-hub"
+version = "1.0.0"
+description = "FastAPI Core Hub, google-genai Live Client, MCP Router, Offline Circuit Breaker, and Orchestrator for OMNI-VOICE"
+requires-python = ">=3.11"
+dependencies = [
+    "aiosqlite>=0.20.0",
+    "fastapi>=0.115.0",
+    "google-genai>=1.0.0",
+    "httpx>=0.28.0",
+    "httpx2>=2.16.0",
+    "mcp>=2.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "python-dotenv>=1.0.1",
+    "structlog>=24.4.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["core_hub"]

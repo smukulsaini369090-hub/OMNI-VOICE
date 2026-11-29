@@ -1,0 +1,250 @@
+"""Unit tests for Phase 4 deployment scripts, .env.example, and PowerShell task script."""
+
+from __future__ import annotations
+
+import importlib
+import ipaddress
+import json
+import re
+import shutil
+import subprocess  # noqa: S404
+import sys
+from pathlib import Path
+
+import pytest
+from core_hub.config import HubSettings
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import load_pem_private_key, pkcs12
+from cryptography.x509.oid import ExtendedKeyUsageOID
+from dotenv import dotenv_values
+from shared_contracts.security_types import ALLOWED_LIVE_MODELS, BANNED_LIVE_MODELS
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
+    re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+)
+
+
+def test_generate_dev_certs_imports_without_workspace_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mod = importlib.import_module("scripts.generate_dev_certs")
+    importlib.reload(mod)
+    assert not (tmp_path / "certs").exists()
+
+
+def test_generate_dev_certs_creates_valid_ca_and_server_chain(tmp_path: Path) -> None:
+    from scripts.generate_dev_certs import generate_dev_certs
+
+    out_dir = tmp_path / "dev-certs"
+    bundle = generate_dev_certs(
+        out_dir=out_dir,
+        san_ips=["100.64.10.25"],
+        san_dns=["hub.tailnet.ts.net"],
+        include_android_client=False,
+    )
+
+    assert bundle.out_dir == out_dir
+    assert bundle.ca_cert_path.is_file()
+    assert bundle.ca_key_path.is_file()
+    assert bundle.server_cert_path.is_file()
+    assert bundle.server_key_path.is_file()
+    assert bundle.client_cert_path is None
+    assert bundle.client_key_path is None
+    assert bundle.client_p12_path is None
+
+    ca_cert = x509.load_pem_x509_certificate(bundle.ca_cert_path.read_bytes())
+    server_cert = x509.load_pem_x509_certificate(bundle.server_cert_path.read_bytes())
+    ca_key = load_pem_private_key(bundle.ca_key_path.read_bytes(), password=None)
+    server_key = load_pem_private_key(bundle.server_key_path.read_bytes(), password=None)
+
+    assert isinstance(ca_key, ec.EllipticCurvePrivateKey)
+    assert isinstance(ca_key.curve, ec.SECP256R1)
+    assert isinstance(server_key, ec.EllipticCurvePrivateKey)
+    assert isinstance(server_key.curve, ec.SECP256R1)
+
+    ca_pub = ca_cert.public_key()
+    server_pub = server_cert.public_key()
+    assert isinstance(ca_pub, ec.EllipticCurvePublicKey)
+    assert isinstance(server_pub, ec.EllipticCurvePublicKey)
+    assert ca_pub.public_numbers() == ca_key.public_key().public_numbers()
+    assert server_pub.public_numbers() == server_key.public_key().public_numbers()
+
+    ca_bc = ca_cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+    server_bc = server_cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+    assert ca_bc.ca is True
+    assert server_bc.ca is False
+
+    eku = server_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    assert ExtendedKeyUsageOID.SERVER_AUTH in eku
+
+    san = server_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    dns_names = san.get_values_for_type(x509.DNSName)
+    ip_addrs = san.get_values_for_type(x509.IPAddress)
+    assert "localhost" in dns_names
+    assert "hub.tailnet.ts.net" in dns_names
+    assert ipaddress.IPv4Address("127.0.0.1") in ip_addrs
+    assert ipaddress.IPv4Address("100.64.10.25") in ip_addrs
+
+    server_cert.verify_directly_issued_by(ca_cert)
+    sig_hash = server_cert.signature_hash_algorithm
+    assert sig_hash is not None
+    ca_pub.verify(server_cert.signature, server_cert.tbs_certificate_bytes, ec.ECDSA(sig_hash))
+
+
+def test_generate_dev_certs_cli_and_android_client_pkcs12(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.generate_dev_certs import main
+
+    out_dir = tmp_path / "android-certs"
+    p12_pass = "dev-test-bundle-pass"
+    exit_code = main(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--san-ip",
+            "100.100.1.5",
+            "--san-dns",
+            "omni-hub.local",
+            "--android-client",
+            "--p12-password",
+            p12_pass,
+            "--valid-days",
+            "90",
+        ]
+    )
+    assert exit_code == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert Path(payload["outDir"]) == out_dir
+
+    ca_cert = x509.load_pem_x509_certificate(Path(payload["caCert"]).read_bytes())
+    client_cert = x509.load_pem_x509_certificate(Path(payload["clientCert"]).read_bytes())
+    client_key = load_pem_private_key(Path(payload["clientKey"]).read_bytes(), password=None)
+
+    client_cert.verify_directly_issued_by(ca_cert)
+    eku = client_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    assert ExtendedKeyUsageOID.CLIENT_AUTH in eku
+
+    p12_bytes = Path(payload["clientP12"]).read_bytes()
+    loaded_key, loaded_cert, loaded_cas = pkcs12.load_key_and_certificates(
+        p12_bytes,
+        p12_pass.encode("utf-8"),
+    )
+    assert isinstance(loaded_key, ec.EllipticCurvePrivateKey)
+    assert isinstance(client_key, ec.EllipticCurvePrivateKey)
+    assert (
+        loaded_key.public_key().public_numbers()
+        == client_key.public_key().public_numbers()
+    )
+    assert loaded_cert == client_cert
+    assert ca_cert in loaded_cas
+
+
+def test_generate_dev_certs_rejects_invalid_inputs(tmp_path: Path) -> None:
+    from scripts.generate_dev_certs import generate_dev_certs
+
+    with pytest.raises(ValueError, match="IP"):
+        generate_dev_certs(out_dir=tmp_path, san_ips=["not-an-ip"])
+
+    with pytest.raises(ValueError, match="DNS"):
+        generate_dev_certs(out_dir=tmp_path, san_dns=["   "])
+
+    with pytest.raises(ValueError, match="valid_days"):
+        generate_dev_certs(out_dir=tmp_path, valid_days=0)
+
+
+def test_env_example_parses_cleanly_with_allowed_models_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_example = REPO_ROOT / ".env.example"
+    assert env_example.is_file(), ".env.example must exist at repository root"
+
+    raw_text = env_example.read_text(encoding="utf-8")
+    for banned in BANNED_LIVE_MODELS:
+        assert banned not in raw_text, f"Banned model {banned!r} found in .env.example"
+    for pattern in _SECRET_PATTERNS:
+        assert not pattern.search(raw_text), f"Secret-like literal matched {pattern.pattern}"
+
+    parsed = dotenv_values(env_example)
+    expected_keys = {
+        "GEMINI_API_KEY",
+        "GEMINI_FAST_MODEL",
+        "GEMINI_THINKING_MODEL",
+        "LOCAL_ONLY_MODE",
+        "OMNI_RTT_THRESHOLD_MS",
+        "OMNI_RTT_CONSECUTIVE_SAMPLES",
+        "OMNI_SQLITE_DB_PATH",
+        "OMNI_AUDIT_LOG_PATH",
+        "OMNI_MCP_BEARER_TOKEN",
+        "OMNI_EPHEMERAL_TOKEN_TTL_S",
+        "OMNI_PRIVACY_BLOCKED_PROCESSES",
+        "OMNI_PRIVACY_BLOCKED_TITLE_REGEX",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_MODEL",
+        "WHISPER_MODEL_SIZE",
+        "PIPER_MODEL_PATH",
+    }
+    assert expected_keys.issubset(parsed.keys())
+    assert parsed["GEMINI_FAST_MODEL"] == ALLOWED_LIVE_MODELS[0]
+    assert parsed["GEMINI_THINKING_MODEL"] == ALLOWED_LIVE_MODELS[1]
+
+    for key, val in parsed.items():
+        if val is not None:
+            monkeypatch.setenv(key, val)
+
+    settings = HubSettings.from_env()
+    assert settings.primary_model == "gemini-3.8-live"
+    assert settings.escalation_model == "gemini-3.8-live-extended-thinking"
+    assert settings.local_only_mode is False
+
+
+def test_install_windows_task_ps1_parses_cleanly_with_powershell_parser() -> None:
+    ps1_path = REPO_ROOT / "scripts" / "install_windows_task.ps1"
+    assert ps1_path.is_file(), "scripts/install_windows_task.ps1 must exist"
+
+    script_text = ps1_path.read_text(encoding="utf-8")
+    for required_param in ("$Uninstall", "$TaskName", "$RepoRoot", "$PythonExe"):
+        assert required_param in script_text
+    assert "-ErrorAction Stop" in script_text
+    assert "-EncodedCommand" not in script_text
+    assert "Invoke-Expression" not in script_text
+    for pattern in _SECRET_PATTERNS:
+        assert not pattern.search(script_text)
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps_exe is None:
+        pytest.skip("PowerShell executable not installed on host")
+
+    parse_cmd = (
+        "$errors = $null; $tokens = $null; "
+        f"$content = [System.IO.File]::ReadAllText('{ps1_path.as_posix()}'); "
+        "[void][System.Management.Automation.Language.Parser]::ParseInput("
+        "$content, [ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { "
+        "$errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 "
+        "}"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [ps_exe, "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"PowerShell syntax parse failed: {proc.stderr}\n{proc.stdout}"

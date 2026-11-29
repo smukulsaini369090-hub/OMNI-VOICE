@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-mcp-linux"
+version = "1.0.0"
+description = "Linux native MCP stdio spoke implementing all 14 OMNI-VOICE universal OS tools"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.6.0",
+    "mss>=10.0.0",
+    "pillow>=11.0.0",
+    "psutil>=6.1.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "structlog>=24.4.0",
+    "dbus-next>=0.2.3; sys_platform == 'linux'",
+]
+
+[project.scripts]
+omni-mcp-linux = "omni_mcp_linux.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["omni_mcp_linux"]

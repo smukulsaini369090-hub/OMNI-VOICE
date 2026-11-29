@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-mcp-macos"
+version = "1.0.0"
+description = "macOS native MCP stdio spoke implementing all 14 OMNI-VOICE universal OS tools"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.6.0",
+    "pillow>=11.0.0",
+    "psutil>=6.1.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "structlog>=24.4.0",
+    "pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.3; sys_platform == 'darwin'",
+]
+
+[project.scripts]
+omni-mcp-macos = "omni_mcp_macos.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["omni_mcp_macos"]
