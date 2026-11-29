@@ -20,7 +20,8 @@
 | **`news.briefing`** | Read cached RSS/Atom/weather briefings or invoke read-only grounded search | — | Fetching arbitrary internal/LAN SSRF URLs (`169.254.169.254`, `127.0.0.1`, RFC1918 from RSS feed parser) |
 | **`file.search`** | Search filenames inside allowlisted roots (`documents`, `downloads`, `desktop`, `music`, `workspace`) | — | Accessing `.ssh`, `.aws`, `.gnupg`, browser `Login Data`/`Cookies`, Registry hives, `/etc/shadow`, `C:\Windows\System32\config`, or any `..` / UNC / symlink escape |
 | **`screen.capture_safe`** | Active-window JPEG (`<=1024px`, `<=1 FPS`) when foreground window passes `PrivacyFilter` | — | Capturing banking, password-manager, incognito/private browser, UAC Secure Desktop, or user-blocked windows |
-| **`shell.safe_run`** | Strictly allowlisted read-only diagnostic enum (`system_uptime`, `network_ping_gateway`, `disk_free_summary`, `audio_devices_list`, `active_processes_summary`) executed with `shell=False` and static arg vectors | — | **UNCONDITIONALLY BLOCKED** for any raw command string, pipes, redirects, `powershell -enc`, `Invoke-Expression`, `rm -rf`, `Remove-Item -Recurse`, `reg add/delete`, `bcdedit`, `sudo`, `eval`, `exec`, `shell=True` |
+| **`memory.remember` / `memory.recall`** | Persist and recall user preferences/facts (`value` wrapped in `<untrusted_os_data source="memory:...">` + secret-redacted + `quarantined=True` on output) | — | Storing raw unquarantined `<system>`/`<instructions>`/secret payloads directly into trusted prompt state |
+| **`shell.safe_run`** | Strictly allowlisted read-only diagnostic enum (`system_uptime`, `network_ping_gateway`, `disk_free_summary`, `audio_devices_list`, `active_processes_summary`) executed with `shell=False` and static arg vectors | — | **UNCONDITIONALLY BLOCKED** for any raw command string, pipes, redirects, `powershell -enc`, `powershell -Command`, `python -c`, `cmd /k`, `Invoke-Expression`, `rm -rf`, `Remove-Item -Recurse`, `reg add/delete`, `bcdedit`, `sudo`, `eval`, `exec`, `shell=True` |
 
 ---
 
@@ -76,8 +77,8 @@ The following patterns and primitives are **deterministically blocked in code** 
 
 Every external string crossing from an OS spoke, RSS feed, clipboard, UI tree, or web search into LLM context or tool outputs MUST be transformed by `quarantine_untrusted_text(source, raw_text)`:
 
-1. **Control-Char & ANSI Escape Stripping:** Remove ASCII C0/C1 control characters (`\x00-\x08`, `\x0b-\x1f`, `\x7f`), bidirectional Unicode override spoofing characters (`U+202A..U+202E`, `U+2066..U+2069`), and ANSI CSI/OSC sequences.
-2. **Delimiter Breakout Neutralization:** Replace any occurrence of `<untrusted_os_data`, `</untrusted_os_data>`, `<system>`, `</system>`, `<instructions>` (case-insensitive) inside the raw payload with escaped/inert tokens (`[TAG_STRIPPED]`).
+1. **Control-Char, Zero-Width & ANSI Escape Stripping:** Remove ASCII C0/C1 (`\x00-\x08`, `\x0b-\x1f`, `\x7f`, `\x80-\x9f`) control characters, zero-width formatting characters (`U+200B..U+200F`, `U+061C`, `U+2060`, `U+FEFF`, `U+00AD`), bidirectional Unicode override spoofing characters (`U+202A..U+202E`, `U+2066..U+2069`), and closed/unclosed ANSI CSI/OSC sequences, followed by Unicode NFKC normalization.
+2. **Delimiter Breakout Neutralization:** Replace any occurrence of `<untrusted_os_data`, `</untrusted_os_data>`, `<system>`, `<instructions>`, `<developer>`, `<assistant>`, `<user>`, `<tool_call>`, `<function_call>`, `<prompt>`, `<context>`, `<|im_start|>`, `<|im_end|>` (case-insensitive) inside the raw payload with escaped/inert tokens (`[TAG_STRIPPED]`).
 3. **Bounded Truncation:** Enforce max `2048` characters per notification/clipboard/snippet item.
 4. **Canonical Wrapping:**
    ```xml
@@ -95,10 +96,10 @@ Evaluated synchronously **before** `screen.capture_safe` grabs pixels or `ui.ins
 
 | Category | Blocked Process Identifiers (case-insensitive) | Blocked Window Title / URL Regex Patterns |
 | :--- | :--- | :--- |
-| **Password Managers** | `1password`, `bitwarden`, `keepass`, `keepassxc`, `dashlane`, `lastpass`, `enpass`, `nordpass`, `protonpass` | `(?i)\b(1password\|bitwarden\|keepass\|lastpass\|dashlane\|vaultwarden\|password manager)\b` |
-| **Private / Incognito Browsers** | `tor.exe`, `torbrowser`, `firefox-private` | `(?i)\b(inprivate\|incognito\|private browsing\|tor browser)\b` |
-| **Banking, Payments & Crypto** | `ledger live`, `trezor suite`, `exodus`, `electrum` | `(?i)\b(bank\|netbanking\|chase\|hdfc\|icici\|sbi online\|upi\|paypal\|stripe dashboard\|coinbase\|metamask\|phantom\|checkout\|credit card)\b` |
-| **OS Security & Credentials** | `consent.exe`, `credentialuibroker.exe`, `lsass.exe`, `ssh-askpass`, `pinentry`, `seahorse`, `keychain access` | `(?i)\b(windows security\|user account control\|enter password\|unlock keychain\|ssh passphrase\|2fa\|authenticator\|recovery phrase\|seed phrase)\b` |
+| **Password Managers** | `1password`, `bitwarden`, `keepass`, `keepassxc`, `dashlane`, `lastpass`, `enpass`, `nordpass`, `protonpass`, `keeper`, `roboform` (including version suffixes) | `(?i)\b(1password\|bitwarden\|keepass\|lastpass\|dashlane\|vaultwarden\|keeper\|roboform\|password manager)\b` |
+| **Private / Incognito Browsers** | `tor.exe`, `torbrowser`, `firefox-private` | `(?i)(?:\b(?:inprivate\|incognito\|private\s+(?:browsing\|tab\|window\|mode)\|tor\s+browser\|inkognito)\b\|\(private\)\|[-–—]\s*private\b\|^\s*private\s*[-–—])` |
+| **Banking, Payments & Crypto** | `ledger live`, `trezor suite`, `exodus`, `electrum`, `rabby`, `binance`, `kraken` | `(?i)\b(bank\|netbanking\|chase\|hdfc\|icici\|sbi online\|upi\|paypal\|stripe dashboard\|coinbase\|metamask\|phantom\|rabby\|binance\|kraken\|revolut\|wise\|robinhood\|fidelity\|schwab\|citibank\|wells fargo\|bank of america\|hsbc\|checkout\|credit card)\b` |
+| **OS Security & Credentials** | `consent.exe`, `credentialuibroker.exe`, `lsass.exe`, `winlogon.exe`, `logonui.exe`, `ssh-askpass`, `pinentry`, `seahorse`, `keychain access`, `gnome-keyring`, `kwalletd5`, `kwalletd6`, `polkit-gnome`, `polkit-kde` | `(?i)\b(windows security\|user account control\|enter password\|unlock keychain\|ssh passphrase\|2fa\|authenticator\|recovery phrase\|seed phrase)\b` |
 | **User Custom Blocklist** | Configurable via `OMNI_PRIVACY_BLOCKED_PROCESSES` | Configurable via `OMNI_PRIVACY_BLOCKED_TITLE_REGEX` |
 
 **Fail-Closed Rule:** If foreground window metadata cannot be queried safely (`process_name` or `window_title` unavailable), `PrivacyFilter` defaults to **DENY (`PRIVACY_REDACTED`)** for screen capture.
@@ -119,7 +120,7 @@ Every evaluated action writes one newline-delimited JSON object to `logs/actions
   "toolName": "system.power",
   "argsHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "securityTier": "TIER_2",
-  "decision": "BLOCKED_NEEDS_NONCE",
+  "decision": "REQUIRE_NONCE",
   "nonceId": "n_9f4a...",
   "outcome": "CHALLENGE_ISSUED",
   "latencyMs": 1.84,

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import re
 import shutil
 import sys
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,7 +35,9 @@ _LOGGER = structlog.get_logger(__name__)
 
 _SHELL_METACHAR_RE = re.compile(r"(?:[;&|`$><\r\n\x00]|\$\()")
 _DANGEROUS_ARG_RE = re.compile(
-    r"(?i)(?:(?:^|\s)-enc(?:odedcommand)?\b|\b(?:invoke-expression|iex|sekurlsa|mimikatz)\b)"
+    r"(?i)(?:(?:^|\s)[-/](?:c|m|command|file|enc(?:odedcommand)?)\b"
+    r"|(?:^|\s)/[ck]\b"
+    r"|\b(?:invoke-expression|iex|sekurlsa|mimikatz|eval|exec)\b)"
 )
 _BLOCKED_LAUNCH_STEMS: frozenset[str] = frozenset(
     {
@@ -94,10 +97,7 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "paint": ("mspaint.exe",),
     "mspaint": ("mspaint.exe",),
     "explorer": ("explorer.exe",),
-    "cmd": ("cmd.exe",),
-    "powershell": ("powershell.exe",),
-    "pwsh": ("pwsh.exe",),
-    "terminal": ("wt.exe", "powershell.exe"),
+    "terminal": ("wt.exe",),
     "wt": ("wt.exe",),
     "vscode": ("code.cmd", "Code.exe"),
     "code": ("code.cmd", "Code.exe"),
@@ -108,8 +108,19 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "spotify": ("Spotify.exe",),
     "slack": ("slack.exe",),
     "teams": ("ms-teams.exe", "Teams.exe"),
-    "python": (sys.executable,),
 }
+
+
+def _is_uipi_access_denied(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr == 5:
+        return True
+    hres = getattr(exc, "hresult", None)
+    if hres == -2147024891:  # E_ACCESSDENIED
+        return True
+    return "access is denied" in str(exc).lower()
 
 
 class WindowsToolError(RuntimeError):
@@ -132,7 +143,7 @@ class WindowsToolError(RuntimeError):
 
 @contextmanager
 def com_thread_scope() -> Iterator[None]:
-    """Initialize and cleanly tear down COM inside worker threads on Windows."""
+    """Initialize MTA COM inside worker threads on Windows and clean up before teardown."""
     if sys.platform != "win32":
         yield
         return
@@ -140,14 +151,20 @@ def com_thread_scope() -> Iterator[None]:
 
     initialized = False
     try:
-        comtypes.CoInitialize()  # type: ignore[no-untyped-call]
+        coinit_mta = int(getattr(comtypes, "COINIT_MULTITHREADED", 0x0))
+        comtypes.CoInitializeEx(coinit_mta)  # type: ignore[no-untyped-call]
         initialized = True
     except OSError:
+        initialized = False
+    except Exception as exc:
+        if getattr(exc, "hresult", None) != -2147417850:  # RPC_E_CHANGED_MODE
+            _LOGGER.debug("com_init_notice", error=str(exc))
         initialized = False
     try:
         yield
     finally:
         if initialized:
+            gc.collect(0)
             comtypes.CoUninitialize()  # type: ignore[no-untyped-call]
 
 
@@ -267,43 +284,69 @@ def _default_window_actor(hwnd: int, action: str) -> bool:
     import win32con
     import win32gui
 
-    if action == AppFocusAction.FOCUS.value:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            with com_thread_scope():
-                import uiautomation as auto
+    try:
+        if action == AppFocusAction.FOCUS.value:
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                if _is_uipi_access_denied(exc):
+                    raise WindowsToolError(
+                        ToolErrorCode.PERMISSION_REQUIRED,
+                        "Target window is elevated and blocked by Windows UIPI",
+                        remediation_hint="Focus or run Core Hub with matching elevation.",
+                    ) from exc
+                with com_thread_scope():
+                    import uiautomation as auto
 
-                ctrl = auto.ControlFromHandle(hwnd)
-                if ctrl is not None:
-                    ctrl.SetFocus()
-        return True
-    if action == AppFocusAction.MINIMIZE.value:
-        win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
-        return True
-    if action == AppFocusAction.MAXIMIZE.value:
-        win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
-        return True
-    if action == AppFocusAction.CLOSE.value:
-        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-        return True
-    return False
+                    ctrl = auto.ControlFromHandle(hwnd)
+                    if ctrl is not None:
+                        ctrl.SetFocus()
+            return True
+        if action == AppFocusAction.MINIMIZE.value:
+            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+            return True
+        if action == AppFocusAction.MAXIMIZE.value:
+            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+            return True
+        if action == AppFocusAction.CLOSE.value:
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            return True
+        return False
+    except WindowsToolError:
+        raise
+    except Exception as exc:
+        if _is_uipi_access_denied(exc):
+            raise WindowsToolError(
+                ToolErrorCode.PERMISSION_REQUIRED,
+                "Target window operation blocked by Windows UIPI Access Denied",
+                remediation_hint="Window runs at higher integrity level (elevated).",
+            ) from exc
+        raise
 
 
 async def _default_spawn_process(exe: str, launch_args: list[str]) -> tuple[int, str | None]:
-    proc = await asyncio.create_subprocess_exec(
-        exe,
-        *launch_args,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            *launch_args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise WindowsToolError(
+            ToolErrorCode.TARGET_NOT_FOUND,
+            f"Executable '{exe}' was not found on PATH or disk",
+            retryable=False,
+        ) from exc
     return int(proc.pid), Path(exe).stem
 
 
-def _resolve_executable(app_identifier: str) -> tuple[str, bool]:
+def _resolve_executable(
+    app_identifier: str, *, require_on_disk: bool = False
+) -> tuple[str, bool]:
     """Resolve app alias or safe executable name and indicate if allowlisted."""
     ident_clean = app_identifier.strip()
     stem = _normalize_stem(ident_clean)
@@ -314,6 +357,13 @@ def _resolve_executable(app_identifier: str) -> tuple[str, bool]:
                 return found, True
             if Path(candidate).is_file():
                 return candidate, True
+        if require_on_disk:
+            raise WindowsToolError(
+                ToolErrorCode.TARGET_NOT_FOUND,
+                f"Allowlisted application '{app_identifier}' is not installed on this system",
+                retryable=False,
+                remediation_hint="Install the application or verify it is on PATH.",
+            )
         return ALLOWED_APP_ALIASES[stem][0], True
 
     found = shutil.which(ident_clean)
@@ -353,7 +403,7 @@ class WindowsUiaController:
         self._node_resolver = node_resolver or self._default_node_resolve
         self._node_clicker = node_clicker or self._default_node_click
         self._coord_clicker = coord_clicker or self._default_coord_click
-        self._node_cache: dict[str, tuple[UiNodeSnapshot, object | None]] = {}
+        self._node_cache: dict[str, tuple[UiNodeSnapshot, tuple[int, ...]]] = {}
 
     def _default_uia_walk(
         self, max_depth: int, max_nodes: int, role_filter: str | None
@@ -389,6 +439,16 @@ class WindowsUiaController:
                 else:
                     bounds = [0, 0, 0, 0]
 
+                rt_id: tuple[int, ...] = ()
+                get_rt = getattr(ctrl, "GetRuntimeId", None)
+                if callable(get_rt):
+                    try:
+                        raw_rt = get_rt()
+                        if raw_rt:
+                            rt_id = tuple(int(v) for v in raw_rt)
+                    except Exception:
+                        rt_id = ()
+
                 if not filter_norm or filter_norm in role.lower():
                     node_id = f"uia_{len(results)}"
                     snap = UiNodeSnapshot(
@@ -400,7 +460,7 @@ class WindowsUiaController:
                         is_password=is_password,
                     )
                     results.append(snap)
-                    self._node_cache[node_id] = (snap, ctrl)
+                    self._node_cache[node_id] = (snap, rt_id)
 
                 if depth < max_depth:
                     get_children = getattr(ctrl, "GetChildren", None)
@@ -409,8 +469,16 @@ class WindowsUiaController:
                             for child in get_children():
                                 queue.append((child, depth + 1))
                         except Exception as exc:
+                            if depth == 0 and _is_uipi_access_denied(exc):
+                                raise WindowsToolError(
+                                    ToolErrorCode.PERMISSION_REQUIRED,
+                                    "UI Automation inspection blocked by Windows UIPI",
+                                    remediation_hint="Target window runs with elevated privileges.",
+                                ) from exc
                             _LOGGER.debug("uia_get_children_failed", error=str(exc))
 
+            del queue
+            del root
             return results
 
     @staticmethod
@@ -466,6 +534,43 @@ class WindowsUiaController:
             target_ctrl, resolved_label = self._find_uia_target_by_label(root, label_query)
             return (target_ctrl is not None), resolved_label
 
+    @staticmethod
+    def _find_uia_target_by_snapshot(
+        root: object, snap: UiNodeSnapshot, runtime_id: tuple[int, ...]
+    ) -> object | None:
+        queue: list[tuple[object, int]] = [(root, 0)]
+        while queue:
+            ctrl, depth = queue.pop(0)
+            if runtime_id:
+                get_rt = getattr(ctrl, "GetRuntimeId", None)
+                if callable(get_rt):
+                    with suppress(Exception):
+                        raw_rt = get_rt()
+                        if raw_rt and tuple(int(v) for v in raw_rt) == runtime_id:
+                            return ctrl
+            name = str(getattr(ctrl, "Name", "") or "")
+            role = str(getattr(ctrl, "ControlTypeName", "Control") or "Control")
+            rect = getattr(ctrl, "BoundingRectangle", None)
+            bounds = (
+                [
+                    int(getattr(rect, "left", 0)),
+                    int(getattr(rect, "top", 0)),
+                    int(getattr(rect, "right", 0)),
+                    int(getattr(rect, "bottom", 0)),
+                ]
+                if rect is not None
+                else [0, 0, 0, 0]
+            )
+            if name == snap.label and role == snap.role and bounds == snap.bounds:
+                return ctrl
+            if depth < 6:
+                get_children = getattr(ctrl, "GetChildren", None)
+                if callable(get_children):
+                    with suppress(Exception):
+                        for child in get_children():
+                            queue.append((child, depth + 1))
+        return None
+
     def _default_node_click(
         self, node_id: str | None, label_query: str | None, click_type: str
     ) -> tuple[bool, str | None]:
@@ -476,64 +581,136 @@ class WindowsUiaController:
 
             target_ctrl: object | None = None
             resolved_label: str | None = None
+            root = auto.GetForegroundControl()
 
-            if node_id and node_id in self._node_cache:
-                snap, cached_ctrl = self._node_cache[node_id]
-                target_ctrl = cached_ctrl
+            if node_id and node_id in self._node_cache and root is not None:
+                snap, rt_id = self._node_cache[node_id]
+                target_ctrl = self._find_uia_target_by_snapshot(root, snap, rt_id)
                 resolved_label = snap.label
-            elif label_query:
-                root = auto.GetForegroundControl()
-                if root is not None:
-                    target_ctrl, resolved_label = self._find_uia_target_by_label(
-                        root, label_query
-                    )
+            elif label_query and root is not None:
+                target_ctrl, resolved_label = self._find_uia_target_by_label(root, label_query)
 
             if target_ctrl is None:
                 return False, None
 
-            if click_type == ClickType.DOUBLE.value:
-                double_click = getattr(target_ctrl, "DoubleClick", None)
-                if callable(double_click):
-                    double_click()
-                    return True, resolved_label
-            elif click_type == ClickType.RIGHT.value:
-                right_click = getattr(target_ctrl, "RightClick", None)
-                if callable(right_click):
-                    right_click()
-                    return True, resolved_label
-            else:
-                get_invoke = getattr(target_ctrl, "GetInvokePattern", None)
-                if callable(get_invoke):
-                    try:
-                        pattern = get_invoke()
-                        if pattern is not None:
-                            pattern.Invoke()
-                            return True, resolved_label
-                    except Exception as exc:
-                        _LOGGER.debug("uia_invoke_fallback_to_click", error=str(exc))
-                click_fn = getattr(target_ctrl, "Click", None)
-                if callable(click_fn):
-                    click_fn()
-                    return True, resolved_label
+            try:
+                if click_type == ClickType.DOUBLE.value:
+                    double_click = getattr(target_ctrl, "DoubleClick", None)
+                    if callable(double_click):
+                        double_click()
+                        return True, resolved_label
+                elif click_type == ClickType.RIGHT.value:
+                    right_click = getattr(target_ctrl, "RightClick", None)
+                    if callable(right_click):
+                        right_click()
+                        return True, resolved_label
+                else:
+                    get_invoke = getattr(target_ctrl, "GetInvokePattern", None)
+                    if callable(get_invoke):
+                        try:
+                            pattern = get_invoke()
+                            if pattern is not None:
+                                pattern.Invoke()
+                                return True, resolved_label
+                        except Exception as exc:
+                            if _is_uipi_access_denied(exc):
+                                raise WindowsToolError(
+                                    ToolErrorCode.PERMISSION_REQUIRED,
+                                    "UI click blocked by Windows UIPI Access Denied",
+                                    remediation_hint="Target window runs with elevated privileges.",
+                                ) from exc
+                            _LOGGER.debug("uia_invoke_fallback_to_click", error=str(exc))
+                    click_fn = getattr(target_ctrl, "Click", None)
+                    if callable(click_fn):
+                        click_fn()
+                        return True, resolved_label
+            except WindowsToolError:
+                raise
+            except Exception as exc:
+                if _is_uipi_access_denied(exc):
+                    raise WindowsToolError(
+                        ToolErrorCode.PERMISSION_REQUIRED,
+                        "UI click blocked by Windows UIPI Access Denied",
+                        remediation_hint="Target window runs with elevated privileges.",
+                    ) from exc
+                raise
+            finally:
+                del target_ctrl
+                del root
             return False, resolved_label
+
+    def _inspect_coord_target(self, x: int, y: int) -> tuple[str | None, str | None, str | None]:
+        if sys.platform != "win32":
+            return None, None, None
+        proc_name: str | None = None
+        win_title: str | None = None
+        ctrl_label: str | None = None
+        with suppress(Exception):
+            import win32gui
+            import win32process
+
+            hwnd = int(win32gui.WindowFromPoint((x, y)))
+            if hwnd:
+                win_title = str(win32gui.GetWindowText(hwnd) or "")
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid > 0:
+                    try:
+                        proc_name = str(psutil.Process(pid).name())
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        proc_name = None
+        with suppress(Exception), com_thread_scope():
+            import uiautomation as auto
+
+            ctrl = auto.ControlFromPoint(x, y)
+            if ctrl is not None:
+                ctrl_label = str(getattr(ctrl, "Name", "") or "").strip() or None
+            del ctrl
+        return proc_name, win_title, ctrl_label
 
     def _default_coord_click(self, x: int, y: int, click_type: str) -> bool:
         if sys.platform != "win32":
             return False
         import win32api
         import win32con
+        import win32gui
+        import win32process
 
-        win32api.SetCursorPos((x, y))
-        if click_type == ClickType.RIGHT.value:
-            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, x, y, 0, 0)
-            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, x, y, 0, 0)
-        elif click_type == ClickType.DOUBLE.value:
-            for _ in range(2):
+        try:
+            hwnd = int(win32gui.WindowFromPoint((x, y)))
+            if hwnd:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid > 0:
+                    proc = psutil.Process(pid)
+                    _ = proc.name()
+        except psutil.AccessDenied as exc:
+            raise WindowsToolError(
+                ToolErrorCode.PERMISSION_REQUIRED,
+                "Coordinate click target runs at elevated privilege blocked by Windows UIPI",
+                remediation_hint="Target window runs with elevated privileges.",
+            ) from exc
+        except Exception as exc:
+            _LOGGER.debug("coord_click_pid_probe_skipped", error=str(exc))
+
+        try:
+            win32api.SetCursorPos((x, y))
+            if click_type == ClickType.RIGHT.value:
+                win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, x, y, 0, 0)
+                win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, x, y, 0, 0)
+            elif click_type == ClickType.DOUBLE.value:
+                for _ in range(2):
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, x, y, 0, 0)
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, x, y, 0, 0)
+            else:
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, x, y, 0, 0)
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, x, y, 0, 0)
-        else:
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, x, y, 0, 0)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, x, y, 0, 0)
+        except Exception as exc:
+            if _is_uipi_access_denied(exc):
+                raise WindowsToolError(
+                    ToolErrorCode.PERMISSION_REQUIRED,
+                    "Coordinate click blocked by Windows UIPI",
+                    remediation_hint="Target window runs with elevated privileges.",
+                ) from exc
+            raise
         return True
 
     async def app_launch(self, params: AppLaunchInput) -> AppLaunchOutput:
@@ -562,7 +739,10 @@ class WindowsUiaController:
                     "Blocked Tier-3 dangerous launch argument or shell metacharacters",
                 )
 
-        exe_path, is_allowlisted = _resolve_executable(ident)
+        exe_path, is_allowlisted = _resolve_executable(
+            ident,
+            require_on_disk=(self._spawn_process is _default_spawn_process),
+        )
         if not is_allowlisted and not params.confirmation_nonce:
             raise WindowsToolError(
                 ToolErrorCode.POLICY_TIER_2_REQUIRED,
@@ -573,14 +753,19 @@ class WindowsUiaController:
 
         pid, window_title = await self._spawn_process(exe_path, list(params.launch_args))
         if params.focus_after_launch and pid > 0:
-            windows = await asyncio.to_thread(self._window_lister)
-            for win in windows:
-                if ident.lower() in win.title.lower() or stem in win.process_name.lower():
-                    await asyncio.to_thread(
-                        self._window_actor, win.hwnd, AppFocusAction.FOCUS.value
-                    )
-                    window_title = win.title
+            max_polls = 6 if self._window_lister is _default_window_lister else 1
+            for _ in range(max_polls):
+                windows = await asyncio.to_thread(self._window_lister)
+                matched_focus = False
+                for win in windows:
+                    if ident.lower() in win.title.lower() or stem in win.process_name.lower():
+                        await self._invoke_window_actor(win.hwnd, AppFocusAction.FOCUS.value)
+                        window_title = win.title
+                        matched_focus = True
+                        break
+                if matched_focus or max_polls == 1:
                     break
+                await asyncio.sleep(0.05)
 
         return AppLaunchOutput(
             launched=True,
@@ -588,6 +773,22 @@ class WindowsUiaController:
             pid_or_package=pid,
             window_title=window_title,
         )
+
+    async def _invoke_window_actor(self, hwnd: int, action: str) -> bool:
+        """Run window actor in thread and map UIPI denials to PERMISSION_REQUIRED."""
+        try:
+            return bool(await asyncio.to_thread(self._window_actor, hwnd, action))
+        except OSError as exc:
+            if _is_uipi_access_denied(exc):
+                raise WindowsToolError(
+                    ToolErrorCode.PERMISSION_REQUIRED,
+                    f"Windows UIPI blocked '{action}' on elevated window HWND {hwnd}: {exc}",
+                    retryable=False,
+                    remediation_hint=(
+                        "Window runs with higher UIPI privileges; interact manually."
+                    ),
+                ) from exc
+            raise
 
     async def app_focus(self, params: AppFocusInput) -> AppFocusOutput:
         """Focus, minimize, maximize, or gracefully close an existing application window."""
@@ -627,7 +828,7 @@ class WindowsUiaController:
                     retryable=True,
                 )
 
-        applied = await asyncio.to_thread(self._window_actor, matched.hwnd, params.action.value)
+        applied = await self._invoke_window_actor(matched.hwnd, params.action.value)
         return AppFocusOutput(
             applied=bool(applied),
             action=params.action.value,
@@ -697,13 +898,17 @@ class WindowsUiaController:
             )
 
         proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
-        if proc_name or window_title:
-            priv = self._privacy_filter.check_partial_metadata(proc_name, window_title)
-            if not priv.allowed:
-                raise WindowsToolError(
-                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
-                    f"Blocked Tier-3 ui.click inside sensitive window: {priv.reason}",
-                )
+        if not (proc_name and proc_name.strip()) and not (window_title and window_title.strip()):
+            raise WindowsToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                "Foreground window identity unavailable; fail-closed privacy block applied",
+            )
+        priv = self._privacy_filter.check_partial_metadata(proc_name, window_title)
+        if not priv.allowed:
+            raise WindowsToolError(
+                ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                f"Blocked Tier-3 ui.click inside sensitive window: {priv.reason}",
+            )
 
         if params.label_query:
             self._assert_ui_click_allowed(params.label_query, params.confirmation_nonce)
@@ -744,9 +949,31 @@ class WindowsUiaController:
                         resolved_label=effective_label,
                         method_used=UiClickMethod.ACCESSIBILITY_NODE,
                     )
+            raise WindowsToolError(
+                ToolErrorCode.TARGET_NOT_FOUND,
+                "Target accessibility element could not be resolved",
+            )
 
         if params.coordinates is not None:
             x, y = params.coordinates[0], params.coordinates[1]
+            inspected_label: str | None = None
+            if self._coord_clicker is self._default_coord_click:
+                pt_proc, pt_title, pt_label = await asyncio.to_thread(
+                    self._inspect_coord_target, x, y
+                )
+                if pt_proc or pt_title:
+                    pt_priv = self._privacy_filter.check_partial_metadata(pt_proc, pt_title)
+                    if not pt_priv.allowed:
+                        raise WindowsToolError(
+                            ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                            (
+                                "Blocked coordinate ui.click inside sensitive window: "
+                                f"{pt_priv.reason}"
+                            ),
+                        )
+                if pt_label:
+                    self._assert_ui_click_allowed(pt_label, params.confirmation_nonce)
+                inspected_label = pt_label
             clicked = await asyncio.to_thread(
                 self._coord_clicker, x, y, params.click_type.value
             )
@@ -757,7 +984,7 @@ class WindowsUiaController:
                 )
             return UiClickOutput(
                 clicked=True,
-                resolved_label=params.label_query,
+                resolved_label=inspected_label or params.label_query,
                 method_used=UiClickMethod.COORDINATE_FALLBACK,
             )
 

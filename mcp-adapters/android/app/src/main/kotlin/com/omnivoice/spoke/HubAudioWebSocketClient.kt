@@ -1,5 +1,13 @@
 package com.omnivoice.spoke
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -9,6 +17,7 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 enum class WsConnectionState(val label: String) {
@@ -28,10 +37,19 @@ class HubAudioWebSocketClient(
     private val onDownlinkPcm: (ByteArray) -> Unit,
     private val onStateChanged: (WsConnectionState, String?) -> Unit = { _, _ -> },
     private val httpClient: OkHttpClient = McpStreamableHttpClient.buildDefaultTls13Client(),
+    private val onControlMessage: (String) -> Unit = {},
 ) {
     val wsEndpointUrl: String = deriveWsAudioUrl(hubBaseOrWsUrl)
     private val activeSocket = AtomicReference<WebSocket?>(null)
     private val connected = AtomicBoolean(false)
+    private val connecting = AtomicBoolean(false)
+    private val shouldReconnect = AtomicBoolean(true)
+    private val reconnectAttempt = AtomicInteger(0)
+    private val wsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var keepaliveJob: Job? = null
+    @Volatile
+    private var reconnectJob: Job? = null
 
     init {
         require(bearerToken.isNotBlank()) { "Bearer token must not be blank" }
@@ -40,7 +58,9 @@ class HubAudioWebSocketClient(
     fun isConnected(): Boolean = connected.get()
 
     fun connect() {
-        if (activeSocket.get() != null) return
+        shouldReconnect.set(true)
+        if (connected.get() || activeSocket.get() != null) return
+        if (!connecting.compareAndSet(false, true)) return
         onStateChanged(WsConnectionState.CONNECTING, null)
         val request = Request.Builder()
             .url(wsEndpointUrl)
@@ -51,7 +71,10 @@ class HubAudioWebSocketClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    connecting.set(false)
+                    reconnectAttempt.set(0)
                     connected.set(true)
+                    startKeepaliveLoop()
                     onStateChanged(WsConnectionState.CONNECTED, null)
                 }
 
@@ -66,23 +89,58 @@ class HubAudioWebSocketClient(
                     if (text.contains("barge_in_ack")) {
                         onStateChanged(WsConnectionState.CONNECTED, "barge_in_ack")
                     }
+                    onControlMessage(text)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     connected.set(false)
+                    connecting.set(false)
+                    keepaliveJob?.cancel()
                     activeSocket.compareAndSet(webSocket, null)
                     webSocket.close(1000, null)
                     onStateChanged(WsConnectionState.DISCONNECTED, reason.ifBlank { null })
+                    if (shouldReconnect.get() && code != 1000 && code != 1008) {
+                        scheduleReconnect()
+                    }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     connected.set(false)
+                    connecting.set(false)
+                    keepaliveJob?.cancel()
                     activeSocket.compareAndSet(webSocket, null)
                     onStateChanged(WsConnectionState.ERROR, t.message ?: t.javaClass.simpleName)
+                    if (shouldReconnect.get() && response?.code !in setOf(401, 403)) {
+                        scheduleReconnect()
+                    }
                 }
             },
         )
         activeSocket.set(ws)
+    }
+
+    private fun startKeepaliveLoop() {
+        keepaliveJob?.cancel()
+        keepaliveJob = wsScope.launch {
+            while (isActive && connected.get() && shouldReconnect.get()) {
+                delay(15_000L)
+                if (connected.get() && shouldReconnect.get()) {
+                    sendPing()
+                }
+            }
+        }
+    }
+
+    private fun scheduleReconnect() {
+        reconnectJob?.cancel()
+        val attempt = reconnectAttempt.getAndIncrement().coerceAtMost(6)
+        val delayMs = (1000L shl attempt).coerceAtMost(30_000L)
+        reconnectJob = wsScope.launch {
+            delay(delayMs)
+            if (shouldReconnect.get() && !connected.get()) {
+                connect()
+            }
+        }
     }
 
     fun sendUplinkPcm(frame640: ByteArray): Boolean {
@@ -104,7 +162,12 @@ class HubAudioWebSocketClient(
     }
 
     fun close() {
+        shouldReconnect.set(false)
+        connecting.set(false)
         connected.set(false)
+        keepaliveJob?.cancel()
+        reconnectJob?.cancel()
+        wsScope.cancel()
         val ws = activeSocket.getAndSet(null)
         ws?.close(1000, "Service stopped")
         onStateChanged(WsConnectionState.DISCONNECTED, null)

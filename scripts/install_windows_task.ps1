@@ -14,7 +14,7 @@ param(
     [string]$RepoRoot = "",
     [string]$PythonExe = "",
     [string]$BindHost = "127.0.0.1",
-    [int]$Port = 8443,
+    [int]$Port = 8765,
     [string]$SslCertFile = "",
     [string]$SslKeyFile = "",
     [string]$EnvFile = "",
@@ -75,10 +75,10 @@ if (-not [string]::IsNullOrWhiteSpace($PythonExe)) {
         $runnerArgs.AddRange([string[]]@($trayScript, "--launch-hub", "--bind-host", $BindHost, "--port", "$Port"))
     }
     elseif ($runnerExe -match 'uvicorn(?:\.exe)?$') {
-        $runnerArgs.AddRange([string[]]@("core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
+        $runnerArgs.AddRange([string[]]@("core_hub.app:create_app", "--factory", "--no-proxy-headers", "--host", $BindHost, "--port", "$Port"))
     }
     else {
-        $runnerArgs.AddRange([string[]]@("-m", "uvicorn", "core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
+        $runnerArgs.AddRange([string[]]@("-m", "uvicorn", "core_hub.app:create_app", "--factory", "--no-proxy-headers", "--host", $BindHost, "--port", "$Port"))
     }
 }
 else {
@@ -92,16 +92,16 @@ else {
     }
     elseif (Test-Path -LiteralPath $venvUvicorn -PathType Leaf) {
         $runnerExe = $venvUvicorn
-        $runnerArgs.AddRange([string[]]@("core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
+        $runnerArgs.AddRange([string[]]@("core_hub.app:create_app", "--factory", "--no-proxy-headers", "--host", $BindHost, "--port", "$Port"))
     }
     elseif (Test-Path -LiteralPath $venvPython -PathType Leaf) {
         $runnerExe = $venvPython
-        $runnerArgs.AddRange([string[]]@("-m", "uvicorn", "core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
+        $runnerArgs.AddRange([string[]]@("-m", "uvicorn", "core_hub.app:create_app", "--factory", "--no-proxy-headers", "--host", $BindHost, "--port", "$Port"))
     }
     else {
         $uvCmd = Get-Command -Name "uv" -ErrorAction Stop
         $runnerExe = $uvCmd.Source
-        $runnerArgs.AddRange([string[]]@("run", "--no-sync", "uvicorn", "core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
+        $runnerArgs.AddRange([string[]]@("run", "--no-sync", "uvicorn", "core_hub.app:create_app", "--factory", "--no-proxy-headers", "--host", $BindHost, "--port", "$Port"))
     }
 }
 
@@ -137,6 +137,12 @@ else {
     }
 }
 
+$resolvedCaFile = ""
+$defaultCaCert = Join-Path $resolvedRepoRoot "certs\ca.crt"
+if (Test-Path -LiteralPath $defaultCaCert -PathType Leaf) {
+    $resolvedCaFile = $defaultCaCert
+}
+
 if (-not $Tray) {
     if (-not [string]::IsNullOrWhiteSpace($resolvedEnvFile)) {
         $runnerArgs.Add("--env-file")
@@ -152,6 +158,10 @@ if (-not $Tray) {
 }
 elseif (-not [string]::IsNullOrWhiteSpace($resolvedCertFile) -and -not [string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
     $runnerArgs.Add("--enable-tls")
+    if (-not [string]::IsNullOrWhiteSpace($resolvedCaFile)) {
+        $runnerArgs.Add("--ca-cert")
+        $runnerArgs.Add($resolvedCaFile)
+    }
 }
 
 $workspaceMemberPaths = @(

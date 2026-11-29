@@ -680,3 +680,367 @@ class TestBargeInFsm:
         frame = _make_sine_pcm16(amplitude=5000)
         unpacked = struct.unpack("<320h", frame)
         assert len(unpacked) == INPUT_FRAME_SAMPLES
+
+
+class TestGroup2AudioHardening:
+    def test_pyproject_declares_scipy_and_stateful_resampler_has_zero_boundary_glitches(
+        self,
+    ) -> None:
+        from audio_pipeline.wire_spec import StatefulPolyphaseResampler, float32_to_pcm16
+
+        pyproject_text = (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        assert "scipy>=" in pyproject_text
+
+        # float32_to_pcm16 sanitizes NaN/Inf cleanly without overflow warnings or garbage
+        pcm_nan = float32_to_pcm16(np.array([np.nan, np.inf, -np.inf, 123.0], dtype=np.float32))
+        assert struct.unpack("<4h", pcm_nan) == (0, 32767, -32768, 123)
+
+        for src, dst, chunk_n in (
+            (48000, 16000, 960),
+            (44100, 16000, 882),
+            (24000, 44100, 480),
+            (24000, 48000, 480),
+        ):
+            r = StatefulPolyphaseResampler(src, dst)
+            full_in = (
+                10000.0 * np.sin(2.0 * math.pi * 440.0 * np.arange(chunk_n * 10) / src)
+            ).astype(np.float32)
+            chunked = np.concatenate(
+                [r.process(full_in[i * chunk_n : (i + 1) * chunk_n]) for i in range(10)]
+            )
+            whole = StatefulPolyphaseResampler(src, dst).process(full_in)
+            assert chunked.size == whole.size
+            assert float(np.max(np.abs(chunked - whole))) < 2.0
+
+    def test_silero_v5_context_framing_and_transient_error_recovery(
+        self, tmp_path: Path
+    ) -> None:
+        v5_path = tmp_path / "silero_v5_stub.onnx"
+        v5_path.write_bytes(b"v5-stub")
+        seen_shapes: list[tuple[int, ...]] = []
+
+        class _Node:
+            def __init__(self, name: str, shape: list[int | None]) -> None:
+                self.name = name
+                self.shape = shape
+
+        class _V5Session:
+            def __init__(self) -> None:
+                self.fail_once = False
+
+            def get_inputs(self) -> list[_Node]:
+                return [
+                    _Node("input", [None, None]),
+                    _Node("state", [2, None, 128]),
+                    _Node("sr", []),
+                ]
+
+            def run(self, _out: Any, feeds: dict[str, Any]) -> list[np.ndarray]:
+                if self.fail_once:
+                    self.fail_once = False
+                    raise RuntimeError("transient onnx glitch")
+                inp = np.asarray(feeds["input"])
+                seen_shapes.append(inp.shape)
+                return [
+                    np.array([[0.91]], dtype=np.float32),
+                    np.zeros((2, 1, 128), dtype=np.float32),
+                ]
+
+        sess = _V5Session()
+        vad = SileroOnnxVadBackend(
+            model_path=v5_path,
+            session_factory=lambda _p, _pr: sess,
+        )
+        # Feed 2 x 320-sample frames (640 samples >= 512) -> expects (1, 576) Silero v5 input
+        vad.score(_make_sine_pcm16(amplitude=8000))
+        prob = vad.score(_make_sine_pcm16(amplitude=8000))
+        assert prob == pytest.approx(0.91, abs=1e-4)
+        assert seen_shapes and seen_shapes[0] == (1, 576)
+
+        # Transient error falls back cleanly (need 2 frames so queued samples hit >=512 v5 chunk),
+        # then reset_states() restores ONNX execution
+        sess.fail_once = True
+        _ = vad.score(_silence_frame())
+        _ = vad.score(_silence_frame())
+        assert vad.using_fallback is True
+        vad.reset_states()
+        vad.score(_make_sine_pcm16(amplitude=8000))
+        p_rec = vad.score(_make_sine_pcm16(amplitude=8000))
+        assert p_rec == pytest.approx(0.91, abs=1e-4)
+        assert vad.using_fallback is False
+
+    def test_openwakeword_reset_clears_stale_scores_and_missing_preprocessors(
+        self, tmp_path: Path
+    ) -> None:
+        # Missing preprocessor onnx files in isolated model_dir refuses load offline
+        isolated = tmp_path / "oww_incomplete.onnx"
+        isolated.write_bytes(b"wake-only")
+        incomplete = OpenWakeWordOnnxBackend(model_paths=[isolated])
+        assert incomplete.available is False
+
+        class _FakeOww:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+
+            def predict(self, _audio: Any) -> dict[str, float]:
+                return {"hey_jarvis_v0.1": 0.97}
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+        backend = OpenWakeWordOnnxBackend(model_paths=None, wake_phrases=("hey_jarvis_v0.1",))
+        backend._model = _FakeOww()
+        backend._last_scores = {"hey_jarvis_v0.1": 0.99}
+        engine = WakeWordEngine(
+            config=WakeWordConfig(wake_phrases=("hey_jarvis_v0.1",), threshold=0.5),
+            backend=backend,
+        )
+        engine.reset()
+        det = engine.process_frame(_silence_frame())
+        assert det.detected is False
+        assert det.confidence == 0.0
+
+    def test_acoustic_frontend_delayed_echo_and_smoothed_agc_noise_gate(self) -> None:
+        frontend = AcousticFrontend(
+            config=AcousticConfig(
+                enable_aec=True,
+                enable_ns=True,
+                enable_agc=True,
+                noise_gate_rms=120.0,
+                agc_target_rms=4000.0,
+                agc_max_gain=8.0,
+                aec_attenuation=0.95,
+            ),
+            device_probe=lambda: DeviceProbeResult(
+                audio_available=False, input_devices=[], output_devices=[]
+            ),
+        )
+        # AUD-MED-04: steady 130 RMS noise slightly above gate must NOT jump 8x to 1000+ RMS
+        low_noise = _make_sine_pcm16(freq_hz=300.0, amplitude=185, num_samples=320)  # ~131 RMS
+        out_noise = frontend.process_frame(low_noise)
+        noise_rms = float(
+            np.sqrt(np.mean(np.frombuffer(out_noise, dtype="<i2").astype(np.float64) ** 2))
+        )
+        assert noise_rms < 400.0
+
+        # AUD-CRIT-02: 40 ms (2-frame) delayed speaker echo in playback_ref must be attenuated
+        t_idx = np.arange(320 * 4, dtype=np.float64)
+        speech_like = (6000.0 * np.sin(2.0 * math.pi * 310.0 * t_idx / 16000.0)).astype(
+            np.float32
+        )
+        from audio_pipeline.wire_spec import float32_to_pcm16
+
+        for f_idx in range(4):
+            ref_16k = speech_like[f_idx * 320 : (f_idx + 1) * 320]
+            ref_bytes = float32_to_pcm16(ref_16k)
+            if f_idx >= 2:
+                delayed_echo_arr = speech_like[(f_idx - 2) * 320 : (f_idx - 1) * 320] * 0.7
+                echo_bytes = float32_to_pcm16(delayed_echo_arr)
+            else:
+                echo_bytes = _silence_frame()
+            processed = frontend.process_frame(echo_bytes, playback_ref=ref_bytes)
+
+        echo_out_rms = float(
+            np.sqrt(np.mean(np.frombuffer(processed, dtype="<i2").astype(np.float64) ** 2))
+        )
+        assert echo_out_rms < 600.0
+
+    async def test_desktop_audio_wasapi_leak_stereo_and_xrun_guards(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sounddevice as sd
+        from audio_pipeline.desktop_audio import (
+            DesktopAudioConfig,
+            DesktopAudioEngine,
+            resolve_device_index,
+        )
+
+        fake_devices = [
+            {
+                "name": "Microphone Array (AMD Audio Dev",
+                "hostapi": 0,
+                "max_input_channels": 2,
+                "max_output_channels": 0,
+                "default_samplerate": 44100.0,
+            },
+            {
+                "name": "Speaker (Realtek(R) Audio)",
+                "hostapi": 0,
+                "max_input_channels": 0,
+                "max_output_channels": 2,
+                "default_samplerate": 44100.0,
+            },
+            {
+                "name": "Microphone Array (AMD Audio Device)",
+                "hostapi": 2,
+                "max_input_channels": 2,
+                "max_output_channels": 0,
+                "default_samplerate": 48000.0,
+            },
+            {
+                "name": "Speaker (Realtek(R) Audio)",
+                "hostapi": 2,
+                "max_input_channels": 0,
+                "max_output_channels": 2,
+                "default_samplerate": 48000.0,
+            },
+        ]
+        fake_hostapis = [
+            {"name": "MME"},
+            {"name": "Windows DirectSound"},
+            {"name": "Windows WASAPI"},
+        ]
+        monkeypatch.setattr(
+            sd,
+            "query_devices",
+            lambda kind=None: (
+                fake_devices[2]
+                if kind == "input"
+                else (fake_devices[3] if kind == "output" else fake_devices)
+            ),
+        )
+        monkeypatch.setattr(
+            sd,
+            "query_hostapis",
+            lambda idx=None: fake_hostapis[idx] if idx is not None else fake_hostapis,
+        )
+
+        in_idx, in_sr = resolve_device_index("Microphone Array (AMD Audio Dev", kind="input")
+        out_idx, out_sr = resolve_device_index("Speaker (Realtek(R) Audio)", kind="output")
+        assert (in_idx, in_sr) == (2, 48000)
+        assert (out_idx, out_sr) == (3, 48000)
+
+        # Partial open failure must close in_stream cleanly and leave running=False
+        closed_streams: list[str] = []
+
+        class _FakeStream:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.aborted = False
+
+            def start(self) -> None:
+                return None
+
+            def stop(self) -> None:
+                return None
+
+            def abort(self) -> None:
+                self.aborted = True
+
+            def close(self) -> None:
+                closed_streams.append(self.tag)
+
+        ring = RingBufferPCM()
+        engine_fail = DesktopAudioEngine(
+            ring_buffer=ring,
+            on_capture_frame=lambda _f: None,
+            config=DesktopAudioConfig(input_device="AMD Audio", output_device="Realtek"),
+            rate_checker_in=lambda **_kw: None,
+            rate_checker_out=lambda **_kw: None,
+            input_stream_factory=lambda **_kw: _FakeStream("in"),
+            output_stream_factory=lambda **_kw: (_ for _ in ()).throw(
+                RuntimeError("BT disconnect")
+            ),
+        )
+        with pytest.raises(RuntimeError, match="BT disconnect"):
+            await engine_fail.start()
+        assert "in" in closed_streams
+        assert engine_fail.running is False
+
+        # Stereo input fallback, L/R average, underflow xrun count, and halt_playback_immediate
+        frames_seen: list[bytes] = []
+
+        def _stereo_in_factory(**kw: Any) -> _FakeStream:
+            if kw.get("channels") == 1:
+                raise RuntimeError("Invalid number of channels")
+            return _FakeStream("stereo_in")
+
+        def _stereo_rate_in(**kw: Any) -> None:
+            if kw.get("channels") == 1:
+                raise RuntimeError("mono unsupported")
+
+        engine_ok = DesktopAudioEngine(
+            ring_buffer=ring,
+            on_capture_frame=lambda f: frames_seen.append(f),
+            rate_checker_in=_stereo_rate_in,
+            rate_checker_out=lambda **_kw: None,
+            input_stream_factory=_stereo_in_factory,
+            output_stream_factory=lambda **_kw: _FakeStream("out"),
+        )
+        await engine_ok.start()
+        try:
+            class _Status:
+                output_underflow = True
+                input_underflow = False
+
+            out_buf = np.zeros((960, 2), dtype=np.int16)
+            engine_ok._on_output_callback(out_buf, 960, None, _Status())
+            assert engine_ok.output_xrun_count == 1
+            stereo_in = np.full((960, 2), 1000, dtype=np.int16)
+            stereo_in[:, 1] = 3000
+            engine_ok._on_input_callback(stereo_in, 960, None, None)
+            ring.write(b"\x10\x00" * 480)
+            engine_ok.halt_playback_immediate()
+            assert ring.available_bytes() == 0
+        finally:
+            await engine_ok.stop()
+
+    async def test_fsm_halt_exception_recovery_ring_alignment_and_hotkeys_queue(self) -> None:
+        from audio_pipeline.hotkeys import DesktopHotkeyManager
+        from audio_pipeline.wire_spec import OUTPUT_PRE_ROLL_BYTES, PcmValidationError
+
+        # AUD-MED-01: pre-roll + odd-byte write guard
+        ring_pre = RingBufferPCM(capacity_bytes=8192, pre_roll_bytes=OUTPUT_PRE_ROLL_BYTES)
+        with pytest.raises(PcmValidationError):
+            ring_pre.write(b"\x01\x02\x03")
+        ring_pre.write(b"\x01\x00" * 480)  # 960B < 1920B pre-roll
+        assert ring_pre.read(960) == b""
+        ring_pre.write(b"\x01\x00" * 480)  # now 1920B reached
+        assert len(ring_pre.read(960)) == 960
+
+        # AUD-MED-03: halt callback exception must NOT wedge FSM in BARGE_IN_FLUSH
+        ring_fsm = RingBufferPCM()
+        fsm = BargeInFsm(
+            ring_buffer=ring_fsm,
+            on_halt_playback=lambda: (_ for _ in ()).throw(RuntimeError("PortAudio abort failed")),
+        )
+        fsm.transition(VoiceState.LISTENING)
+        fsm.transition(VoiceState.STREAMING_AUDIO)
+        fsm.transition(VoiceState.MODEL_SPEAKING)
+        metrics = fsm.trigger_barge_in()
+        assert metrics.generation_id == 1
+        assert fsm.state == VoiceState.STREAMING_AUDIO
+
+        # AUD-HIGH-04: DesktopHotkeyManager cancels pending async tasks on stop
+        import asyncio
+
+        cancelled_task = {"done": False}
+
+        async def _slow_hotkey() -> None:
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                cancelled_task["done"] = True
+                raise
+
+        class _StubBinder:
+            def start(self, **_kw: Any) -> bool:
+                return True
+
+            def stop(self) -> None:
+                return None
+
+        hk = DesktopHotkeyManager(
+            on_mute_toggle=_slow_hotkey,
+            on_listen_toggle=lambda: None,
+            binder=_StubBinder(),
+        )
+        hk.start()
+        hk._schedule(_slow_hotkey)
+        await asyncio.sleep(0.02)
+        hk.stop()
+        await asyncio.sleep(0.02)
+        assert cancelled_task["done"] is True
+

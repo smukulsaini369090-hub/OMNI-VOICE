@@ -471,4 +471,51 @@ class ToolParityTest {
         ring.flush()
         assertEquals(0, ring.availableToRead())
     }
+
+    @Test
+    fun streamableEnvelopeValidationAndUplinkGateInvariants() {
+        val registry = ToolRegistry(FakeAndroidBridge())
+
+        val badType = registry.dispatch(
+            "file.search",
+            buildJsonObject {
+                put("query", 12345)
+            },
+        )
+        assertFalse(badType.ok)
+        assertEquals(ToolErrorCode.VALIDATION_ERROR.wireValue, badType.error?.code)
+
+        val tooLongQuery = registry.dispatch(
+            "file.search",
+            buildJsonObject {
+                put("query", "x".repeat(300))
+            },
+        )
+        assertFalse(tooLongQuery.ok)
+        assertEquals(ToolErrorCode.VALIDATION_ERROR.wireValue, tooLongQuery.error?.code)
+
+        assertFalse(VoiceForegroundService.shouldStreamUplinkFrame(wakeActive = false, wsConnected = true))
+        assertTrue(VoiceForegroundService.shouldStreamUplinkFrame(wakeActive = true, wsConnected = true))
+        assertTrue(
+            VoiceForegroundService.shouldStreamUplinkFrame(
+                wakeActive = false,
+                wsConnected = true,
+                directTalkActive = true,
+            ),
+        )
+
+        kotlinx.coroutines.runBlocking {
+            val client = McpStreamableHttpClient("https://127.0.0.1:8765/mcp", "valid-bearer-token-1234")
+            val rawCall = """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"system.power","arguments":{"action":"status"}}}"""
+            val respObj = kotlinx.serialization.json.Json.parseToJsonElement(
+                client.handleIncomingServerCall(rawCall, registry),
+            ).jsonObject
+            val callResult = respObj["result"]!!.jsonObject
+            assertTrue("content" in callResult)
+            assertTrue("structuredContent" in callResult)
+            assertFalse(callResult["isError"]!!.jsonPrimitive.content.toBooleanStrict())
+            assertFalse("toolResult" in callResult)
+            client.close()
+        }
+    }
 }

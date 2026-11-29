@@ -13,7 +13,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from security_policy import quarantine_untrusted_text
 from security_policy.audit_log import HashChainedAuditLogger
 from shared_contracts import (
     AuditRecordInput,
@@ -107,17 +109,39 @@ def is_hub_tool(tool_name: str) -> bool:
     return tool_name in HUB_TOOL_SPECS
 
 
-def _clean_gemini_schema(raw_schema: dict[str, Any]) -> dict[str, Any]:
-    """Inline Pydantic JSON schema and remove keys unsupported by Gemini FunctionDeclaration."""
+def clean_gemini_json_schema(raw_schema: dict[str, Any]) -> dict[str, Any]:
+    """Inline Pydantic JSON schema and normalize nullable unions/keywords for Gemini Live."""
     inlined = inline_schema_defs(raw_schema)
 
     def _strip(node: Any) -> Any:
         if isinstance(node, dict):
             cleaned: dict[str, Any] = {}
+            any_of_raw = node.get("anyOf")
             for k, v in node.items():
-                if k in {"additionalProperties", "$defs", "title", "default"}:
+                if k in {"additionalProperties", "$defs", "title", "default", "anyOf"}:
                     continue
                 cleaned[k] = _strip(v)
+            if isinstance(any_of_raw, list):
+                non_null = [
+                    _strip(item)
+                    for item in any_of_raw
+                    if not (isinstance(item, dict) and item.get("type") == "null")
+                ]
+                has_null = any(
+                    isinstance(item, dict) and item.get("type") == "null"
+                    for item in any_of_raw
+                )
+                if len(non_null) == 1 and isinstance(non_null[0], dict):
+                    merged = dict(non_null[0])
+                    if has_null and "nullable" not in merged:
+                        merged["nullable"] = True
+                    cleaned.update(merged)
+                elif non_null:
+                    first = next((item for item in non_null if isinstance(item, dict)), None)
+                    if first is not None:
+                        cleaned.update(first)
+                    if has_null and "nullable" not in cleaned:
+                        cleaned["nullable"] = True
             return cleaned
         if isinstance(node, list):
             return [_strip(item) for item in node]
@@ -125,6 +149,24 @@ def _clean_gemini_schema(raw_schema: dict[str, Any]) -> dict[str, Any]:
 
     res = _strip(inlined)
     return res if isinstance(res, dict) else {}
+
+
+_clean_gemini_schema = clean_gemini_json_schema
+
+
+def build_live_function_declaration(
+    name: str,
+    description: str,
+    raw_parameters: dict[str, Any],
+) -> types.FunctionDeclaration:
+    """Compile a NON_BLOCKING Gemini Live FunctionDeclaration using sanitized Schema."""
+    cleaned = clean_gemini_json_schema(raw_parameters)
+    return types.FunctionDeclaration(
+        name=name,
+        description=description,
+        behavior=types.Behavior.NON_BLOCKING,
+        parameters=types.Schema.model_validate(cleaned),
+    )
 
 
 def compile_hub_live_declarations() -> list[dict[str, Any]]:
@@ -152,18 +194,37 @@ def build_hub_ollama_tools() -> list[dict[str, Any]]:
                 "function": {
                     "name": spec.name,
                     "description": spec.description,
-                    "parameters": spec.input_model.model_json_schema(by_alias=True),
+                    "parameters": inline_schema_defs(
+                        spec.input_model.model_json_schema(by_alias=True)
+                    ),
                 },
             }
         )
     return tools
 
 
-def _memory_record_to_dict(rec: UserMemoryRecord) -> dict[str, str]:
+def _memory_record_to_dict(
+    rec: UserMemoryRecord,
+    *,
+    quarantine_value: bool = False,
+) -> dict[str, str]:
+    from security_policy import sanitize_plain_text
+
+    safe_key = sanitize_plain_text(rec.memory_key, max_chars=80)
+    safe_cat = sanitize_plain_text(rec.category, max_chars=40)
+    q_val = quarantine_untrusted_text(f"memory:{safe_key}", rec.value_text)
+    if quarantine_value:
+        return {
+            "key": safe_key,
+            "category": safe_cat,
+            "value": q_val,
+            "updatedUtc": rec.updated_utc,
+        }
     return {
         "key": rec.memory_key,
         "category": rec.category,
         "value": rec.value_text,
+        "quarantinedValue": q_val,
         "updatedUtc": rec.updated_utc,
     }
 
@@ -289,7 +350,7 @@ async def execute_hub_tool(
         )
         data: dict[str, Any] = {
             "saved": True,
-            "memory": _memory_record_to_dict(rec),
+            "memory": _memory_record_to_dict(rec, quarantine_value=False),
         }
     elif isinstance(validated, RecallMemoryInput):
         matches = await memory_store.recall_memories(
@@ -298,7 +359,7 @@ async def execute_hub_tool(
         )
         data = {
             "count": len(matches),
-            "memories": [_memory_record_to_dict(item) for item in matches],
+            "memories": [_memory_record_to_dict(item, quarantine_value=True) for item in matches],
         }
     else:
         data = {}
@@ -322,7 +383,7 @@ async def execute_hub_tool(
         security_tier=SecurityTier.TIER_1,
         scheduling=SchedulingPolicy.WHEN_IDLE,
         latency_ms=latency_ms,
-        quarantined=False,
+        quarantined=True,
         data=data,
         error=None,
     )

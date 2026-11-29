@@ -1,6 +1,11 @@
 package com.omnivoice.spoke
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -8,11 +13,13 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
 import okhttp3.ConnectionSpec
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -27,6 +34,7 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
@@ -51,6 +59,9 @@ class McpStreamableHttpClient(
 ) {
     private val sessionId = AtomicReference<String?>(null)
     private val requestIdSeq = AtomicInteger(1)
+    private val closed = AtomicBoolean(false)
+    @Volatile
+    private var serverStreamCall: Call? = null
     private val json = Json {
         ignoreUnknownKeys = false
         encodeDefaults = true
@@ -188,7 +199,18 @@ class McpStreamableHttpClient(
                 encodeJsonRpcResult(
                     idElement,
                     buildJsonObject {
-                        put("toolResult", json.parseToJsonElement(envelopeJson))
+                        put(
+                            "content",
+                            buildJsonArray {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", envelopeJson)
+                                    },
+                                )
+                            },
+                        )
+                        put("structuredContent", json.parseToJsonElement(envelopeJson).jsonObject)
                         put("isError", !envelope.ok)
                     },
                 )
@@ -301,10 +323,82 @@ class McpStreamableHttpClient(
         return if (intVal != null && !prim.isString) JsonPrimitive(intVal) else prim
     }
 
-    fun close() {
+    fun startServerRequestStream(registry: ToolRegistry, scope: CoroutineScope): Job {
+        return scope.launch(Dispatchers.IO) {
+            var backoffMs = 1000L
+            while (isActive && !closed.get()) {
+                try {
+                    if (sessionId.get() == null) {
+                        initialize()
+                    }
+                    val reqBuilder = Request.Builder()
+                        .url(endpointUrl)
+                        .get()
+                        .header(HEADER_AUTHORIZATION, "Bearer $bearerToken")
+                        .header(HEADER_ACCEPT, "text/event-stream")
+                        .header(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION)
+                    sessionId.get()?.takeIf { it.isNotBlank() }?.let { activeSession ->
+                        reqBuilder.header(HEADER_SESSION_ID, activeSession)
+                    }
+                    val call = httpClient.newCall(reqBuilder.build())
+                    serverStreamCall = call
+                    call.execute().use { response ->
+                        if (response.code == HTTP_NOT_FOUND) {
+                            sessionId.set(null)
+                            return@use
+                        }
+                        if (response.code !in 200..299) {
+                            return@use
+                        }
+                        backoffMs = 1000L
+                        val body = response.body ?: return@use
+                        body.charStream().buffered().use { reader ->
+                            val dataBuf = StringBuilder()
+                            while (isActive && !closed.get()) {
+                                val line = reader.readLine() ?: break
+                                if (line.isBlank()) {
+                                    if (dataBuf.isNotEmpty()) {
+                                        val frameJson = dataBuf.toString().trim()
+                                        dataBuf.clear()
+                                        if (frameJson.isNotEmpty()) {
+                                            val reply = handleIncomingServerCall(frameJson, registry)
+                                            if (reply != null) {
+                                                executePost(reply, includeSession = true)
+                                            }
+                                        }
+                                    }
+                                } else if (line.startsWith("data:")) {
+                                    if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                    dataBuf.append(line.removePrefix("data:").trimStart())
+                                }
+                            }
+                        }
+                    }
+                } catch (_: IOException) {
+                    // Exponential backoff retry below when spoke remains active
+                } catch (_: RuntimeException) {
+                    // Prevent stream parse errors from crashing foreground scope
+                } finally {
+                    serverStreamCall = null
+                }
+                if (!closed.get() && isActive) {
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
+                }
+            }
+        }
+    }
+
+    @JvmOverloads
+    fun close(shutdownClient: Boolean = false) {
+        closed.set(true)
         sessionId.set(null)
-        httpClient.dispatcher.executorService.shutdown()
-        httpClient.connectionPool.evictAll()
+        serverStreamCall?.cancel()
+        serverStreamCall = null
+        if (shutdownClient) {
+            httpClient.dispatcher.executorService.shutdown()
+            httpClient.connectionPool.evictAll()
+        }
     }
 
     companion object {
@@ -346,13 +440,18 @@ class McpStreamableHttpClient(
                 .retryOnConnectionFailure(false)
 
             val trimmedPem = pairedCaPem?.trim().orEmpty()
+            val normalizedExpected = normalizeSha256Fingerprint(expectedSha256Fingerprint.orEmpty())
+            if (normalizedExpected.isNotEmpty()) {
+                require(trimmedPem.isNotEmpty()) {
+                    "CA certificate PEM required when SHA-256 fingerprint pin is configured"
+                }
+            }
             if (trimmedPem.isNotEmpty()) {
                 val certFactory = CertificateFactory.getInstance("X.509")
                 val caCerts = certFactory.generateCertificates(
                     ByteArrayInputStream(trimmedPem.toByteArray(Charsets.UTF_8))
                 ).filterIsInstance<X509Certificate>()
                 require(caCerts.isNotEmpty()) { "Paired CA PEM contains no X.509 certificate" }
-                val normalizedExpected = normalizeSha256Fingerprint(expectedSha256Fingerprint.orEmpty())
                 if (normalizedExpected.isNotEmpty()) {
                     require(
                         caCerts.any { certSha256Hex(it) == normalizedExpected }
@@ -369,29 +468,10 @@ class McpStreamableHttpClient(
                     init(keyStore)
                 }
                 val customTm = customTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-                val systemTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                    init(null as KeyStore?)
-                }
-                val systemTm = systemTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-
-                val combinedTm = object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {
-                        systemTm.checkClientTrusted(chain, authType)
-                    }
-
-                    override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
-                        runCatching { customTm.checkServerTrusted(chain, authType) }
-                            .onFailure { systemTm.checkServerTrusted(chain, authType) }
-                    }
-
-                    override fun getAcceptedIssuers(): Array<X509Certificate> {
-                        return customTm.acceptedIssuers + systemTm.acceptedIssuers
-                    }
-                }
                 val sslContext = SSLContext.getInstance("TLSv1.3").apply {
-                    init(null, arrayOf(combinedTm), null)
+                    init(null, arrayOf(customTm), null)
                 }
-                builder.sslSocketFactory(sslContext.socketFactory, combinedTm)
+                builder.sslSocketFactory(sslContext.socketFactory, customTm)
             }
             return builder.build()
         }
@@ -421,9 +501,18 @@ class McpStreamableHttpClient(
             val bootstrapTm = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {}
                 override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
-                    val matched = chain.any { certSha256Hex(it) == expectedHex }
-                    if (!matched) {
-                        throw IOException("Server certificate chain did not match expected CA fingerprint")
+                    var linkedPin = false
+                    for (i in chain.indices) {
+                        if (i > 0) {
+                            chain[i - 1].verify(chain[i].publicKey)
+                        }
+                        if (certSha256Hex(chain[i]) == expectedHex) {
+                            linkedPin = true
+                            break
+                        }
+                    }
+                    if (!linkedPin) {
+                        throw IOException("Server certificate chain did not verify against expected CA fingerprint")
                     }
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -451,7 +540,9 @@ class McpStreamableHttpClient(
                     val certs = factory.generateCertificates(
                         ByteArrayInputStream(pem.toByteArray(Charsets.UTF_8))
                     ).filterIsInstance<X509Certificate>()
-                    require(certs.any { certSha256Hex(it) == expectedHex }) {
+                    val singleCert = certs.singleOrNull()
+                        ?: throw IOException("Downloaded ca.crt must contain exactly 1 X.509 certificate")
+                    require(certSha256Hex(singleCert) == expectedHex) {
                         "Downloaded ca.crt does not match scanned SHA-256 fingerprint"
                     }
                     pem

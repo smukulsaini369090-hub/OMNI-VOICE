@@ -7,7 +7,9 @@ import contextlib
 import ctypes
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable
+from ctypes import wintypes
 from typing import Any, Protocol, runtime_checkable
 
 import structlog
@@ -49,6 +51,7 @@ class Win32HotkeyBinder:
         self._thread_id: int | None = None
         self._ready = threading.Event()
         self._registered = False
+        self._stop_requested = False
 
     def start(
         self,
@@ -64,6 +67,7 @@ class Win32HotkeyBinder:
 
         self._ready.clear()
         self._registered = False
+        self._stop_requested = False
 
         def _pump() -> None:
             windll = getattr(ctypes, "windll", None)
@@ -73,6 +77,54 @@ class Win32HotkeyBinder:
             user32 = windll.user32
             kernel32 = windll.kernel32
             self._thread_id = int(kernel32.GetCurrentThreadId())
+
+            class _MSG(ctypes.Structure):
+                _fields_ = [
+                    ("hwnd", wintypes.HWND),
+                    ("message", wintypes.UINT),
+                    ("wParam", wintypes.WPARAM),
+                    ("lParam", wintypes.LPARAM),
+                    ("time", wintypes.DWORD),
+                    ("pt", wintypes.POINT),
+                ]
+
+            with contextlib.suppress(AttributeError, TypeError):
+                user32.PeekMessageW.argtypes = [
+                    ctypes.POINTER(_MSG),
+                    wintypes.HWND,
+                    wintypes.UINT,
+                    wintypes.UINT,
+                    wintypes.UINT,
+                ]
+                user32.PeekMessageW.restype = wintypes.BOOL
+                user32.GetMessageW.argtypes = [
+                    ctypes.POINTER(_MSG),
+                    wintypes.HWND,
+                    wintypes.UINT,
+                    wintypes.UINT,
+                ]
+                user32.GetMessageW.restype = wintypes.BOOL
+                user32.RegisterHotKey.argtypes = [
+                    wintypes.HWND,
+                    ctypes.c_int,
+                    wintypes.UINT,
+                    wintypes.UINT,
+                ]
+                user32.RegisterHotKey.restype = wintypes.BOOL
+                user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.UnregisterHotKey.restype = wintypes.BOOL
+                user32.PostThreadMessageW.argtypes = [
+                    wintypes.DWORD,
+                    wintypes.UINT,
+                    wintypes.WPARAM,
+                    wintypes.LPARAM,
+                ]
+                user32.PostThreadMessageW.restype = wintypes.BOOL
+
+            msg = _MSG()
+            # Force thread message queue creation before signaling readiness to PostThreadMessageW
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+
             ok_mute = bool(
                 user32.RegisterHotKey(
                     None,
@@ -89,25 +141,27 @@ class Win32HotkeyBinder:
                     _VK_SPACE,
                 )
             )
+            if ok_mute != ok_listen:
+                _LOGGER.warning(
+                    "hotkeys.partial_registration",
+                    ok_mute=ok_mute,
+                    ok_listen=ok_listen,
+                )
             self._registered = ok_mute or ok_listen
             self._ready.set()
-            if not self._registered:
+            if not self._registered or self._stop_requested:
+                if ok_mute:
+                    user32.UnregisterHotKey(None, _HOTKEY_MUTE_ID)
+                if ok_listen:
+                    user32.UnregisterHotKey(None, _HOTKEY_LISTEN_ID)
                 return
 
-            class _MSG(ctypes.Structure):
-                _fields_ = [
-                    ("hwnd", ctypes.c_void_p),
-                    ("message", ctypes.c_uint),
-                    ("wParam", ctypes.c_size_t),
-                    ("lParam", ctypes.c_ssize_t),
-                    ("time", ctypes.c_uint),
-                    ("pt_x", ctypes.c_long),
-                    ("pt_y", ctypes.c_long),
-                ]
-
-            msg = _MSG()
             try:
-                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                while not self._stop_requested and (
+                    user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0
+                ):
+                    if self._stop_requested:
+                        break
                     if msg.message == _WM_HOTKEY:
                         if msg.wParam == _HOTKEY_MUTE_ID:
                             on_mute_toggle()
@@ -128,10 +182,18 @@ class Win32HotkeyBinder:
 
     def stop(self) -> None:
         """Stop the Win32 hotkey message pump cleanly."""
+        self._stop_requested = True
         windll = getattr(ctypes, "windll", None)
         if sys.platform == "win32" and windll is not None and self._thread_id is not None:
-            with contextlib.suppress(Exception):
-                windll.user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
+            for _ in range(5):
+                posted = False
+                with contextlib.suppress(Exception):
+                    posted = bool(
+                        windll.user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
+                    )
+                if posted:
+                    break
+                time.sleep(0.01)
         if self._thread is not None:
             self._thread.join(timeout=1.5)
         self._thread = None
@@ -154,6 +216,7 @@ class DesktopHotkeyManager:
         self._binder: HotkeyBinderProtocol = binder or Win32HotkeyBinder()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active = False
+        self._pending_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def active(self) -> bool:
@@ -166,9 +229,13 @@ class DesktopHotkeyManager:
             return
 
         def _invoke() -> None:
+            if not self._active:
+                return
             res = cb()
             if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
-                asyncio.ensure_future(res)
+                task = asyncio.ensure_future(res)
+                self._pending_tasks.add(task)
+                task.add_done_callback(self._pending_tasks.discard)
 
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(_invoke)
@@ -187,7 +254,22 @@ class DesktopHotkeyManager:
         return self._active
 
     def stop(self) -> None:
-        """Unregister global hotkeys cleanly."""
+        """Unregister global hotkeys cleanly and cancel pending hotkey tasks."""
+        self._active = False
         with contextlib.suppress(Exception):
             self._binder.stop()
-        self._active = False
+        loop = self._loop
+        if loop is not None and not loop.is_closed() and self._pending_tasks:
+            def _cancel_all() -> None:
+                for task in list(self._pending_tasks):
+                    task.cancel()
+
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                _cancel_all()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_cancel_all)

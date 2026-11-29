@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import gc
 import re
+import shutil
+import subprocess  # noqa: S404
 import sys
+import time
 import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -121,9 +125,13 @@ def _default_volume_getter() -> tuple[int, bool]:
         raise WindowsToolError(ToolErrorCode.UNSUPPORTED_ON_PLATFORM, "WASAPI requires Windows")
     with com_thread_scope():
         endpoint = _get_endpoint_volume()
-        scalar = float(endpoint.GetMasterVolumeLevelScalar())
-        muted = bool(endpoint.GetMute())
-        return max(0, min(100, round(scalar * 100))), muted
+        try:
+            scalar = float(endpoint.GetMasterVolumeLevelScalar())
+            muted = bool(endpoint.GetMute())
+            return max(0, min(100, round(scalar * 100))), muted
+        finally:
+            del endpoint
+            gc.collect(0)
 
 
 def _default_volume_setter(percent: int | None, muted: bool | None) -> tuple[int, bool]:
@@ -131,14 +139,18 @@ def _default_volume_setter(percent: int | None, muted: bool | None) -> tuple[int
         raise WindowsToolError(ToolErrorCode.UNSUPPORTED_ON_PLATFORM, "WASAPI requires Windows")
     with com_thread_scope():
         endpoint = _get_endpoint_volume()
-        if percent is not None:
-            clamped = max(0, min(100, int(percent)))
-            endpoint.SetMasterVolumeLevelScalar(clamped / 100.0, None)
-        if muted is not None:
-            endpoint.SetMute(1 if muted else 0, None)
-        scalar = float(endpoint.GetMasterVolumeLevelScalar())
-        current_muted = bool(endpoint.GetMute())
-        return max(0, min(100, round(scalar * 100))), current_muted
+        try:
+            if percent is not None:
+                clamped = max(0, min(100, int(percent)))
+                endpoint.SetMasterVolumeLevelScalar(clamped / 100.0, None)
+            if muted is not None:
+                endpoint.SetMute(1 if muted else 0, None)
+            scalar = float(endpoint.GetMasterVolumeLevelScalar())
+            current_muted = bool(endpoint.GetMute())
+            return max(0, min(100, round(scalar * 100))), current_muted
+        finally:
+            del endpoint
+            gc.collect(0)
 
 
 def _import_sbc() -> Any:
@@ -154,6 +166,11 @@ def _default_brightness_getter(display_index: int) -> int | None:
         return None
     try:
         sbc = _import_sbc()
+        list_fn = getattr(sbc, "list_monitors", None)
+        if callable(list_fn) and display_index > 0:
+            monitors = list_fn()
+            if isinstance(monitors, list) and display_index >= len(monitors):
+                return None
         values = sbc.get_brightness(display=display_index)
         if isinstance(values, list) and values and values[0] is not None:
             return max(0, min(100, int(values[0])))
@@ -168,8 +185,15 @@ def _default_brightness_setter(percent: int, display_index: int) -> int | None:
         return None
     try:
         sbc = _import_sbc()
+        list_fn = getattr(sbc, "list_monitors", None)
+        if callable(list_fn) and display_index > 0:
+            monitors = list_fn()
+            if isinstance(monitors, list) and display_index >= len(monitors):
+                return None
         clamped = max(0, min(100, int(percent)))
-        sbc.set_brightness(clamped, display=display_index)
+        result = sbc.set_brightness(clamped, display=display_index)
+        if isinstance(result, list) and (not result or result[0] is None):
+            return None
         return clamped
     except Exception as exc:
         _LOGGER.warning("brightness_set_unavailable", display=display_index, error=str(exc))
@@ -182,11 +206,28 @@ def _get_win32clipboard() -> Any:
     return win32clipboard
 
 
+def _open_clipboard_with_retry(wb: Any, attempts: int = 5) -> None:
+    for idx in range(attempts):
+        try:
+            wb.OpenClipboard(None)
+            return
+        except Exception as exc:
+            is_busy = getattr(exc, "winerror", None) == 5 or "access is denied" in str(exc).lower()
+            if not is_busy or idx + 1 >= attempts:
+                raise WindowsToolError(
+                    ToolErrorCode.TIMEOUT if is_busy else ToolErrorCode.INTERNAL_ERROR,
+                    f"Clipboard busy or inaccessible: {exc}",
+                    retryable=is_busy,
+                    remediation_hint="Close clipboard manager or retry shortly.",
+                ) from exc
+            time.sleep(0.02 * (idx + 1))
+
+
 def _default_clipboard_reader() -> str:
     if sys.platform != "win32":
         return ""
     wb = _get_win32clipboard()
-    wb.OpenClipboard(None)
+    _open_clipboard_with_retry(wb)
     try:
         if wb.IsClipboardFormatAvailable(wb.CF_UNICODETEXT):
             data = wb.GetClipboardData(wb.CF_UNICODETEXT)
@@ -200,7 +241,7 @@ def _default_clipboard_writer(text: str | None) -> None:
     if sys.platform != "win32":
         return
     wb = _get_win32clipboard()
-    wb.OpenClipboard(None)
+    _open_clipboard_with_retry(wb)
     try:
         wb.EmptyClipboard()
         if text is not None:
@@ -211,7 +252,29 @@ def _default_clipboard_writer(text: str | None) -> None:
 
 def _extract_gateway_ip() -> str:
     if sys.platform == "win32":
-        return "127.0.0.1"
+        route_exe = shutil.which("route")
+        default_route_dest = ".".join(["0", "0", "0", "0"])
+        if route_exe:
+            try:
+                res = subprocess.run(  # noqa: S603
+                    [route_exe, "print", "-4", default_route_dest],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if res.returncode == 0:
+                    for line in res.stdout.splitlines():
+                        cols = line.split()
+                        if (
+                            len(cols) >= 4
+                            and cols[0] == default_route_dest
+                            and cols[1] == default_route_dest
+                            and re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", cols[2])
+                        ):
+                            return cols[2]
+            except Exception as exc:
+                _LOGGER.debug("gateway_route_probe_failed", error=str(exc))
     return "127.0.0.1"
 
 
@@ -372,7 +435,12 @@ class WindowsSystemController:
             if (
                 target == VolumeBrightnessTarget.BRIGHTNESS
                 and bright_pct is None
-                and mode in (VolumeBrightnessMode.SET, VolumeBrightnessMode.DELTA)
+                and mode
+                in (
+                    VolumeBrightnessMode.GET,
+                    VolumeBrightnessMode.SET,
+                    VolumeBrightnessMode.DELTA,
+                )
             ):
                 raise WindowsToolError(
                     ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
@@ -450,42 +518,46 @@ class WindowsSystemController:
             needle = params.query.strip().lower()
             matches: list[FileMatch] = []
             stack: list[Path] = [scope_root]
-            while stack and len(matches) < params.max_results:
+            deadline = time.monotonic() + 3.5
+            while stack and len(matches) < params.max_results and time.monotonic() < deadline:
                 current_dir = stack.pop()
                 try:
                     entries = sorted(current_dir.iterdir(), key=lambda p: p.name.lower())
                 except OSError:
                     continue
                 for entry in entries:
-                    if len(matches) >= params.max_results:
+                    if len(matches) >= params.max_results or time.monotonic() >= deadline:
                         break
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir():
-                        if entry.name.lower() in _SKIP_SEARCH_DIRS:
+                    try:
+                        if entry.is_symlink():
                             continue
-                        if self._path_guard.is_safe_match(params.scope, entry):
-                            stack.append(entry)
-                        continue
-                    if not entry.is_file():
-                        continue
-                    if not self._path_guard.is_safe_match(params.scope, entry):
-                        continue
-                    rel_str = entry.relative_to(scope_root).as_posix()
-                    if needle in entry.name.lower() or needle in rel_str.lower():
-                        stat = entry.stat()
-                        mod_iso = (
-                            datetime.fromtimestamp(stat.st_mtime, tz=UTC)
-                            .isoformat()
-                            .replace("+00:00", "Z")
-                        )
-                        matches.append(
-                            FileMatch(
-                                relative_path=rel_str,
-                                size_bytes=max(0, int(stat.st_size)),
-                                modified_utc=mod_iso,
+                        if entry.is_dir():
+                            if entry.name.lower() in _SKIP_SEARCH_DIRS:
+                                continue
+                            if self._path_guard.is_safe_match(params.scope, entry):
+                                stack.append(entry)
+                            continue
+                        if not entry.is_file():
+                            continue
+                        if not self._path_guard.is_safe_match(params.scope, entry):
+                            continue
+                        rel_str = entry.relative_to(scope_root).as_posix()
+                        if needle in entry.name.lower() or needle in rel_str.lower():
+                            stat = entry.stat()
+                            mod_iso = (
+                                datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+                                .isoformat()
+                                .replace("+00:00", "Z")
                             )
-                        )
+                            matches.append(
+                                FileMatch(
+                                    relative_path=rel_str,
+                                    size_bytes=max(0, int(stat.st_size)),
+                                    modified_utc=mod_iso,
+                                )
+                            )
+                    except OSError:
+                        continue
             return matches
 
         matches = await asyncio.to_thread(_scan)
@@ -546,8 +618,11 @@ class WindowsSystemController:
                             for d in devices
                             if getattr(d, "FriendlyName", None)
                         ]
+                        del devices
+                        gc.collect(0)
                         return "; ".join(names[:15]) if names else "default audio device active"
                     except Exception as exc:
+                        gc.collect(0)
                         return f"audio probe error: {exc}"
 
             stdout_text = await asyncio.to_thread(_audio_list)
@@ -569,7 +644,16 @@ class WindowsSystemController:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            try:
+                raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            except TimeoutError as exc:
+                proc.kill()
+                await proc.wait()
+                raise WindowsToolError(
+                    ToolErrorCode.TIMEOUT,
+                    "Gateway ping timed out",
+                    retryable=True,
+                ) from exc
             exit_code = int(proc.returncode or 0)
             stdout_text = raw_out.decode("utf-8", errors="replace").strip()
         else:

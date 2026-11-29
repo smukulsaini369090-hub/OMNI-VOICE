@@ -5,15 +5,20 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -59,6 +64,16 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionLabels(granted)
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        healthStatusText.text = if (granted) {
+            "Notification permission granted for ongoing voice service."
+        } else {
+            "Notification permission denied; foreground status may be hidden."
+        }
+    }
+
     private val qrScanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -74,6 +89,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         prefs = createEncryptedPrefs()
 
@@ -84,6 +100,11 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             val pad = dp(20)
             setPadding(pad, dp(16), pad, dp(28))
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
 
         val toolbar = MaterialToolbar(this).apply {
@@ -189,8 +210,10 @@ class MainActivity : AppCompatActivity() {
 
         val tokenLayout = TextInputLayout(this).apply {
             hint = "OMNI_MCP_BEARER_TOKEN"
+            endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
         }
         bearerTokenInput = TextInputEditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(prefs.getString(KEY_BEARER_TOKEN, ""))
         }
         tokenLayout.addView(bearerTokenInput)
@@ -241,6 +264,30 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { openBatteryUnrestrictedSettings() }
         }
         permCard.content.addView(batteryBtn, fullWidthParams(top = 8))
+
+        val writeSettingsBtn = MaterialButton(this).apply {
+            text = "Allow Brightness Write Settings"
+            minHeight = dp(48)
+            setOnClickListener {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                )
+                runCatching { startActivity(intent) }
+            }
+        }
+        permCard.content.addView(writeSettingsBtn, fullWidthParams(top = 8))
+
+        val postNotifBtn = MaterialButton(this).apply {
+            text = "Allow Ongoing Service Notification"
+            minHeight = dp(48)
+            setOnClickListener {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+        permCard.content.addView(postNotifBtn, fullWidthParams(top = 8))
         container.addView(permCard.card, fullWidthParams(top = 16))
 
         rootScroll.addView(container)
@@ -366,18 +413,9 @@ class MainActivity : AppCompatActivity() {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        val (url, token) = persistConfig()
-        val caPem = prefs.getString(KEY_PAIRED_CA_PEM, null)
-        val caSha = prefs.getString(KEY_CA_SHA256, null)
+        val (url, _) = persistConfig()
         val startIntent = Intent(this, VoiceForegroundService::class.java).apply {
             putExtra(VoiceForegroundService.EXTRA_HUB_MCP_URL, url)
-            putExtra(VoiceForegroundService.EXTRA_BEARER_TOKEN, token)
-            if (!caPem.isNullOrBlank()) {
-                putExtra(VoiceForegroundService.EXTRA_PAIRED_CA_PEM, caPem)
-            }
-            if (!caSha.isNullOrBlank()) {
-                putExtra(VoiceForegroundService.EXTRA_CA_SHA256, caSha)
-            }
         }
         ContextCompat.startForegroundService(this, startIntent)
     }
@@ -407,16 +445,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun createEncryptedPrefs(): SharedPreferences {
-        val masterKey = MasterKey.Builder(applicationContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        return EncryptedSharedPreferences.create(
-            applicationContext,
-            PREFS_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
+        fun openPrefs(): SharedPreferences {
+            val masterKey = MasterKey.Builder(applicationContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                applicationContext,
+                PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }
+        return runCatching { openPrefs() }.getOrElse {
+            runCatching { deleteSharedPreferences(PREFS_NAME) }
+            openPrefs()
+        }
     }
 
     private data class SectionCard(val card: MaterialCardView, val content: LinearLayout)

@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import sys
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,7 +69,16 @@ async def _exec_cmd(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out_b, _ = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
+    try:
+        out_b, _ = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise MacosToolError(
+            ToolErrorCode.TIMEOUT,
+            f"macOS command timed out: {cmd[0]}",
+            retryable=True,
+        ) from exc
     return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace").strip()
 
 
@@ -409,7 +419,12 @@ class MacosSystemController:
             if (
                 target == VolumeBrightnessTarget.BRIGHTNESS
                 and bright_pct is None
-                and mode in (VolumeBrightnessMode.SET, VolumeBrightnessMode.DELTA)
+                and mode
+                in (
+                    VolumeBrightnessMode.GET,
+                    VolumeBrightnessMode.SET,
+                    VolumeBrightnessMode.DELTA,
+                )
             ):
                 raise MacosToolError(
                     ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
@@ -501,42 +516,46 @@ class MacosSystemController:
             needle = params.query.strip().lower()
             matches: list[FileMatch] = []
             stack: list[Path] = [scope_root]
-            while stack and len(matches) < params.max_results:
+            deadline = time.monotonic() + 3.5
+            while stack and len(matches) < params.max_results and time.monotonic() < deadline:
                 current_dir = stack.pop()
                 try:
                     entries = sorted(current_dir.iterdir(), key=lambda p: p.name.lower())
                 except OSError:
                     continue
                 for entry in entries:
-                    if len(matches) >= params.max_results:
+                    if len(matches) >= params.max_results or time.monotonic() >= deadline:
                         break
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir():
-                        if entry.name.lower() in _SKIP_SEARCH_DIRS:
+                    try:
+                        if entry.is_symlink():
                             continue
-                        if self._path_guard.is_safe_match(params.scope, entry):
-                            stack.append(entry)
-                        continue
-                    if not entry.is_file() or not self._path_guard.is_safe_match(
-                        params.scope, entry
-                    ):
-                        continue
-                    rel_str = entry.relative_to(scope_root).as_posix()
-                    if needle in entry.name.lower() or needle in rel_str.lower():
-                        stat = entry.stat()
-                        mod_iso = (
-                            datetime.fromtimestamp(stat.st_mtime, tz=UTC)
-                            .isoformat()
-                            .replace("+00:00", "Z")
-                        )
-                        matches.append(
-                            FileMatch(
-                                relative_path=rel_str,
-                                size_bytes=max(0, int(stat.st_size)),
-                                modified_utc=mod_iso,
+                        if entry.is_dir():
+                            if entry.name.lower() in _SKIP_SEARCH_DIRS:
+                                continue
+                            if self._path_guard.is_safe_match(params.scope, entry):
+                                stack.append(entry)
+                            continue
+                        if not entry.is_file() or not self._path_guard.is_safe_match(
+                            params.scope, entry
+                        ):
+                            continue
+                        rel_str = entry.relative_to(scope_root).as_posix()
+                        if needle in entry.name.lower() or needle in rel_str.lower():
+                            stat = entry.stat()
+                            mod_iso = (
+                                datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+                                .isoformat()
+                                .replace("+00:00", "Z")
                             )
-                        )
+                            matches.append(
+                                FileMatch(
+                                    relative_path=rel_str,
+                                    size_bytes=max(0, int(stat.st_size)),
+                                    modified_utc=mod_iso,
+                                )
+                            )
+                    except OSError:
+                        continue
             return matches
 
         matches = await asyncio.to_thread(_scan)
@@ -618,7 +637,16 @@ class MacosSystemController:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            try:
+                raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            except TimeoutError as exc:
+                proc.kill()
+                await proc.wait()
+                raise MacosToolError(
+                    ToolErrorCode.TIMEOUT,
+                    "Gateway ping timed out",
+                    retryable=True,
+                ) from exc
             exit_code = int(proc.returncode or 0)
             stdout_text = raw_out.decode("utf-8", errors="replace").strip()
         else:

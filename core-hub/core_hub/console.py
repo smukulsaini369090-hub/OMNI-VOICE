@@ -28,7 +28,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       --border-strong: rgba(255, 255, 255, 0.16);
       --text-primary: #f1f3f5;
       --text-secondary: #a1a8b3;
-      --text-muted: #767e8b;
+      --text-muted: #949ca8;
       --accent: #38bdf8;
       --ok: #34d399;
       --warn: #fbbf24;
@@ -50,6 +50,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     a { color: var(--text-secondary); text-decoration: none; }
     a:hover { color: var(--text-primary); }
+    a:focus-visible, .nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .shell {
       display: grid;
       grid-template-columns: 248px minmax(0, 1fr);
@@ -172,6 +173,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .btn:hover { background: var(--surface-raised); border-color: var(--border-strong); }
     .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .btn-sm { min-height: 30px; height: auto; font-size: 12px; padding: 0 10px; }
+    a.btn[aria-disabled="true"] { opacity: 0.45; pointer-events: none; cursor: not-allowed; }
     .btn-primary {
       background: var(--btn-bg);
       color: var(--btn-text);
@@ -195,6 +198,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .select, .input {
       height: 36px;
+      max-width: 100%;
       padding: 0 12px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -205,6 +209,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .input { font-family: var(--font-mono); font-size: 12px; flex: 1 1 220px; }
     .select:focus, .input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    @media (pointer: coarse), (max-width: 900px) {
+      .nav-item, .btn, .btn-sm, .select, .input, a.btn {
+        min-height: 44px;
+        height: auto;
+      }
+    }
     .controls-grid {
       display: flex;
       flex-wrap: wrap;
@@ -218,6 +228,19 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       gap: 8px;
       flex: 1 1 auto;
       min-width: 0;
+    }
+    .field-pair {
+      display: inline-flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 8px;
+      max-width: 100%;
+      min-width: 0;
+    }
+    .field-pair .select {
+      min-width: 0;
+      max-width: 100%;
+      flex: 1 1 auto;
     }
     .field-label {
       font-size: 12px;
@@ -594,21 +617,26 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <button class="btn" id="local-only-btn" type="button">Cloud Gemini</button>
           </div>
           <div class="control-group">
-            <label class="field-label" for="listening-mode-select">Trigger</label>
-            <select class="select" id="listening-mode-select">
-              <option value="direct_talk">Direct Active Talk</option>
-              <option value="wake_word">Wake-Word Hands-Free</option>
-            </select>
-            <label class="field-label" for="audio-profile-select">Output Profile</label>
-            <select class="select" id="audio-profile-select">
-              <option value="laptop_echo_safe">Laptop Speakers (Echo-Safe)</option>
-              <option value="headphones_full_duplex">Headphones (Full-Duplex)</option>
-            </select>
+            <span class="field-pair">
+              <label class="field-label" for="listening-mode-select">Trigger</label>
+              <select class="select" id="listening-mode-select">
+                <option value="direct_talk">Direct Active Talk</option>
+                <option value="wake_word">Wake-Word Hands-Free</option>
+              </select>
+            </span>
+            <span class="field-pair">
+              <label class="field-label" for="audio-profile-select">Output Profile</label>
+              <select class="select" id="audio-profile-select">
+                <option value="laptop_echo_safe">Laptop Speakers (Echo-Safe)</option>
+                <option value="headphones_full_duplex">Headphones (Full-Duplex)</option>
+              </select>
+            </span>
           </div>
         </div>
         <div class="rms-row">
           <span class="field-label mono" id="rms-label">Mic RMS: 0.0</span>
-          <div class="rms-track" aria-label="Microphone RMS level">
+          <div class="rms-track" id="rms-track" role="progressbar" aria-label="Microphone RMS level"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="rms-fill" id="rms-fill"></div>
           </div>
         </div>
@@ -638,6 +666,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="form-row">
           <input class="input" id="quick-command-input" type="text"
+                 aria-label="Quick text command"
                  placeholder='Try "set volume to 35%", "open notepad", or "what is my battery status?"'
                  autocomplete="off">
           <button class="btn btn-primary" id="quick-command-btn" type="button">Send Command</button>
@@ -650,17 +679,21 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <span class="panel-title">Live transcript &amp; alerts</span>
             <div class="actions">
               <span class="panel-sub mono" id="transcript-count">0 events</span>
-              <button class="btn" id="export-transcript-btn" type="button" style="height: 28px; font-size: 12px; padding: 0 10px;">Export JSON</button>
+              <button class="btn btn-sm" id="export-transcript-btn" type="button">Export JSON</button>
             </div>
           </div>
-          <div class="feed-list" id="transcript-feed"></div>
+          <div class="feed-list" id="transcript-feed">
+            <div class="panel-sub">Waiting for live speech or text events...</div>
+          </div>
         </div>
         <div class="panel">
           <div class="panel-head">
             <span class="panel-title">Tool execution stream</span>
             <span class="panel-sub mono" id="tool-count">0 calls</span>
           </div>
-          <div class="feed-list" id="tool-feed"></div>
+          <div class="feed-list" id="tool-feed">
+            <div class="panel-sub">No MCP tools executed yet.</div>
+          </div>
         </div>
       </section>
 
@@ -692,7 +725,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <span class="panel-title">Barge-in state machine</span>
           <span class="panel-sub mono" id="fsm-current">-</span>
         </div>
-        <div class="fsm-rail" id="fsm-rail"></div>
+        <div class="fsm-rail" id="fsm-rail">
+          <div class="fsm-node"><span class="dot"></span><span>Connecting state...</span></div>
+        </div>
       </section>
 
       <section class="split-grid">
@@ -711,16 +746,19 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                   <th class="num">Cooldown (s)</th>
                 </tr>
               </thead>
-              <tbody id="keys-tbody"></tbody>
+              <tbody id="keys-tbody">
+                <tr><td colspan="4" class="panel-sub">Loading key pool telemetry...</td></tr>
+              </tbody>
             </table>
           </div>
           <div class="form-row">
             <input class="input" id="bearer-input" type="password"
+                   aria-label="Optional bearer authentication token"
                    placeholder="Optional Bearer token (or click Reload Localhost)"
                    autocomplete="off">
             <button class="btn" id="reload-keys-btn" type="button">Reload keys</button>
           </div>
-          <div class="log-box" id="action-log">Connecting live UI WebSocket /ws/ui...</div>
+          <div class="log-box" id="action-log" aria-live="polite">Connecting live UI WebSocket /ws/ui...</div>
         </div>
 
         <div class="panel">
@@ -728,7 +766,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <span class="panel-title">Endpoints and devices</span>
             <span class="panel-sub mono" id="bidi-count">0 bidi models</span>
           </div>
-          <div class="kv-list" id="meta-kv"></div>
+          <div class="kv-list" id="meta-kv">
+            <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">Connecting...</span></div>
+          </div>
           <div class="panel-head" style="padding-top: 6px;">
             <span class="panel-title">Discovered Gemini Live candidates</span>
           </div>
@@ -741,11 +781,11 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <span class="panel-title">Persistent user memory</span>
           <div class="actions">
             <span class="panel-sub mono" id="memory-count">0 saved</span>
-            <button class="btn btn-danger" id="mem-wipe-btn" type="button" style="height: 30px; font-size: 12px; padding: 0 10px;">Wipe All</button>
+            <button class="btn btn-danger btn-sm" id="mem-wipe-btn" type="button">Wipe All</button>
           </div>
         </div>
         <div class="form-row">
-          <input class="input" id="mem-key-input" type="text" placeholder="Key (e.g. city, vip_mom)" style="flex: 1 1 130px;" autocomplete="off">
+          <input class="input" id="mem-key-input" type="text" aria-label="Memory key" placeholder="Key (e.g. city, vip_mom)" style="flex: 1 1 130px;" autocomplete="off">
           <select class="select" id="mem-category-select" aria-label="Memory category">
             <option value="preference">preference</option>
             <option value="city">city</option>
@@ -753,10 +793,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <option value="contact">contact</option>
             <option value="profile">profile</option>
           </select>
-          <input class="input" id="mem-val-input" type="text" placeholder="Value (e.g. Bengaluru, Code)" style="flex: 2 1 200px;" autocomplete="off">
+          <input class="input" id="mem-val-input" type="text" aria-label="Memory value" placeholder="Value (e.g. Bengaluru, Code)" style="flex: 2 1 200px;" autocomplete="off">
           <button class="btn btn-primary" id="mem-save-btn" type="button">Save Memory</button>
         </div>
-        <div class="mem-list" id="memory-list"></div>
+        <div class="mem-list" id="memory-list">
+          <div class="panel-sub">Loading saved memories...</div>
+        </div>
       </section>
     </main>
   </div>
@@ -765,7 +807,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     <div class="modal-card">
       <div class="panel-head">
         <span class="panel-title" id="pairing-modal-title">Pair Android Device (10-Second QR Setup)</span>
-        <button class="btn" id="pairing-close-btn" type="button" style="height: 30px; padding: 0 10px;">Close</button>
+        <button class="btn btn-sm" id="pairing-close-btn" type="button">Close</button>
       </div>
       <div class="notice-warn" id="pairing-warn-box">
         Pairing mode stays OFF by default. Enabling opens LAN download of certs/ca.crt for 5 minutes. Only use on a trusted network and start Hub with -BindHost 0.0.0.0 -EnableTls for phone TLS connections.
@@ -784,7 +826,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="log-box" id="pairing-json-box" style="max-height: 110px;">Click Pair Android to generate pairing payload...</div>
       <div class="form-row">
         <button class="btn" id="copy-pairing-btn" type="button">Copy Pairing JSON</button>
-        <a class="btn" id="download-ca-link" href="/pairing/ca.crt" target="_blank" rel="noopener">Download ca.crt</a>
+        <a class="btn" id="download-ca-link" href="/pairing/ca.crt" aria-disabled="true" tabindex="-1" target="_blank" rel="noopener">Download ca.crt</a>
       </div>
     </div>
   </div>
@@ -801,8 +843,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         "FOLLOWUP_WINDOW"
       ];
 
+      const MAX_FEED_ITEMS = 250;
       let uiSocket = null;
-      let tier2ExpiresMs = 0;
+      let reconnectTimer = null;
+      let reconnectAttempt = 0;
+      let manualPageUnload = false;
+      let tier2DeadlinePerfMs = 0;
+      let pairingDeadlinePerfMs = 0;
+      let previousModalFocus = null;
       let transcriptItems = [];
       let toolItems = [];
       let memoryItems = [];
@@ -815,12 +863,56 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (el) el.className = "dot " + level;
       }
 
-      function sendUiCmd(payload) {
+      function setActionLog(msg) {
+        const el = document.getElementById("action-log");
+        if (el) el.textContent = String(msg || "");
+      }
+
+      function sendUiCmd(payload, actionLabel) {
         if (uiSocket && uiSocket.readyState === WebSocket.OPEN) {
           uiSocket.send(JSON.stringify(payload));
           return true;
         }
+        if (actionLabel) {
+          setActionLog("WebSocket disconnected — cannot " + actionLabel + ".");
+        }
         return false;
+      }
+
+      function buildTranscriptKey(item) {
+        if (!item || typeof item !== "object") return "";
+        const typ = String(item.type || "notification");
+        const role = String(item.role || "");
+        const src = String(item.source || item.appName || "");
+        const txt = String(item.text || item.payload || "");
+        return typ + "|" + role + "|" + src + "|" + txt;
+      }
+
+      function createTranscriptRow(item) {
+        const row = document.createElement("div");
+        row.className = "feed-item";
+        const typ = String(item.type || "notification");
+        const roleRaw = String(item.role || typ || "event");
+        const srcRaw = String(item.source || item.appName || "");
+        if (typ === "transcript" && (srcRaw === "live_tts" || srcRaw === "live_stt")) {
+          row.dataset.streamKey = roleRaw + "|" + srcRaw;
+        }
+        const meta = document.createElement("div");
+        meta.className = "feed-meta";
+        const badge = document.createElement("span");
+        const role = roleRaw.toUpperCase();
+        badge.className = "badge " + (role === "USER" ? "ok" : role === "NOTIFICATION" ? "warn" : "");
+        badge.textContent = role;
+        const src = document.createElement("span");
+        src.textContent = srcRaw;
+        meta.appendChild(badge);
+        meta.appendChild(src);
+        const txt = document.createElement("div");
+        txt.className = "feed-text";
+        txt.textContent = String(item.text || item.payload || "");
+        row.appendChild(meta);
+        row.appendChild(txt);
+        return row;
       }
 
       function renderFsm(activeState) {
@@ -851,24 +943,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           tFeed.appendChild(empty);
         } else {
           for (const item of transcriptItems.slice(-24)) {
-            const row = document.createElement("div");
-            row.className = "feed-item";
-            const meta = document.createElement("div");
-            meta.className = "feed-meta";
-            const badge = document.createElement("span");
-            const role = String(item.role || item.type || "event").toUpperCase();
-            badge.className = "badge " + (role === "USER" ? "ok" : role === "NOTIFICATION" ? "warn" : "");
-            badge.textContent = role;
-            const src = document.createElement("span");
-            src.textContent = String(item.source || item.appName || "");
-            meta.appendChild(badge);
-            meta.appendChild(src);
-            const txt = document.createElement("div");
-            txt.className = "feed-text";
-            txt.textContent = String(item.text || item.payload || "");
-            row.appendChild(meta);
-            row.appendChild(txt);
-            tFeed.appendChild(row);
+            tFeed.appendChild(createTranscriptRow(item));
           }
           tFeed.scrollTop = tFeed.scrollHeight;
         }
@@ -945,11 +1020,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           info.appendChild(meta);
           info.appendChild(valEl);
           const delBtn = document.createElement("button");
-          delBtn.className = "btn btn-danger";
+          delBtn.className = "btn btn-danger btn-sm";
           delBtn.type = "button";
-          delBtn.style.height = "30px";
-          delBtn.style.padding = "0 10px";
-          delBtn.style.fontSize = "12px";
           delBtn.textContent = "Delete";
           delBtn.addEventListener("click", () => {
             if (delBtn.dataset.armed !== "1") {
@@ -963,7 +1035,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               }, 3500);
               return;
             }
-            sendUiCmd({ type: "delete_memory", key: String(mem.key || "") });
+            sendUiCmd({ type: "delete_memory", key: String(mem.key || "") }, "delete memory");
           });
           row.appendChild(info);
           row.appendChild(delBtn);
@@ -975,10 +1047,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (!bundle) return;
         latestPairingBundle = bundle;
         const active = Boolean(bundle.pairingActive);
-        const rem = Number(bundle.pairingRemainingS || 0);
+        const rem = Math.max(0, Number(bundle.pairingRemainingS || 0));
+        pairingDeadlinePerfMs = active ? (performance.now() + rem * 1000) : 0;
         const toggleBtn = document.getElementById("pairing-toggle-btn");
         const countEl = document.getElementById("pairing-countdown");
         const caLink = document.getElementById("download-ca-link");
+        const warnBox = document.getElementById("pairing-warn-box");
         if (toggleBtn) {
           toggleBtn.textContent = active ? "Disable Pairing" : "Enable 5-Min Pairing";
           toggleBtn.className = "btn " + (active ? "btn-danger" : "btn-primary");
@@ -988,7 +1062,40 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           countEl.className = "badge mono " + (active ? "warn" : "");
         }
         if (caLink) {
-          caLink.style.opacity = active ? "1" : "0.55";
+          caLink.style.opacity = active ? "1" : "0.45";
+          caLink.setAttribute("aria-disabled", active ? "false" : "true");
+          if (active) {
+            caLink.removeAttribute("tabindex");
+          } else {
+            caLink.setAttribute("tabindex", "-1");
+          }
+        }
+        if (warnBox) {
+          const warnings = [];
+          if (bundle.listenerTlsMismatch) {
+            warnings.push(
+              "Hub listener is plain HTTP while pairing expects HTTPS (restart with -BindHost 0.0.0.0 -EnableTls)."
+            );
+          } else if (bundle.tlsEnabled === false) {
+            warnings.push("TLS is disabled on the Hub listener.");
+          }
+          if (bundle.caAvailable === false) {
+            warnings.push("CA certificate (certs/ca.crt) is missing on disk.");
+          }
+          if (bundle.certSanMatchesIp === false && bundle.selectedIp) {
+            warnings.push(
+              "TLS server cert SAN excludes selected IP " + bundle.selectedIp + "; regenerate certs cleanly."
+            );
+          }
+          if (warnings.length > 0) {
+            warnBox.textContent = warnings.join(" ");
+          } else {
+            warnBox.textContent =
+              "Pairing mode stays OFF by default. Enabling opens LAN download of certs/ca.crt for 5 minutes. " +
+              (bundle.listenerTlsActive
+                ? "TLS 1.3 active on Hub listener."
+                : "Only use on a trusted network and start Hub with -BindHost 0.0.0.0 -EnableTls.");
+          }
         }
         const sel = document.getElementById("pairing-ip-select");
         if (sel && Array.isArray(bundle.candidates)) {
@@ -1094,15 +1201,29 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       function updateTier2Banner(challenge) {
         const banner = document.getElementById("tier2-banner");
+        const countdownEl = document.getElementById("tier2-countdown");
         if (!challenge) {
-          tier2ExpiresMs = 0;
+          tier2DeadlinePerfMs = 0;
           banner.classList.remove("visible");
+          if (countdownEl) countdownEl.textContent = "0.0s remaining";
           return;
         }
-        tier2ExpiresMs = Number(challenge.expiresAtEpochMs || (Date.now() + 15000));
+        let remainingMs = Number(challenge.ttlSeconds);
+        if (Number.isFinite(remainingMs) && remainingMs > 0) {
+          remainingMs *= 1000;
+        } else if (Number.isFinite(Number(challenge.expiresAtEpochMs))) {
+          const delta = Number(challenge.expiresAtEpochMs) - Date.now();
+          remainingMs = delta > 0 ? delta : 15000;
+        } else {
+          remainingMs = 15000;
+        }
+        tier2DeadlinePerfMs = performance.now() + remainingMs;
         document.getElementById("tier2-title").textContent =
           "Tier-2 Confirmation Required: " + String(challenge.toolName || "");
         document.getElementById("tier2-summary").textContent = String(challenge.summary || "");
+        if (countdownEl) {
+          countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
+        }
         banner.classList.add("visible");
       }
 
@@ -1113,6 +1234,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const fill = document.getElementById("rms-fill");
         fill.style.width = pct + "%";
         fill.className = "rms-fill" + (pct >= 25 ? " hot" : "");
+        const track = document.getElementById("rms-track");
+        if (track) track.setAttribute("aria-valuenow", String(pct));
       }
 
       function applyStatePayload(data) {
@@ -1173,9 +1296,42 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         populateDeviceSelect("input-device-select", data.inputDevices || audio.inputDevices || [], data.activeInputDevice);
         populateDeviceSelect("output-device-select", data.outputDevices || audio.outputDevices || [], data.activeOutputDevice);
 
-        if (Array.isArray(data.recentTranscripts)) transcriptItems = data.recentTranscripts;
-        if (Array.isArray(data.recentTools)) toolItems = data.recentTools;
-        if (Array.isArray(data.memories)) renderMemories(data.memories);
+        if (Array.isArray(data.recentTranscripts) || Array.isArray(data.recentNotifications)) {
+          const serverItems = [];
+          const serverKeys = new Set();
+          if (Array.isArray(data.recentTranscripts)) {
+            for (const t of data.recentTranscripts) {
+              const k = buildTranscriptKey(t);
+              if (!serverKeys.has(k)) {
+                serverKeys.add(k);
+                serverItems.push(t);
+              }
+            }
+          }
+          if (Array.isArray(data.recentNotifications)) {
+            for (const n of data.recentNotifications) {
+              const norm = Object.assign({ type: "notification" }, n);
+              const k = buildTranscriptKey(norm);
+              if (!serverKeys.has(k)) {
+                serverKeys.add(k);
+                serverItems.push(norm);
+              }
+            }
+          }
+          const preservedLocal = [];
+          for (const localItem of transcriptItems) {
+            const lk = buildTranscriptKey(localItem);
+            if (!serverKeys.has(lk)) {
+              serverKeys.add(lk);
+              preservedLocal.push(localItem);
+            }
+          }
+          transcriptItems = preservedLocal.concat(serverItems).slice(-MAX_FEED_ITEMS);
+        }
+        if (Array.isArray(data.recentTools)) {
+          toolItems = data.recentTools.slice(-MAX_FEED_ITEMS);
+        }
+        renderMemories(Array.isArray(data.memories) ? data.memories : memoryItems);
         if ("pendingTier2" in data) updateTier2Banner(data.pendingTier2);
         if ("rms" in data) updateRmsMeter(data.rms);
         if ("pairingActive" in data && latestPairingBundle) {
@@ -1224,34 +1380,68 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       async function refreshHealth() {
         try {
           const resp = await fetch("/health", { headers: { "Accept": "application/json" } });
+          if (!resp.ok) {
+            setActionLog("Health HTTP " + resp.status + " error.");
+            return;
+          }
           const data = await resp.json();
           applyStatePayload(Object.assign({}, latestState || {}, data));
         } catch (err) {
-          document.getElementById("action-log").textContent = "Health fetch failed: " + String(err);
+          setActionLog("Health fetch failed: " + String(err));
         }
       }
 
       function connectUiSocket() {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        if (manualPageUnload) return;
+        const prev = uiSocket;
+        if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+          try { prev.close(); } catch (_) {}
+        }
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const ws = new WebSocket(proto + "//" + window.location.host + "/ws/ui");
         uiSocket = ws;
 
         ws.onopen = () => {
+          if (uiSocket !== ws) return;
+          reconnectAttempt = 0;
           setDot("ws-dot", "ok");
           document.getElementById("ws-label").textContent = "Live WS";
-          document.getElementById("action-log").textContent = "Connected to /ws/ui live stream.";
+          setActionLog("Connected to /ws/ui live stream.");
         };
-        ws.onclose = () => {
+        ws.onerror = () => {
+          if (uiSocket !== ws) return;
+          setDot("ws-dot", "warn");
+        };
+        ws.onclose = (ev) => {
+          if (uiSocket !== ws) return;
+          uiSocket = null;
+          if (manualPageUnload) return;
+          if (ev && ev.code === 1008) {
+            setDot("ws-dot", "err");
+            document.getElementById("ws-label").textContent = "Auth Blocked";
+            setActionLog(
+              "WebSocket closed (1008 auth/Origin rejection). Verify localhost Origin/Host or Bearer token, then click Refresh."
+            );
+            return;
+          }
           setDot("ws-dot", "warn");
           document.getElementById("ws-label").textContent = "Reconnecting";
-          setTimeout(connectUiSocket, 1500);
+          const baseDelay = Math.min(30000, Math.round(1000 * Math.pow(2, reconnectAttempt)));
+          const jitter = Math.round(Math.random() * 400);
+          reconnectAttempt = Math.min(5, reconnectAttempt + 1);
+          reconnectTimer = setTimeout(connectUiSocket, baseDelay + jitter);
         };
         ws.onmessage = (ev) => {
+          if (uiSocket !== ws) return;
           let msg = null;
           try { msg = JSON.parse(ev.data); } catch (_) { return; }
           if (!msg || !msg.type) return;
           if (msg.type === "state_snapshot") {
             applyStatePayload(msg);
+          } else if (msg.type === "error") {
+            setActionLog("Error: " + String(msg.message || "Unknown server error"));
           } else if (msg.type === "rms") {
             updateRmsMeter(msg.rms);
             if (msg.fsmState) renderFsm(msg.fsmState);
@@ -1266,12 +1456,29 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               last.source === msg.source
             ) {
               last.text = String(last.text || "") + String(msg.text || "");
+              const tFeed = document.getElementById("transcript-feed");
+              const streamKey = String(msg.role || "") + "|" + String(msg.source || "");
+              const lastNode = tFeed ? tFeed.lastElementChild : null;
+              if (lastNode && lastNode.dataset && lastNode.dataset.streamKey === streamKey) {
+                const txtNode = lastNode.querySelector(".feed-text");
+                if (txtNode) {
+                  txtNode.textContent = last.text;
+                  tFeed.scrollTop = tFeed.scrollHeight;
+                  return;
+                }
+              }
             } else {
               transcriptItems.push(msg);
+              if (transcriptItems.length > MAX_FEED_ITEMS) {
+                transcriptItems = transcriptItems.slice(-MAX_FEED_ITEMS);
+              }
             }
             renderFeedItems();
           } else if (msg.type === "tool_event") {
             toolItems.push(msg);
+            if (toolItems.length > MAX_FEED_ITEMS) {
+              toolItems = toolItems.slice(-MAX_FEED_ITEMS);
+            }
             renderFeedItems();
           } else if (msg.type === "tier2_challenge") {
             updateTier2Banner(msg);
@@ -1288,56 +1495,79 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       }
 
       setInterval(() => {
-        if (tier2ExpiresMs > 0) {
-          const rem = Math.max(0, (tier2ExpiresMs - Date.now()) / 1000);
+        const nowPerf = performance.now();
+        if (tier2DeadlinePerfMs > 0) {
+          const rem = Math.max(0, (tier2DeadlinePerfMs - nowPerf) / 1000);
           document.getElementById("tier2-countdown").textContent = rem.toFixed(1) + "s remaining";
           if (rem <= 0) updateTier2Banner(null);
+        }
+        if (pairingDeadlinePerfMs > 0) {
+          const pRem = Math.max(0, (pairingDeadlinePerfMs - nowPerf) / 1000);
+          const countEl = document.getElementById("pairing-countdown");
+          if (countEl) {
+            countEl.textContent = pRem > 0 ? (Math.ceil(pRem) + "s active") : "Disabled";
+            if (pRem <= 0) {
+              pairingDeadlinePerfMs = 0;
+              countEl.className = "badge mono";
+            }
+          }
         }
       }, 200);
 
       document.getElementById("refresh-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "get_snapshot" });
+        if (!sendUiCmd({ type: "get_snapshot" })) {
+          connectUiSocket();
+        }
         refreshHealth();
       });
       document.getElementById("toggle-listen-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "toggle_listen" });
+        sendUiCmd({ type: "toggle_listen" }, "toggle listening");
       });
       document.getElementById("toggle-mute-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "toggle_mute" });
+        sendUiCmd({ type: "toggle_mute" }, "toggle mute");
       });
       document.getElementById("barge-in-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "barge_in" });
+        sendUiCmd({ type: "barge_in" }, "trigger interrupt");
       });
       document.getElementById("local-only-btn").addEventListener("click", () => {
         const curLocal = Boolean(latestState && (latestState.localOnly || latestState.circuitState === "OPEN"));
-        sendUiCmd({ type: "set_local_only", localOnly: !curLocal });
+        sendUiCmd({ type: "set_local_only", localOnly: !curLocal }, "switch cloud/local mode");
       });
       document.getElementById("listening-mode-select").addEventListener("change", (e) => {
-        sendUiCmd({ type: "set_listening_mode", mode: e.target.value });
+        sendUiCmd({ type: "set_listening_mode", mode: e.target.value }, "update listening mode");
       });
       document.getElementById("audio-profile-select").addEventListener("change", (e) => {
-        sendUiCmd({ type: "set_audio_profile", profile: e.target.value });
+        sendUiCmd({ type: "set_audio_profile", profile: e.target.value }, "update audio profile");
       });
       document.getElementById("apply-devices-btn").addEventListener("click", () => {
-        sendUiCmd({
-          type: "set_devices",
-          inputDevice: document.getElementById("input-device-select").value,
-          outputDevice: document.getElementById("output-device-select").value
-        });
+        sendUiCmd(
+          {
+            type: "set_devices",
+            inputDevice: document.getElementById("input-device-select").value,
+            outputDevice: document.getElementById("output-device-select").value
+          },
+          "apply audio devices"
+        );
       });
       document.getElementById("tier2-confirm-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "tier2_response", approved: true });
+        sendUiCmd({ type: "tier2_response", approved: true }, "confirm Tier-2 action");
       });
       document.getElementById("tier2-cancel-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "tier2_response", approved: false });
+        sendUiCmd({ type: "tier2_response", approved: false }, "cancel Tier-2 action");
       });
 
       function submitQuickCommand() {
         const input = document.getElementById("quick-command-input");
         const val = input.value.trim();
-        if (!val) return;
+        if (!val) {
+          setActionLog("Enter a command first.");
+          input.focus();
+          return;
+        }
+        if (!sendUiCmd({ type: "text_command", text: val }, "send command")) {
+          return;
+        }
         input.value = "";
-        sendUiCmd({ type: "text_command", text: val });
       }
       document.getElementById("quick-command-btn").addEventListener("click", submitQuickCommand);
       document.getElementById("quick-command-input").addEventListener("keydown", (e) => {
@@ -1367,8 +1597,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const cEl = document.getElementById("mem-category-select");
         const key = kEl.value.trim();
         const value = vEl.value.trim();
-        if (!key || !value) return;
-        sendUiCmd({ type: "remember_memory", key: key, category: cEl.value, value: value });
+        if (!key || !value) {
+          setActionLog("Enter both a memory key and value before saving.");
+          return;
+        }
+        if (!sendUiCmd({ type: "remember_memory", key: key, category: cEl.value, value: value }, "save memory")) {
+          return;
+        }
         kEl.value = "";
         vEl.value = "";
       }
@@ -1390,35 +1625,76 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
         btn.dataset.armed = "0";
         btn.textContent = "Wipe All";
-        sendUiCmd({ type: "clear_memories" });
+        sendUiCmd({ type: "clear_memories" }, "wipe memories");
       });
 
       const pairingModal = document.getElementById("pairing-modal");
+      function getPairingFocusable() {
+        return Array.from(
+          pairingModal.querySelectorAll(
+            'button:not([disabled]), select:not([disabled]), input:not([disabled]), a[href]:not([aria-disabled="true"])'
+          )
+        );
+      }
       function closePairingModal() {
         pairingModal.classList.remove("open");
+        if (previousModalFocus && typeof previousModalFocus.focus === "function") {
+          previousModalFocus.focus();
+        }
+        previousModalFocus = null;
       }
       document.getElementById("pair-android-btn").addEventListener("click", () => {
+        previousModalFocus = document.activeElement;
         pairingModal.classList.add("open");
         const sel = document.getElementById("pairing-ip-select");
-        sendUiCmd({ type: "get_pairing_payload", hostIp: sel ? sel.value : "" });
+        sendUiCmd({ type: "get_pairing_payload", hostIp: sel ? sel.value : "" }, "load pairing payload");
+        const focusTarget = document.getElementById("pairing-close-btn");
+        if (focusTarget) focusTarget.focus();
       });
       document.getElementById("pairing-close-btn").addEventListener("click", closePairingModal);
       pairingModal.addEventListener("click", (e) => {
         if (e.target === pairingModal) closePairingModal();
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && pairingModal.classList.contains("open")) closePairingModal();
+        if (!pairingModal.classList.contains("open")) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closePairingModal();
+          return;
+        }
+        if (e.key === "Tab") {
+          const items = getPairingFocusable();
+          if (items.length === 0) return;
+          const first = items[0];
+          const last = items[items.length - 1];
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       });
       document.getElementById("pairing-toggle-btn").addEventListener("click", () => {
         const isActive = Boolean(latestPairingBundle && latestPairingBundle.pairingActive);
         const sel = document.getElementById("pairing-ip-select");
-        sendUiCmd({
-          type: isActive ? "disable_pairing" : "enable_pairing",
-          hostIp: sel ? sel.value : ""
-        });
+        sendUiCmd(
+          {
+            type: isActive ? "disable_pairing" : "enable_pairing",
+            hostIp: sel ? sel.value : ""
+          },
+          "toggle pairing window"
+        );
       });
       document.getElementById("pairing-ip-select").addEventListener("change", (e) => {
-        sendUiCmd({ type: "get_pairing_payload", hostIp: e.target.value });
+        sendUiCmd({ type: "get_pairing_payload", hostIp: e.target.value }, "update pairing IP");
+      });
+      document.getElementById("download-ca-link").addEventListener("click", (e) => {
+        if (e.currentTarget.getAttribute("aria-disabled") === "true") {
+          e.preventDefault();
+          setActionLog("Enable 5-Min Pairing first before downloading ca.crt.");
+        }
       });
       document.getElementById("copy-pairing-btn").addEventListener("click", async () => {
         const txt = document.getElementById("pairing-json-box").textContent || "";
@@ -1426,22 +1702,21 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(txt);
-            document.getElementById("action-log").textContent = "Copied Android pairing JSON to clipboard.";
+            setActionLog("Copied Android pairing JSON to clipboard.");
           }
         } catch (err) {
-          document.getElementById("action-log").textContent = "Copy failed: " + String(err);
+          setActionLog("Copy failed: " + String(err));
         }
       });
 
       document.getElementById("reload-keys-btn").addEventListener("click", async () => {
         const token = document.getElementById("bearer-input").value.trim();
-        const logEl = document.getElementById("action-log");
         if (!token) {
           if (sendUiCmd({ type: "reload_keys" })) {
-            logEl.textContent = "Triggered localhost key reload via /ws/ui.";
+            setActionLog("Triggered localhost key reload via /ws/ui.");
             return;
           }
-          logEl.textContent = "Enter OMNI_MCP_BEARER_TOKEN when WS is disconnected.";
+          setActionLog("Enter OMNI_MCP_BEARER_TOKEN when WS is disconnected.");
           return;
         }
         try {
@@ -1449,11 +1724,24 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             method: "POST",
             headers: { "Authorization": "Bearer " + token }
           });
+          if (!resp.ok) {
+            const errTxt = await resp.text();
+            setActionLog("Reload HTTP " + resp.status + ": " + errTxt);
+            return;
+          }
           const body = await resp.json();
-          logEl.textContent = "Reload HTTP " + resp.status + ": " + JSON.stringify(body);
+          setActionLog("Reload HTTP " + resp.status + ": " + JSON.stringify(body));
           await refreshHealth();
         } catch (err) {
-          logEl.textContent = "Reload request failed: " + String(err);
+          setActionLog("Reload request failed: " + String(err));
+        }
+      });
+
+      window.addEventListener("pagehide", () => {
+        manualPageUnload = true;
+        clearTimeout(reconnectTimer);
+        if (uiSocket) {
+          try { uiSocket.close(1000, "pagehide"); } catch (_) {}
         }
       });
 

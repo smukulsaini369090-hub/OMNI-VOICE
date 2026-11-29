@@ -1,18 +1,20 @@
 [Unit]
-Description=OMNI-VOICE Linux Native MCP Spoke Daemon
+Description=OMNI-VOICE Core Hub & Linux Control Service
 Documentation=https://github.com/omni-voice/omni-voice
 After=graphical-session.target pipewire.service dbus.service
 Wants=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/env uv run --no-sync python -m omni_mcp_linux.server
+# Core Hub spawns the native Linux stdio MCP spoke with a live stdin pipe.
+ExecStart=/usr/bin/env uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --no-proxy-headers
 Restart=on-failure
 RestartSec=3
 StandardInput=null
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONUNBUFFERED=1
+ReadWritePaths=%h/.local/share/omni-voice
 
 # Sandboxing & privilege hardening
 NoNewPrivileges=yes

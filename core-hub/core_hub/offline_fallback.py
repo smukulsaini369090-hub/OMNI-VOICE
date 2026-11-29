@@ -7,8 +7,10 @@ import importlib
 import importlib.util
 import inspect
 import json
+import re
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -35,6 +37,7 @@ from shared_contracts import (
     ToolError,
     ToolErrorCode,
     ToolResultEnvelope,
+    inline_schema_defs,
 )
 
 from core_hub.config import HubSettings
@@ -49,6 +52,117 @@ if TYPE_CHECKING:
 _LOGGER = structlog.get_logger(__name__)
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_TAG_WRAPPER_RE = re.compile(r"</?untrusted_os_data[^>]*>", re.IGNORECASE)
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s,;\"'()<>]+")
+_POSIX_PATH_RE = re.compile(r"(?<!\w)/(?:[\w.-]+/)+[\w.-]*")
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_KV_PAIR_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*=([^\s,;]+)")
+_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def sanitize_speech_first_reply(raw_text: str) -> str:
+    """Convert raw model/tool output into crisp speech-safe prose without paths, JSON, or tags."""
+    text = str(raw_text or "")
+    text = _ANSI_ESC_RE.sub("", text)
+    text = _TAG_WRAPPER_RE.sub(" ", text)
+    text = text.replace("[TAG_STRIPPED]", " ")
+    text = _FENCE_RE.sub(r" \1 ", text)
+    text = _WIN_PATH_RE.sub("that location", text)
+    text = _POSIX_PATH_RE.sub("that location", text)
+    text = _UUID_RE.sub("", text)
+    text = _KV_PAIR_RE.sub(lambda m: f" {m.group(1)} ", text)
+    text = text.replace("{", " ").replace("}", " ").replace("[", " ").replace("]", " ")
+    text = re.sub(r"[*_`#>]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ,;:")
+    return text or "Done."
+
+
+def format_tool_result_for_speech(
+    tool_name: str,
+    tool_result: ToolResultEnvelope | None,
+) -> str:
+    """Render structured MCP ToolResultEnvelope concisely for spoken TTS output."""
+    if tool_result is None:
+        return "Done."
+    if tool_result.error is not None:
+        return sanitize_speech_first_reply(tool_result.error.message)
+    data = tool_result.data if isinstance(tool_result.data, dict) else {}
+
+    if tool_name == "shell.safe_run":
+        cmd_id = str(data.get("commandId") or "")
+        stdout_raw = str(data.get("quarantinedStdout") or "")
+        m_up = re.search(r"uptimeSeconds=(\d+)", stdout_raw)
+        if cmd_id == "system_uptime" and m_up:
+            secs = int(m_up.group(1))
+            mins, rem_s = divmod(secs, 60)
+            hrs, mins = divmod(mins, 60)
+            if hrs > 0:
+                return f"System uptime is {hrs} hours and {mins} minutes."
+            if mins > 0:
+                return f"System uptime is {mins} minutes."
+            return f"System uptime is {rem_s} seconds."
+        cleaned_out = sanitize_speech_first_reply(stdout_raw)
+        if cleaned_out and cleaned_out != "Done.":
+            return cleaned_out[:180]
+        return "System check finished."
+
+    if tool_name == "system.power":
+        pct = data.get("batteryPercent")
+        ac = data.get("onAcPower")
+        if pct is not None:
+            ac_note = "and plugged into AC power" if ac else "on battery"
+            return f"Battery is at {pct} percent {ac_note}."
+        act = str(data.get("action") or "power check").replace("_", " ")
+        return f"Completed {act}."
+
+    if tool_name == "system.volume_brightness":
+        vol = data.get("volumePercent")
+        bri = data.get("brightnessPercent")
+        parts: list[str] = []
+        if vol is not None:
+            parts.append(f"volume at {vol} percent")
+        if bri is not None:
+            parts.append(f"brightness at {bri} percent")
+        if parts:
+            return f"Adjusted {' and '.join(parts)}."
+        return "Audio or display setting updated."
+
+    if tool_name == "file.search":
+        matches = data.get("matches")
+        count = len(matches) if isinstance(matches, list) else data.get("count", 0)
+        return f"Found {count} matching file{'s' if count != 1 else ''}."
+
+    if tool_name == "news.briefing":
+        items = data.get("items")
+        if isinstance(items, list) and items:
+            first_hl = sanitize_speech_first_reply(str(items[0].get("headline") or ""))
+            return f"Here is the top headline: {first_hl}."
+        return "News briefing is ready."
+
+    if tool_name == "notifications.triage":
+        notifs = data.get("notifications")
+        cnt = len(notifs) if isinstance(notifs, list) else 0
+        return f"Checked notifications; found {cnt} item{'s' if cnt != 1 else ''}."
+
+    if tool_name == "memory.remember":
+        mem = data.get("memory")
+        if isinstance(mem, dict) and mem.get("key"):
+            return f"Saved your preference for {sanitize_speech_first_reply(str(mem['key']))}."
+        return "Saved that to memory."
+
+    if tool_name == "memory.recall":
+        mems = data.get("memories")
+        cnt = len(mems) if isinstance(mems, list) else int(data.get("count") or 0)
+        return f"Recalled {cnt} saved memor{'y' if cnt == 1 else 'ies'}."
+
+    if tool_name == "clipboard.manage":
+        return "Clipboard updated."
+
+    friendly = tool_name.replace(".", " ").replace("_", " ")
+    return sanitize_speech_first_reply(f"Completed {friendly}.")
 
 
 class CircuitState(StrEnum):
@@ -117,6 +231,7 @@ class FasterWhisperSttBackend:
         self._model_size = model_size
         self._transcribe_fn = transcribe_fn
         self._model: Any | None = None
+        self._load_lock = threading.Lock()
         self._package_available = importlib.util.find_spec("faster_whisper") is not None
 
     @property
@@ -125,16 +240,21 @@ class FasterWhisperSttBackend:
         return self._transcribe_fn is not None or self._package_available
 
     def _transcribe_with_faster_whisper(self, pcm_16khz: bytes) -> str:
-        if self._model is None:
-            fw_module = importlib.import_module("faster_whisper")
-            whisper_cls = fw_module.WhisperModel
-            self._model = whisper_cls(self._model_size, device="cpu", compute_type="int8")
+        if not pcm_16khz:
+            return ""
+        with self._load_lock:
+            if self._model is None:
+                fw_module = importlib.import_module("faster_whisper")
+                whisper_cls = fw_module.WhisperModel
+                self._model = whisper_cls(self._model_size, device="cpu", compute_type="int8")
         audio_f32 = pcm16_to_float32(pcm_16khz) / 32768.0
         segments, _info = self._model.transcribe(audio_f32, beam_size=1, vad_filter=False)
         return " ".join(str(seg.text).strip() for seg in segments).strip()
 
     async def transcribe(self, pcm_16khz: bytes) -> str:
         """Transcribe 16 kHz PCM audio locally without any network access."""
+        if not pcm_16khz:
+            return ""
         if self._transcribe_fn is not None:
             out = self._transcribe_fn(pcm_16khz)
             if inspect.isawaitable(out):
@@ -197,7 +317,9 @@ class OllamaLlmBackend:
                     "function": {
                         "name": spec.name,
                         "description": spec.description,
-                        "parameters": spec.input_model.model_json_schema(by_alias=True),
+                        "parameters": inline_schema_defs(
+                            spec.input_model.model_json_schema(by_alias=True)
+                        ),
                     },
                 }
             )
@@ -276,10 +398,14 @@ class OllamaLlmBackend:
                         raw_response=json.dumps(body),
                     )
 
-        # Fallback: parse JSON object embedded in content if tool_calls omitted
-        if content.startswith("{") and content.endswith("}"):
+        # Fallback: parse JSON object in content or fenced markdown if tool_calls omitted
+        candidate_json = content
+        fence_match = _FENCE_RE.search(content)
+        if fence_match:
+            candidate_json = fence_match.group(1).strip()
+        if candidate_json.startswith("{") and candidate_json.endswith("}"):
             try:
-                parsed_json = json.loads(content)
+                parsed_json = json.loads(candidate_json)
                 if isinstance(parsed_json, dict) and isinstance(parsed_json.get("toolName"), str):
                     args_obj = parsed_json.get("arguments", {})
                     return OfflineLlmDecision(
@@ -361,22 +487,28 @@ class PiperTtsBackend:
             win32_mod: Any = importlib.import_module("win32com.client")
         except ImportError:
             return b""
-        comtypes_mod.CoInitialize()
+        com_initialized = False
+        try:
+            comtypes_mod.CoInitialize()
+            com_initialized = True
+        except OSError:
+            com_initialized = False
         try:
             voice = win32_mod.Dispatch("SAPI.SpVoice")
             stream = win32_mod.Dispatch("SAPI.SpMemoryStream")
             fmt = win32_mod.Dispatch("SAPI.SpAudioFormat")
-            fmt.Type = 24  # SAFT24kHz16BitMono
+            fmt.Type = 26  # SAFT24kHz16BitMono
             stream.Format = fmt
             voice.AudioOutputStream = stream
             voice.Speak(text)
             raw = bytes(stream.GetData())
-            return raw
+            return raw[: len(raw) & ~1]
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("sapi_tts.unavailable", error=str(exc))
             return b""
         finally:
-            comtypes_mod.CoUninitialize()
+            if com_initialized:
+                comtypes_mod.CoUninitialize()
 
     async def synthesize(self, text: str) -> bytes:
         """Synthesize 24 kHz 16-bit mono PCM audio locally."""
@@ -396,16 +528,26 @@ class PiperTtsBackend:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout_bytes, stderr_bytes = await proc.communicate(text.encode("utf-8"))
-            if proc.returncode == 0 and stdout_bytes:
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(text.encode("utf-8")),
+                    timeout=15.0,
+                )
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
+            even_stdout = stdout_bytes[: len(stdout_bytes) & ~1] if stdout_bytes else b""
+            if proc.returncode == 0 and even_stdout:
                 if self._source_sample_rate != OUTPUT_SAMPLE_RATE:
                     return await asyncio.to_thread(
                         resample_pcm16,
-                        stdout_bytes,
+                        even_stdout,
                         self._source_sample_rate,
                         OUTPUT_SAMPLE_RATE,
                     )
-                return stdout_bytes
+                return even_stdout
             _LOGGER.warning(
                 "piper_tts.subprocess_failed",
                 returncode=proc.returncode,
@@ -637,18 +779,13 @@ class OfflineCircuitBreaker:
                             spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
                         ),
                     )
-            if not reply_text and tool_result is not None:
-                if tool_result.ok:
-                    summary = (
-                        ", ".join(f"{k}={v}" for k, v in tool_result.data.items())
-                        if isinstance(tool_result.data, dict) and tool_result.data
-                        else "ok"
-                    )
-                    reply_text = f"Executed {decision.tool_name}: {summary[:160]}"
+            if tool_result is not None:
+                if reply_text:
+                    reply_text = sanitize_speech_first_reply(reply_text)
                 else:
-                    reply_text = (
-                        tool_result.error.message if tool_result.error else "Action failed."
-                    )
+                    reply_text = format_tool_result_for_speech(decision.tool_name, tool_result)
+        if reply_text:
+            reply_text = sanitize_speech_first_reply(reply_text)
 
         tts_pcm = await self._tts_backend.synthesize(reply_text or "Done.")
         return OfflineTurnResult(

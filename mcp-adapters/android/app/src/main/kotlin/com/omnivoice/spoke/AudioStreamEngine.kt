@@ -11,6 +11,8 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -108,10 +110,17 @@ class AudioStreamEngine(
     private val onUplinkFrame: (ByteArray) -> Unit,
 ) {
     private val ringBuffer = PcmRingBuffer(OUTPUT_RING_CAPACITY_BYTES)
+    private val playbackLock = Any()
     private val muted = AtomicBoolean(false)
     private val capturing = AtomicBoolean(false)
     private val playing = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+
+    @Volatile
+    private var captureJob: Job? = null
+
+    @Volatile
+    private var playbackJob: Job? = null
 
     @Volatile
     private var audioRecord: AudioRecord? = null
@@ -148,12 +157,14 @@ class AudioStreamEngine(
     fun flushBargeIn(): Double {
         val startNs = System.nanoTime()
         ringBuffer.flush()
-        runCatching {
-            audioTrack?.let { track ->
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause()
+        synchronized(playbackLock) {
+            runCatching {
+                audioTrack?.let { track ->
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                    }
+                    track.flush()
                 }
-                track.flush()
             }
         }
         return (System.nanoTime() - startNs) / 1_000_000.0
@@ -162,6 +173,7 @@ class AudioStreamEngine(
     @SuppressLint("MissingPermission")
     suspend fun startCaptureLoop(scope: CoroutineScope) = withContext(Dispatchers.IO) {
         if (released.get() || !capturing.compareAndSet(false, true)) return@withContext
+        captureJob = kotlin.coroutines.coroutineContext[Job]
 
         val minBuf = AudioRecord.getMinBufferSize(
             INPUT_SAMPLE_RATE_HZ,
@@ -194,10 +206,21 @@ class AudioStreamEngine(
             record.startRecording()
             while (isActive && capturing.get() && !released.get()) {
                 var offset = 0
+                var fatalReadError = false
                 while (offset < INPUT_FRAME_BYTES && isActive && capturing.get()) {
                     val read = record.read(frame, offset, INPUT_FRAME_BYTES - offset)
-                    if (read <= 0) break
+                    if (read == AudioRecord.ERROR_DEAD_OBJECT || read == AudioRecord.ERROR_INVALID_OPERATION) {
+                        fatalReadError = true
+                        break
+                    }
+                    if (read <= 0) {
+                        delay(20L)
+                        break
+                    }
                     offset += read
+                }
+                if (fatalReadError) {
+                    break
                 }
                 if (offset == INPUT_FRAME_BYTES) {
                     if (muted.get()) {
@@ -213,21 +236,41 @@ class AudioStreamEngine(
 
     private fun launchPlaybackLoop(scope: CoroutineScope) {
         if (!playing.compareAndSet(false, true)) return
-        scope.launch(Dispatchers.IO) {
+        playbackJob = scope.launch(Dispatchers.IO) {
             val chunk = ByteArray(OUTPUT_FRAME_BYTES_20MS)
             while (isActive && playing.get() && !released.get()) {
                 val track = audioTrack
                 if (track == null || ringBuffer.availableToRead() == 0) {
-                    kotlinx.coroutines.delay(5L)
+                    delay(5L)
                     continue
                 }
                 val genBefore = ringBuffer.flushGeneration()
                 val readBytes = ringBuffer.read(chunk, 0, chunk.size)
-                if (readBytes > 0 && ringBuffer.flushGeneration() == genBefore) {
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        runCatching { track.play() }
+                if (readBytes > 0) {
+                    var offset = 0
+                    while (offset < readBytes && isActive && playing.get() && !released.get()) {
+                        val written = synchronized(playbackLock) {
+                            if (released.get() || ringBuffer.flushGeneration() != genBefore) {
+                                -1
+                            } else {
+                                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                    runCatching { track.play() }
+                                }
+                                track.write(
+                                    chunk,
+                                    offset,
+                                    readBytes - offset,
+                                    AudioTrack.WRITE_NON_BLOCKING,
+                                )
+                            }
+                        }
+                        if (written < 0) break
+                        if (written == 0) {
+                            delay(5L)
+                        } else {
+                            offset += written
+                        }
                     }
-                    track.write(chunk, 0, readBytes, AudioTrack.WRITE_BLOCKING)
                 }
             }
             playing.set(false)
@@ -294,6 +337,8 @@ class AudioStreamEngine(
         if (!released.compareAndSet(false, true)) return
         capturing.set(false)
         playing.set(false)
+        playbackJob?.cancel()
+        captureJob?.cancel()
         ringBuffer.flush()
 
         runCatching { aec?.release() }
@@ -313,14 +358,16 @@ class AudioStreamEngine(
         }
         audioRecord = null
 
-        runCatching {
-            audioTrack?.let { track ->
-                track.pause()
-                track.flush()
-                track.release()
+        synchronized(playbackLock) {
+            runCatching {
+                audioTrack?.let { track ->
+                    track.pause()
+                    track.flush()
+                    track.release()
+                }
             }
+            audioTrack = null
         }
-        audioTrack = null
     }
 
     companion object {

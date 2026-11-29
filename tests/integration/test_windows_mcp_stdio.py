@@ -825,3 +825,217 @@ async def test_winrt_probe_awaits_iasyncoperation_and_handles_allowed_and_denied
     assert len(allowed_out.notifications) == 1
     assert allowed_out.notifications[0].app_name == "ContosoChat"
     assert "Meeting Alert" in allowed_out.notifications[0].quarantined_payload
+
+
+async def test_windows_spoke_hardening_com_schemas_security_and_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E-CRIT-01..04, E-HIGH-01..08, E-MED-01/02/06, NEW-2C-02: Windows spoke A-to-Z fixes."""
+    import mcp.types as mtypes
+    from core_hub.mcp_router import _extract_envelope_from_mcp_result
+    from omni_mcp_windows import notifications as win_notif
+    from omni_mcp_windows import screen_capture as win_screen
+    from omni_mcp_windows import system_control as win_sys
+    from omni_mcp_windows import uia_control as win_uia
+
+    server, state = _build_test_server(tmp_path)
+
+    # 1. E-HIGH-01: tools/list must contain zero dangling $ref or $defs anywhere
+    def _has_ref_or_defs(node: Any) -> bool:
+        if isinstance(node, dict):
+            if "$ref" in node or "$defs" in node:
+                return True
+            return any(_has_ref_or_defs(v) for v in node.values())
+        if isinstance(node, list):
+            return any(_has_ref_or_defs(v) for v in node)
+        return False
+
+    for tool_desc in await server.list_tools():
+        assert not _has_ref_or_defs(tool_desc["inputSchema"]), tool_desc["name"]
+        assert not _has_ref_or_defs(tool_desc["outputSchema"]), tool_desc["name"]
+
+    # 2. E-CRIT-02: McpRouter._extract_envelope_from_mcp_result preserves quarantined=True
+    rpc = await server.handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "shell.safe_run", "arguments": {"commandId": "system_uptime"}},
+        }
+    )
+    assert rpc is not None
+    extracted = _extract_envelope_from_mcp_result(
+        mtypes.CallToolResult.model_validate(rpc["result"]),
+        tool_name="shell.safe_run",
+        platform=OsPlatform.WINDOWS,
+        latency_ms=4.2,
+    )
+    assert extracted.ok is True
+    assert extracted.quarantined is True
+
+    # 3. E-HIGH-05: Non-dict JSON-RPC payloads return -32600 instead of AttributeError
+    for bad_line in ("[1, 2]", "123", "null"):
+        err_rpc = await server.handle_jsonrpc_request(bad_line)
+        assert err_rpc is not None
+        assert err_rpc["error"]["code"] == -32600
+
+    # 4. E-CRIT-04: cmd / powershell / pwsh / python removed from Tier-1 & flags blocked
+    for interp in ("cmd", "powershell", "pwsh", "python"):
+        assert interp not in win_uia.ALLOWED_APP_ALIASES
+    res_py = await server.call_tool(
+        "app.launch", {"appIdentifier": "python", "launchArgs": ["-c", "print(1)"]}
+    )
+    assert res_py.ok is False and res_py.error is not None
+    assert res_py.error.code in {
+        ToolErrorCode.POLICY_TIER_3_BLOCKED,
+        ToolErrorCode.POLICY_TIER_2_REQUIRED,
+        ToolErrorCode.TARGET_NOT_FOUND,
+    }
+
+    # 5. E-CRIT-01: _node_cache holds no raw COM object and com_thread_scope uses MTA
+    win_uia_src = await asyncio.to_thread(Path(win_uia.__file__).read_text, encoding="utf-8")
+    assert "CoInitializeEx" in win_uia_src
+    await server.call_tool("ui.inspect", {})
+    for cached_snap, cached_meta in server._uia._node_cache.values():  # noqa: SLF001
+        assert isinstance(cached_snap, UiNodeSnapshot)
+        assert isinstance(cached_meta, tuple)
+
+    # 6. E-HIGH-02: ui.click fails closed when foreground metadata is (None, "")
+    empty_fg_ctrl = WindowsUiaController(
+        foreground_provider=lambda: (None, ""),
+        coord_clicker=lambda _x, _y, _t: True,
+    )
+    with pytest.raises(win_uia.WindowsToolError) as exc_fg:
+        await empty_fg_ctrl.ui_click(UiClickInput(coordinates=[10, 10]))
+    assert exc_fg.value.code == ToolErrorCode.PRIVACY_REDACTED
+
+    # 7. E-HIGH-03: screen.capture_safe rejects TOCTOU window switch after capture
+    calls = {"n": 0}
+
+    def _switching_fg() -> tuple[str | None, str | None, tuple[int, int, int, int] | None]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ("notepad.exe", "notes.txt", (10, 10, 400, 400))
+        return ("Bitwarden.exe", "Bitwarden Vault", (10, 10, 400, 400))
+
+    toctou_screen = win_screen.ScreenCaptureService(
+        foreground_provider=_switching_fg,
+        grab_region=lambda _b: Image.new("RGB", (200, 200), color=(1, 2, 3)),
+        min_interval_seconds=0.0,
+    )
+    with pytest.raises(win_uia.WindowsToolError) as exc_toctou:
+        await toctou_screen.capture_safe(
+            TOOL_REGISTRY["screen.capture_safe"].input_model.model_validate({})
+        )
+    assert exc_toctou.value.code == ToolErrorCode.PRIVACY_REDACTED
+
+    # 8. E-HIGH-04: UIPI ERROR_ACCESS_DENIED (5) maps to PERMISSION_REQUIRED
+    def _uipi_denied_actor(_hwnd: int, _action: str) -> bool:
+        err = OSError("Access is denied")
+        err.winerror = 5  # type: ignore[attr-defined]
+        raise err
+
+    uipi_srv = WindowsMcpServer(
+        uia_controller=WindowsUiaController(
+            foreground_provider=lambda: ("notepad.exe", "notes.txt - Notepad"),
+            window_lister=lambda: [
+                WindowSnapshot(101, "notes.txt - Notepad", "notepad.exe", (0, 0, 500, 500))
+            ],
+            window_actor=_uipi_denied_actor,
+        )
+    )
+    res_uipi = await uipi_srv.call_tool("app.focus", {"targetQuery": "notepad", "action": "focus"})
+    assert res_uipi.ok is False and res_uipi.error is not None
+    assert res_uipi.error.code == ToolErrorCode.PERMISSION_REQUIRED
+
+    # 9. E-HIGH-07 & NEW-2C-02: notifications static imports + UIA ignores browser settings
+    notif_src = await asyncio.to_thread(Path(win_notif.__file__).read_text, encoding="utf-8")
+    assert "importlib.import_module(" not in notif_src
+
+    class _FakeChild:
+        def __init__(
+            self,
+            name: str,
+            cls: str = "TextBlock",
+            kids: list[Any] | None = None,
+        ) -> None:
+            self.Name = name
+            self.ClassName = cls
+            self.ProcessId = 100
+            self._kids = kids or []
+
+        def GetChildren(self) -> list[Any]:
+            return self._kids
+
+    fake_root = _FakeChild(
+        "Desktop",
+        "#32769",
+        kids=[
+            _FakeChild(
+                "Chrome Notification Settings",
+                "Chrome_WidgetWin_1",
+                kids=[_FakeChild("Secret Token Page")],
+            ),
+            _FakeChild(
+                "New notification",
+                "Windows.UI.Core.CoreWindow",
+                kids=[
+                    _FakeChild(
+                        "ToastHost",
+                        "Container",
+                        kids=[_FakeChild("CalendarReminder"), _FakeChild("Standup in 5m")],
+                    )
+                ],
+            ),
+        ],
+    )
+    fake_auto = types.ModuleType("uiautomation")
+    fake_auto.GetRootControl = lambda: fake_root  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "uiautomation", fake_auto)
+    if sys.platform == "win32":
+        toast_items = win_notif._default_uia_toast_probe()  # noqa: SLF001
+        assert all("Secret Token Page" not in (t.title + t.body) for t in toast_items)
+        assert any("CalendarReminder" in t.title or "Standup" in t.body for t in toast_items)
+
+    # 10. E-HIGH-08 & E-MED-01/02: Clipboard retry, brightness GET=None, file.search OSError
+    attempts = {"clip": 0}
+
+    class _FlakyClipboard:
+        CF_UNICODETEXT = 13
+
+        @staticmethod
+        def OpenClipboard(_hwnd: Any) -> None:
+            attempts["clip"] += 1
+            if attempts["clip"] < 3:
+                err = OSError("Clipboard locked")
+                err.winerror = 5  # type: ignore[attr-defined]
+                raise err
+
+        @staticmethod
+        def IsClipboardFormatAvailable(_fmt: int) -> bool:
+            return True
+
+        @staticmethod
+        def GetClipboardData(_fmt: int) -> str:
+            return "recovered clipboard"
+
+        @staticmethod
+        def CloseClipboard() -> None:
+            return None
+
+    monkeypatch.setattr(win_sys, "_get_win32clipboard", lambda: _FlakyClipboard)
+    if sys.platform == "win32":
+        assert win_sys._default_clipboard_reader() == "recovered clipboard"  # noqa: SLF001
+        assert attempts["clip"] == 3
+
+    sys_ctrl = WindowsSystemController(
+        path_guard=server._sys._path_guard,  # noqa: SLF001
+        brightness_getter=lambda _idx: None,
+    )
+    with pytest.raises(win_uia.WindowsToolError) as exc_br:
+        await sys_ctrl.system_volume_brightness(
+            TOOL_REGISTRY["system.volume_brightness"].input_model.model_validate(
+                {"target": "brightness", "mode": "get"}
+            )
+        )
+    assert exc_br.value.code == ToolErrorCode.UNSUPPORTED_ON_PLATFORM

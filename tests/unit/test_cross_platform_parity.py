@@ -1294,3 +1294,97 @@ async def test_ui_click_resolves_target_and_enforces_tier2_tier3_before_clicking
     assert res_safe.ok is True
     assert len(click_calls) == 2
 
+
+async def test_macos_linux_security_hardening_and_docs_sync(tmp_path: Path) -> None:
+    """E-CRIT-04/05, E-HIGH-01..11, E-LOW-01..04, NEW-2C-02: macOS/Linux/Docs hardening."""
+    import plistlib
+
+    from omni_mcp_linux import input_control as lin_in
+    from omni_mcp_linux import system_control as lin_sys
+    from omni_mcp_linux.dbus_bridge import _default_linux_dbus_probe
+    from omni_mcp_linux.server import LinuxMcpServer
+    from omni_mcp_macos import ax_bridge as mac_ax
+    from omni_mcp_macos import notifications as mac_notif
+    from omni_mcp_macos.server import MacosMcpServer
+
+    # 1. Static imports (Semgrep NEW-2C-02) & zero interpreter Tier-1 aliases
+    mac_ax_src = await asyncio.to_thread(Path(mac_ax.__file__).read_text, encoding="utf-8")
+    assert "importlib.import_module(" not in mac_ax_src
+    for mod in (mac_ax, lin_in):
+        for interp in ("python", "cmd", "powershell", "pwsh"):
+            assert interp not in mod.ALLOWED_APP_ALIASES
+
+    # 2. Dangling $ref/$defs removed & non-dict JSON-RPC handled cleanly
+    def _has_ref_or_defs(node: Any) -> bool:
+        if isinstance(node, dict):
+            return (
+                "$ref" in node
+                or "$defs" in node
+                or any(_has_ref_or_defs(v) for v in node.values())
+            )
+        if isinstance(node, list):
+            return any(_has_ref_or_defs(v) for v in node)
+        return False
+
+    for srv in (MacosMcpServer(), LinuxMcpServer()):
+        for tool_desc in await srv.list_tools():
+            assert not _has_ref_or_defs(tool_desc["inputSchema"]), tool_desc["name"]
+            assert not _has_ref_or_defs(tool_desc["outputSchema"]), tool_desc["name"]
+        bad_rpc = await srv.handle_jsonrpc_request("[1, 2]")
+        assert bad_rpc is not None and bad_rpc["error"]["code"] == -32600
+
+    # 3. E-HIGH-02 fail-closed (None, "") on ui.click for macOS & Linux
+    mac_empty = mac_ax.MacosAxController(
+        foreground_provider=lambda: (None, ""),
+        accessibility_probe=lambda: (True, None),
+        coord_clicker=lambda _x, _y, _t: True,
+    )
+    click_model = TOOL_REGISTRY["ui.click"].input_model
+    with pytest.raises(mac_ax.MacosToolError) as exc_mac:
+        await mac_empty.ui_click(click_model.model_validate({"coordinates": [5, 5]}))
+    assert exc_mac.value.code == ToolErrorCode.PRIVACY_REDACTED
+
+    lin_empty = lin_in.LinuxInputController(
+        session_detector=lambda: lin_in.DisplaySessionType.X11,
+        foreground_provider=lambda: (None, ""),
+        atspi_probe=lambda: (True, None),
+        coord_clicker=lambda _x, _y, _t: True,
+    )
+    with pytest.raises(lin_in.LinuxToolError) as exc_lin:
+        await lin_empty.ui_click(click_model.model_validate({"coordinates": [5, 5]}))
+    assert exc_lin.value.code == ToolErrorCode.PRIVACY_REDACTED
+
+    # 4. E-HIGH-09/10 & E-CRIT-05: Linux xclip DEVNULL, ydotool double-click, systemd, dbus
+    lin_sys_src = await asyncio.to_thread(Path(lin_sys.__file__).read_text, encoding="utf-8")
+    assert "DEVNULL" in lin_sys_src
+    lin_in_src = await asyncio.to_thread(Path(lin_in.__file__).read_text, encoding="utf-8")
+    assert "--repeat" in lin_in_src
+    unit_text = await asyncio.to_thread(SYSTEMD_UNIT_PATH.read_text, encoding="utf-8")
+    assert not ("omni_mcp_linux.server" in unit_text and "StandardInput=null" in unit_text)
+    if sys.platform != "linux":
+        st, items, _ = _default_linux_dbus_probe()
+        assert st == ListenerState.DEGRADED and items == []
+
+    # 5. E-HIGH-11: macOS binary plist notification decode + real focus_after_launch
+    sample_bplist = plistlib.dumps(
+        {"app": "com.apple.mail", "req": {"titl": "Invoice Due", "body": "Pay before Friday"}},
+        fmt=plistlib.FMT_BINARY,
+    )
+    decoded_title, decoded_body = mac_notif._decode_nc_blob(sample_bplist)  # noqa: SLF001
+    assert "Invoice Due" in decoded_title or "Invoice Due" in decoded_body
+    assert "Pay before Friday" in decoded_body
+    assert "bplist00" not in decoded_body
+
+    # 6. E-LOW-01..04 & UU-5: README & ARCHITECTURE synced with code/ports/FSM/paths
+    readme = await asyncio.to_thread((REPO_ROOT / "README.md").read_text, encoding="utf-8")
+    arch = await asyncio.to_thread((REPO_ROOT / "ARCHITECTURE.md").read_text, encoding="utf-8")
+    assert ":8443" not in readme and "--port 8443" not in readme
+    assert "8-state FSM" not in readme
+    assert "7-state FSM" in readme
+    assert "qwen2.5:3b" in readme
+    assert "20 seconds" in readme
+    assert "com.omnivoice.corehub" in readme
+    assert "/ws/audio/v1" not in arch
+    assert "PERMISSION_REQUIRED" in arch and "UNSUPPORTED_ON_PLATFORM" in arch
+    assert "com/omnivoice/spoke" in arch
+

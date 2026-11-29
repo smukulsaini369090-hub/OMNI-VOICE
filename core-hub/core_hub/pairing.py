@@ -104,23 +104,39 @@ def inspect_server_cert_sans(server_cert_path: Path) -> tuple[str, ...]:
         return ()
 
 
+def _validate_pairing_host(host_ip: str) -> str:
+    clean = host_ip.strip() or "127.0.0.1"
+    raw = clean.strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+        return f"[{ip_obj}]" if ip_obj.version == 6 else str(ip_obj)
+    except ValueError:
+        pass
+    if any(ch in clean for ch in ("/", "@", "?", "#", "\\", " ", "\t", "\r", "\n")):
+        raise ValueError(f"Invalid pairing host: {host_ip!r}")
+    if not all(c.isalnum() or c in ".-" for c in clean):
+        raise ValueError(f"Invalid pairing hostname characters: {host_ip!r}")
+    return clean
+
+
 def build_pairing_payload(
     *,
     host_ip: str,
     port: int,
     bearer_token: str,
     ca_cert_path: Path | None = None,
+    tls_enabled: bool = True,
 ) -> dict[str, Any]:
     """Construct strict Android pairing JSON payload for 1-scan / 1-paste onboarding."""
-    clean_ip = host_ip.strip() or "127.0.0.1"
-    if ":" in clean_ip and not clean_ip.startswith("["):
-        clean_ip = f"[{clean_ip}]"
+    clean_ip = _validate_pairing_host(host_ip)
     fingerprint = ""
-    if ca_cert_path is not None and ca_cert_path.is_file():
+    has_ca = ca_cert_path is not None and ca_cert_path.is_file()
+    if has_ca and ca_cert_path is not None:
         with contextlib.suppress(Exception):
             fingerprint = compute_ca_sha256_fingerprint(ca_cert_path)
+    scheme = "https" if (tls_enabled or has_ca) else "http"
     return {
-        "hubUrl": f"https://{clean_ip}:{int(port)}",
+        "hubUrl": f"{scheme}://{clean_ip}:{int(port)}",
         "bearerToken": bearer_token,
         "caSha256Fingerprint": fingerprint,
         "caCertPath": "/pairing/ca.crt",
@@ -218,16 +234,20 @@ def build_pairing_qr_bundle(
         port=port,
         bearer_token=bearer_token,
         ca_cert_path=ca_cert_path,
+        tls_enabled=tls_enabled,
     )
     payload_json = json.dumps(payload, separators=(",", ":"))
     qr = generate_qr_svg_geometry(payload_json)
     server_cert = ca_cert_path.parent / "server.crt" if ca_cert_path else Path("certs/server.crt")
     sans = inspect_server_cert_sans(server_cert)
+    has_ca = bool(ca_cert_path and ca_cert_path.is_file())
     return {
         "candidates": candidates,
         "selectedIp": chosen_ip,
         "tlsEnabled": tls_enabled,
-        "caAvailable": bool(ca_cert_path and ca_cert_path.is_file()),
+        "listenerTlsActive": tls_enabled,
+        "listenerTlsMismatch": bool(not tls_enabled and has_ca),
+        "caAvailable": has_ca,
         "certSanMatchesIp": chosen_ip in sans if sans else False,
         "payload": payload,
         "payloadJson": payload_json,

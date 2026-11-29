@@ -47,6 +47,9 @@ class _PendingChallenge:
     expires_monotonic: float
 
 
+_MAX_PENDING_CHALLENGES = 64
+
+
 class NonceManager:
     """Thread-safe CSPRNG confirmation nonce issuer and single-use verifier."""
 
@@ -55,9 +58,11 @@ class NonceManager:
         *,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        max_pending: int = _MAX_PENDING_CHALLENGES,
     ) -> None:
         self._clock = clock
         self._wall_clock = wall_clock
+        self._max_pending = max(1, int(max_pending))
         self._lock = threading.Lock()
         self._pending: dict[str, _PendingChallenge] = {}
 
@@ -97,6 +102,9 @@ class NonceManager:
         )
         with self._lock:
             self._prune_expired_locked(now_mono)
+            while len(self._pending) >= self._max_pending:
+                oldest_key = next(iter(self._pending))
+                self._pending.pop(oldest_key, None)
             self._pending[nonce] = entry
 
         return ConfirmationChallenge(
@@ -105,7 +113,7 @@ class NonceManager:
             tool_name=tool_name,
             summary=summary[:512],
             expires_at_epoch_ms=expires_epoch_ms,
-            ttl_seconds=_STRICT_TTL_SECONDS,
+            ttl_seconds=ttl_seconds if ttl_seconds == _STRICT_TTL_SECONDS else _STRICT_TTL_SECONDS,
         )
 
     def consume(

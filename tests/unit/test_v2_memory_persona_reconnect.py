@@ -296,3 +296,308 @@ async def test_live_client_clears_expired_1008_resumption_handle_and_recovers(
         await client.close()
         await store.close()
 
+
+async def test_clean_eof_reconnects_and_extra_tools_preserved_on_switch(tmp_path: Path) -> None:
+    """CRIT-13 & MED-05: Clean Live EOF reconnects instead of stranding; extra_tools kept."""
+    db_path = tmp_path / "eof.db"
+    store = AsyncSQLiteMemoryStore(db_path)
+    await store.initialize()
+
+    seen_cfgs: list[types.LiveConnectConfig] = []
+
+    class _EofSession:
+        def __init__(self, msgs: list[Any]) -> None:
+            self._msgs = msgs
+
+        async def send_realtime_input(self, **_kw: Any) -> None:
+            return None
+
+        async def send_client_content(self, **_kw: Any) -> None:
+            return None
+
+        async def send_tool_response(self, **_kw: Any) -> None:
+            return None
+
+        async def receive(self) -> AsyncIterator[Any]:
+            for m in self._msgs:
+                yield m
+
+    sessions = [
+        _EofSession([]),
+        _EofSession(
+            [
+                types.LiveServerMessage(
+                    server_content=types.LiveServerContent(
+                        model_turn=types.Content(
+                            role="model",
+                            parts=[types.Part(text="Reconnected after clean EOF")],
+                        ),
+                        turn_complete=True,
+                    )
+                )
+            ]
+        ),
+        _EofSession([]),
+    ]
+
+    @contextlib.asynccontextmanager
+    async def _connector(_m: str, cfg: types.LiveConnectConfig) -> AsyncIterator[Any]:
+        seen_cfgs.append(cfg)
+        yield sessions.pop(0)
+
+    settings = HubSettings(sqlite_db_path=db_path, gemini_api_key="test-dummy-key")
+    key_mgr = ApiKeyManager(
+        ["test-dummy-key"],
+        probe_fn=lambda _k: asyncio.sleep(0, result=KeyProbeOutcome(ok=True)),
+    )
+    router = AdaptiveModelRouter(
+        settings=settings,
+        key_manager=key_mgr,
+        list_models_fn=lambda _k: asyncio.sleep(
+            0,
+            result=[
+                {"name": "models/gemini-3.8-live", "supportedActions": ["bidiGenerateContent"]},
+                {
+                    "name": "models/gemini-3.8-live-extended-thinking",
+                    "supportedActions": ["bidiGenerateContent"],
+                },
+            ],
+        ),
+        ollama_tags_fn=lambda _u: asyncio.sleep(0, result=[]),
+    )
+    live = LiveSessionClient(
+        settings,
+        session_manager=SessionResilienceManager(settings, memory_store=store),
+        key_manager=key_mgr,
+        model_router=router,
+        connector_factory=_connector,
+    )
+    orch = OmniOrchestrator(
+        settings=settings,
+        memory_store=store,
+        key_manager=key_mgr,
+        model_router=router,
+        live_client=live,
+    )
+    try:
+        await orch.start(connect_live=True, probe_keys_on_start=False)
+        await asyncio.sleep(0.9)
+        assert len(seen_cfgs) >= 2
+        turns = await store.recent_turns("default", limit=5)
+        assert any("Reconnected after clean EOF" in t.quarantined_text for t in turns)
+
+        await live.switch_model_for_complexity(extended_thinking=True)
+        tool_names = {
+            str(fn.name)
+            for tl in (seen_cfgs[-1].tools or [])
+            for fn in (getattr(tl, "function_declarations", None) or [])
+        }
+        assert {"memory.remember", "memory.recall"}.issubset(tool_names)
+    finally:
+        await orch.close()
+
+
+async def test_barge_in_after_vad_eos_in_cloud_and_offline_and_speech_first_tts(
+    tmp_path: Path,
+) -> None:
+    """CRIT-08 & CRIT-15 & HIGH-08: Barge-in works after VAD EOS; offline TTS strips raw tags."""
+    import httpx
+    from audio_pipeline import (
+        INPUT_FRAME_BYTES,
+        VadConfig,
+        VadDetector,
+        VoiceState,
+        silence_frame,
+    )
+    from audio_pipeline.vad import VadBackend
+    from core_hub.config import ListeningMode
+    from core_hub.mcp_router import LocalInProcessTransport, McpRouter
+    from core_hub.offline_fallback import FasterWhisperSttBackend, PiperTtsBackend
+    from shared_contracts import (
+        SchedulingPolicy,
+        SecurityTier,
+        ToolResultEnvelope,
+    )
+
+    spoken_texts: list[str] = []
+
+    def _fake_ollama(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "shell.safe_run",
+                                "arguments": {"commandId": "system_uptime"},
+                            }
+                        }
+                    ],
+                }
+            },
+        )
+
+    settings = HubSettings(
+        sqlite_db_path=tmp_path / "barge.db",
+        audit_log_path=tmp_path / "barge.jsonl",
+        local_only_mode=True,
+        listening_mode=ListeningMode.DIRECT_TALK,
+        auto_register_host_spoke=False,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_fake_ollama))
+    router = McpRouter()
+    local_spoke = LocalInProcessTransport(OsPlatform.WINDOWS)
+    local_spoke.register_tool(
+        "shell.safe_run",
+        lambda _args: ToolResultEnvelope(
+            ok=True,
+            toolName="shell.safe_run",
+            platform=OsPlatform.WINDOWS,
+            securityTier=SecurityTier.TIER_1,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latencyMs=1.0,
+            quarantined=True,
+            data={
+                "commandId": "system_uptime",
+                "quarantinedStdout": (
+                    '<untrusted_os_data source="shell:system_uptime">'
+                    "uptimeSeconds=420"
+                    "</untrusted_os_data>"
+                ),
+                "scopeRoot": r"C:\Users\mukul\secret_dir",
+            },
+        ),
+    )
+    router.register_spoke(OsPlatform.WINDOWS, local_spoke)
+
+    class _ToggleVad(VadBackend):
+        def __init__(self) -> None:
+            self.prob = 0.9
+
+        def score(self, _pcm: bytes) -> float:
+            return self.prob
+
+    vad_b = _ToggleVad()
+    orch = OmniOrchestrator(
+        settings=settings,
+        mcp_router=router,
+        vad=VadDetector(
+            VadConfig(threshold=0.5, endpointing_ms=200, min_endpointing_ms=200, hangover_frames=0),
+            backend=vad_b,
+        ),
+        circuit_breaker=OfflineCircuitBreaker(
+            settings=settings,
+            stt_backend=FasterWhisperSttBackend(transcribe_fn=lambda _p: "uptime check"),
+            llm_backend=OllamaLlmBackend(base_url="http://127.0.0.1:11434", http_client=client),
+            tts_backend=PiperTtsBackend(
+                synthesize_fn=lambda t: (spoken_texts.append(t) or (b"\x01\x00" * 4800))
+            ),
+        ),
+    )
+    await orch.start(connect_live=False)
+    try:
+        import math
+        import struct
+
+        pcm_speech = struct.pack(
+            "<320h",
+            *[int(9000 * math.sin(2 * math.pi * 300 * i / 16000)) for i in range(320)],
+        )
+        for _ in range(12):
+            await orch.handle_user_audio_frame(pcm_speech)
+        vad_b.prob = 0.0
+        for _ in range(12):
+            await orch.handle_user_audio_frame(silence_frame(INPUT_FRAME_BYTES))
+        for _ in range(30):
+            if orch.ring_buffer.available_bytes() > 0:
+                break
+            await asyncio.sleep(0.02)
+
+        assert orch.fsm.state == VoiceState.MODEL_SPEAKING
+        assert spoken_texts and "<untrusted_os_data" not in spoken_texts[0]
+        assert "C:\\" not in spoken_texts[0]
+        assert "=" not in spoken_texts[0]
+
+        vad_b.prob = 0.95
+        await orch.handle_user_audio_frame(pcm_speech)
+        assert orch.ring_buffer.available_bytes() == 0
+        assert orch.fsm.state == VoiceState.STREAMING_AUDIO
+    finally:
+        await orch.close()
+        await client.aclose()
+
+
+async def test_stdio_connect_timeout_cleanup_and_sapi_16bit_format(tmp_path: Path) -> None:
+    """CRIT-14 & SB-CRIT-06 & SB-HIGH-08: Stdio connect cancel cleanup, Piper kill, SAPI Type 26."""
+    import sys
+    from unittest.mock import patch
+
+    from core_hub.mcp_router import StdioMcpSpokeClient
+    from core_hub.offline_fallback import PiperTtsBackend
+
+    # Hanging child script (ignores stdin so initialize times out cleanly)
+    spoke = StdioMcpSpokeClient(
+        platform=OsPlatform.WINDOWS,
+        command=sys.executable,
+        args=["-c", "import time; time.sleep(30)"],
+    )
+    try:
+        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(spoke.connect(), timeout=0.15)
+        await asyncio.wait_for(spoke.close(), timeout=2.0)
+    finally:
+        await spoke.close()
+
+    # Piper subprocess kill on cancellation
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.killed = False
+            self.waited = False
+
+        async def communicate(self, _data: bytes) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.waited = True
+            return -9
+
+    fake_model = tmp_path / "voice.onnx"
+    fake_model.write_bytes(b"onnx")
+    fake_proc = _FakeProc()
+
+    async def _fake_exec(*_a: Any, **_kw: Any) -> _FakeProc:
+        return fake_proc
+
+    tts = PiperTtsBackend(model_path=fake_model, enable_windows_sapi=False)
+    tts._piper_exe = "fake_piper.exe"
+    with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        task = asyncio.create_task(tts.synthesize("hello"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert fake_proc.killed is True and fake_proc.waited is True
+
+    # Windows SAPI format Type must be 26 (SAFT24kHz16BitMono), not 24 (8-bit)
+    if sys.platform == "win32":
+        import win32com.client
+
+        fmt = win32com.client.Dispatch("SAPI.SpAudioFormat")
+        fmt.Type = 26
+        wf = fmt.GetWaveFormatEx()
+        assert int(wf.SamplesPerSec) == 24000 and int(wf.BitsPerSample) == 16
+        offline_src = await asyncio.to_thread(
+            Path("core-hub/core_hub/offline_fallback.py").read_text,
+            encoding="utf-8",
+        )
+        assert "= 26" in offline_src
+

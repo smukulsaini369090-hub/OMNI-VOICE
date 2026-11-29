@@ -41,7 +41,9 @@ _LOGGER = structlog.get_logger(__name__)
 _MASKED_UI_VALUE = "[REDACTED_PASSWORD]"
 _SHELL_METACHAR_RE = re.compile(r"(?:[;&|`$><\r\n\x00]|\$\()")
 _DANGEROUS_ARG_RE = re.compile(
-    r"(?i)(?:(?:^|\s)-enc(?:odedcommand)?\b|\b(?:invoke-expression|iex|sekurlsa|mimikatz)\b)"
+    r"(?i)(?:(?:^|\s)[-/](?:c|m|command|file|enc(?:odedcommand)?)\b"
+    r"|(?:^|\s)/[ck]\b"
+    r"|\b(?:invoke-expression|iex|sekurlsa|mimikatz|eval|exec)\b)"
 )
 _BLOCKED_LAUNCH_STEMS: frozenset[str] = frozenset(
     {
@@ -117,7 +119,6 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "gedit": ("gedit",),
     "kate": ("kate",),
     "settings": ("gnome-control-center", "systemsettings"),
-    "python": (sys.executable,),
 }
 
 
@@ -397,6 +398,31 @@ def _default_window_actor(window_id: str, action: str) -> bool:
                 [wmctrl, "-i", "-c", window_id], check=False, timeout=2.0
             ).returncode
             return rc == 0
+    if session == DisplaySessionType.WAYLAND:
+        hyprctl = shutil.which("hyprctl")
+        if hyprctl and action == AppFocusAction.FOCUS.value:
+            rc = subprocess.run(  # noqa: S603
+                [hyprctl, "dispatch", "focuswindow", f"address:{window_id}"],
+                check=False,
+                timeout=2.0,
+            ).returncode
+            return rc == 0
+        swaymsg = shutil.which("swaymsg")
+        if swaymsg:
+            if action == AppFocusAction.FOCUS.value:
+                rc = subprocess.run(  # noqa: S603
+                    [swaymsg, f"[con_id={window_id}] focus"], check=False, timeout=2.0
+                ).returncode
+                return rc == 0
+            if action == AppFocusAction.CLOSE.value:
+                rc = subprocess.run(  # noqa: S603
+                    [swaymsg, f"[con_id={window_id}] kill"], check=False, timeout=2.0
+                ).returncode
+                return rc == 0
+        raise LinuxToolError(
+            ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+            "Wayland window focus requires Hyprland (hyprctl) or Sway (swaymsg)",
+        )
     return False
 
 
@@ -519,9 +545,9 @@ class LinuxInputController:
             "capture_tool": "scrot",
         }
 
-    def _check_atspi_or_platform(self, *, require_custom_driver: bool = True) -> None:
+    async def _check_atspi_or_platform(self, *, require_custom_driver: bool = True) -> None:
         if self._atspi_probe is not None:
-            allowed, hint = self._atspi_probe()
+            allowed, hint = await asyncio.to_thread(self._atspi_probe)
             if not allowed:
                 raise LinuxToolError(
                     ToolErrorCode.PERMISSION_REQUIRED,
@@ -540,7 +566,7 @@ class LinuxInputController:
                 )
             return
 
-        allowed, hint = probe_atspi_permission()
+        allowed, hint = await asyncio.to_thread(probe_atspi_permission)
         if not allowed:
             raise LinuxToolError(
                 ToolErrorCode.PERMISSION_REQUIRED,
@@ -591,6 +617,20 @@ class LinuxInputController:
             except Exception as exc:
                 _LOGGER.debug("atspi_state_query_failed", error=str(exc))
 
+            bounds = [0, 0, 0, 0]
+            try:
+                comp = node.get_component_iface()
+                if comp is not None:
+                    ext = comp.get_extents(atspi.CoordType.SCREEN)
+                    bounds = [
+                        int(ext.x),
+                        int(ext.y),
+                        int(ext.x + ext.width),
+                        int(ext.y + ext.height),
+                    ]
+            except Exception:
+                bounds = [0, 0, 0, 0]
+
             if not filter_norm or filter_norm in role.lower():
                 node_id = f"atspi_{len(results)}"
                 snap = LinuxUiNodeSnapshot(
@@ -598,7 +638,7 @@ class LinuxInputController:
                     role=role,
                     label=label,
                     enabled=enabled,
-                    bounds=[0, 0, 0, 0],
+                    bounds=bounds,
                     is_password=is_pw,
                 )
                 results.append(snap)
@@ -663,8 +703,12 @@ class LinuxInputController:
                 timeout=2.0,
             )
             btn_code = "0xC1" if click_type == ClickType.RIGHT.value else "0xC0"
+            ydotool_cmd = [ydotool, "click"]
+            if click_type == ClickType.DOUBLE.value:
+                ydotool_cmd.extend(["--repeat", "2"])
+            ydotool_cmd.append(btn_code)
             rc = subprocess.run(  # noqa: S603
-                [ydotool, "click", btn_code], check=False, timeout=2.0
+                ydotool_cmd, check=False, timeout=2.0
             ).returncode
             return rc == 0
 
@@ -720,14 +764,22 @@ class LinuxInputController:
 
         launcher = self._app_launcher or _default_app_launcher
         pid, window_title = await launcher(target_app, list(params.launch_args))
-        if params.focus_after_launch and pid > 0 and self._window_lister is not None:
-            windows = await asyncio.to_thread(self._window_lister)
+        if params.focus_after_launch and pid > 0:
+            lister = self._window_lister or _default_window_lister
             actor = self._window_actor or _default_window_actor
-            for win in windows:
-                if ident.lower() in win.title.lower() or stem in win.process_name.lower():
-                    await asyncio.to_thread(actor, win.window_id, AppFocusAction.FOCUS.value)
-                    window_title = win.title
+            max_polls = 6 if self._window_lister is None else 1
+            for _ in range(max_polls):
+                windows = await asyncio.to_thread(lister)
+                focused = False
+                for win in windows:
+                    if ident.lower() in win.title.lower() or stem in win.process_name.lower():
+                        await asyncio.to_thread(actor, win.window_id, AppFocusAction.FOCUS.value)
+                        window_title = win.title
+                        focused = True
+                        break
+                if focused or max_polls == 1:
                     break
+                await asyncio.sleep(0.05)
 
         return AppLaunchOutput(
             launched=True,
@@ -802,7 +854,7 @@ class LinuxInputController:
                 remediation_hint="Switch away from sensitive windows before inspecting UI.",
             )
 
-        self._check_atspi_or_platform(require_custom_driver=self._atspi_walker is None)
+        await self._check_atspi_or_platform(require_custom_driver=self._atspi_walker is None)
         walker = self._atspi_walker or self._default_atspi_walk
         raw_nodes = await asyncio.to_thread(
             walker, params.max_depth, params.max_nodes, params.role_filter
@@ -892,20 +944,24 @@ class LinuxInputController:
             )
 
         proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
-        if proc_name or window_title:
-            priv = self._privacy_filter.check_partial_metadata(proc_name, window_title)
-            if not priv.allowed:
-                raise LinuxToolError(
-                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
-                    f"Blocked Tier-3 ui.click inside sensitive window: {priv.reason}",
-                )
+        if not (proc_name and proc_name.strip()) and not (window_title and window_title.strip()):
+            raise LinuxToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                "Foreground window identity unavailable; fail-closed privacy block applied",
+            )
+        priv = self._privacy_filter.check_partial_metadata(proc_name, window_title)
+        if not priv.allowed:
+            raise LinuxToolError(
+                ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                f"Blocked Tier-3 ui.click inside sensitive window: {priv.reason}",
+            )
 
         has_nonce = bool(params.confirmation_nonce)
         if params.label_query:
             self._enforce_click_label_policy(params.label_query, has_nonce=has_nonce)
 
         if self._atspi_probe is not None:
-            allowed, hint = self._atspi_probe()
+            allowed, hint = await asyncio.to_thread(self._atspi_probe)
             if not allowed:
                 raise LinuxToolError(
                     ToolErrorCode.PERMISSION_REQUIRED,
@@ -922,7 +978,7 @@ class LinuxInputController:
                 and self._node_resolver is None
                 and self._platform_name == "linux"
             ):
-                self._check_atspi_or_platform(require_custom_driver=True)
+                await self._check_atspi_or_platform(require_custom_driver=True)
 
             resolved_node_id, pre_resolved_label = await self._resolve_click_target(
                 params.node_id, params.label_query
@@ -935,7 +991,7 @@ class LinuxInputController:
             if (params.node_id is not None or params.label_query is not None)
             else self._coord_clicker is not None
         )
-        self._check_atspi_or_platform(require_custom_driver=not has_custom_clicker)
+        await self._check_atspi_or_platform(require_custom_driver=not has_custom_clicker)
 
         if params.node_id is not None or params.label_query is not None:
             if self._node_clicker is not None:
@@ -960,6 +1016,10 @@ class LinuxInputController:
                     resolved_label=resolved,
                     method_used=UiClickMethod.ACCESSIBILITY_NODE,
                 )
+            raise LinuxToolError(
+                ToolErrorCode.TARGET_NOT_FOUND,
+                "Target accessibility element could not be resolved",
+            )
 
         if params.coordinates is not None:
             coord_clicker = self._coord_clicker or self._default_coord_click

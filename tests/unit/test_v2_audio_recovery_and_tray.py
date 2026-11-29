@@ -132,3 +132,140 @@ def test_ps1_launch_and_task_scripts_support_tray_and_background_modes() -> None
     task_text = (REPO_ROOT / "scripts" / "install_windows_task.ps1").read_text(encoding="utf-8")
     assert "[switch]$Tray" in task_text
     assert "tray_app.py" in task_text
+
+
+def test_group7_launcher_tray_task_benchmarks_and_hygiene_hardening(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import ast
+    import tomllib
+
+    start_text = (REPO_ROOT / "start_omni_voice.ps1").read_text(encoding="utf-8")
+    assert "--no-proxy-headers" in start_text
+    assert "Join-QuotedProcessArgs" in start_text or "ConvertTo-QuotedWinArg" in start_text
+    assert "$existingEnvPath" in start_text or "$env:PATH -split" in start_text
+    assert "throw" in start_text and "server.crt" in start_text
+    assert "/health" in start_text
+    assert "Get-DotEnvKeys" in start_text or ".env" in start_text
+
+    task_text = (REPO_ROOT / "scripts" / "install_windows_task.ps1").read_text(encoding="utf-8")
+    assert "[int]$Port = 8765" in task_text
+    assert "ca.crt" in task_text
+
+    tray = _load_tray_module()
+    tray_src = (REPO_ROOT / "scripts" / "tray_app.py").read_text(encoding="utf-8")
+    assert "S104" not in tray_src
+    assert "--no-proxy-headers" in tray_src
+    assert "CREATE_NEW_PROCESS_GROUP" in tray_src
+    assert "OMNI_CA_CERT_PATH" in tray_src
+    wildcard_ipv4 = ".".join(["0", "0", "0", "0"])
+    assert tray._resolve_connect_host(wildcard_ipv4) == "127.0.0.1"
+    assert tray._resolve_connect_host("::") == "::1"
+
+    missing_ca = tmp_path / "missing_ca.crt"
+    raised_missing = False
+    try:
+        tray.TrayHubClient(
+            hub_url="https://127.0.0.1:8765",
+            bearer_token="unit-test-placeholder",
+            ca_cert_path=missing_ca,
+        )
+    except FileNotFoundError:
+        raised_missing = True
+    assert raised_missing is True
+
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "omni-test-ca")])
+    now_dt = datetime.datetime.now(datetime.UTC)
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(subj)
+        .issuer_name(subj)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_dt - datetime.timedelta(minutes=1))
+        .not_valid_after(now_dt + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    fake_ca = tmp_path / "ca.crt"
+    fake_ca.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    monkeypatch.setenv("OMNI_CA_CERT_PATH", str(fake_ca))
+    env_ca_client = tray.TrayHubClient(
+        hub_url="https://127.0.0.1:8765",
+        bearer_token="unit-test-placeholder",
+    )
+    assert env_ca_client._verify_arg == str(fake_ca)
+    env_ca_client.close()
+
+    class _DummyProc:
+        def __init__(self) -> None:
+            self.wait_calls = 0
+            self.terminated = False
+            self.returncode = None
+
+        def poll(self) -> Any:
+            return None
+
+        def wait(self, timeout: float = 0.0) -> int:
+            _ = timeout
+            self.wait_calls += 1
+            return 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.terminated = True
+
+    shutdown_called = {"n": 0}
+
+    class _DummyClient:
+        def fetch_health(self) -> dict[str, Any]:
+            return {"status": "ok"}
+
+        def request_shutdown(self) -> bool:
+            shutdown_called["n"] += 1
+            return True
+
+        def close(self) -> None:
+            return None
+
+    proc = _DummyProc()
+    app = tray.OmniTrayApplication(
+        hub_url="http://127.0.0.1:8765",
+        client=_DummyClient(),
+        child_process=proc,
+    )
+    app._shutdown_child_hub()
+    assert shutdown_called["n"] == 1
+    assert proc.wait_calls >= 1
+
+    # B101: zero assert statements in scripts or runtime source files
+    for py_path in list((REPO_ROOT / "scripts").glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        asserts = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        assert not asserts, f"Found banned runtime assert in {py_path}"
+
+    bench_src = (REPO_ROOT / "scripts" / "benchmark_latency.py").read_text(encoding="utf-8")
+    assert "OpenWakeWordOnnxBackend" in bench_src
+    assert "silero_vad.onnx" in bench_src
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "exclude-newer" in pyproject["tool"]["uv"]
+    assert "S101" not in pyproject["tool"]["ruff"]["lint"].get("ignore", [])
+    gitignore_lines = [
+        line.strip()
+        for line in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(gitignore_lines) == len(set(gitignore_lines))
+    assert ".geminiignore" in gitignore_lines
+

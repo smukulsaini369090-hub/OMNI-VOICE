@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 
 from shared_contracts.security_types import (
     ConfirmationChallenge,
@@ -99,6 +99,14 @@ class ToolResult(StrictBaseModel, Generic[DataT]):
         default=None,
     )
 
+    @model_validator(mode="after")
+    def _enforce_ok_error_consistency(self) -> ToolResult[DataT]:
+        if self.ok and self.error is not None:
+            raise ValueError("ToolResult with ok=True must not include an error object")
+        if not self.ok and self.error is None:
+            raise ValueError("ToolResult with ok=False must include a structured ToolError")
+        return self
+
 
 ToolResultEnvelope = ToolResult[dict[str, Any]]
 
@@ -107,11 +115,11 @@ class McpStreamableHttpHeaders(StrictBaseModel):
     """Required HTTP headers for MCP Streamable HTTP (/mcp) cross-device calls."""
 
     authorization: str = Field(alias="Authorization", pattern=r"^Bearer .+")
-    content_type: Literal["application/json"] = Field(
+    content_type: str = Field(
         alias="Content-Type",
         default="application/json",
     )
-    accept: Literal["application/json, text/event-stream", "application/json"] = Field(
+    accept: str = Field(
         alias="Accept",
         default="application/json, text/event-stream",
     )
@@ -125,3 +133,24 @@ class McpStreamableHttpHeaders(StrictBaseModel):
         min_length=8,
         max_length=128,
     )
+
+    @field_validator("content_type")
+    @classmethod
+    def _validate_content_type(cls, value: str) -> str:
+        media = value.split(";", 1)[0].strip().lower()
+        if media != "application/json":
+            raise ValueError("Content-Type media type must be application/json")
+        return value
+
+    @field_validator("accept")
+    @classmethod
+    def _validate_accept(cls, value: str) -> str:
+        tokens = {
+            part.split(";", 1)[0].strip().lower() for part in value.split(",") if part.strip()
+        }
+        if "application/json" not in tokens:
+            raise ValueError("Accept header must include application/json")
+        unsupported = tokens - {"application/json", "text/event-stream"}
+        if unsupported:
+            raise ValueError(f"Unsupported Accept media types: {sorted(unsupported)}")
+        return value

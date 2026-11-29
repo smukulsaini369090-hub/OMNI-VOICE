@@ -46,9 +46,12 @@ class LocalAcousticWakeBackend : WakeDetectorBackend {
 class WakeWordBridge(
     private val confidenceThreshold: Float = DEFAULT_WAKE_THRESHOLD,
     private val backend: WakeDetectorBackend = LocalAcousticWakeBackend(),
+    private val inactivityTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
 ) {
     private val slidingWindow = ByteArray(WAKE_WINDOW_BYTES)
     private var filledBytes = 0
+    private var lastVoiceActivityMs = 0L
     private val activeListening = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
 
@@ -56,6 +59,7 @@ class WakeWordBridge(
 
     fun setListeningActive(active: Boolean) {
         activeListening.set(active)
+        lastVoiceActivityMs = if (active) nowMsProvider() else 0L
     }
 
     @Synchronized
@@ -72,13 +76,28 @@ class WakeWordBridge(
             filledBytes = WAKE_WINDOW_BYTES
         }
 
-        if (filledBytes < WAKE_WINDOW_BYTES || activeListening.get()) {
+        if (filledBytes < WAKE_WINDOW_BYTES) {
             return WakeTransition.NONE
         }
 
         val score = backend.scoreWindow(slidingWindow)
+        val now = nowMsProvider()
+        if (activeListening.get()) {
+            if (score >= ACTIVE_SPEECH_HOLD_THRESHOLD) {
+                lastVoiceActivityMs = now
+                return WakeTransition.NONE
+            }
+            if (lastVoiceActivityMs > 0L && (now - lastVoiceActivityMs) >= inactivityTimeoutMs) {
+                activeListening.set(false)
+                lastVoiceActivityMs = 0L
+                return WakeTransition.ENTER_IDLE_SLEEP
+            }
+            return WakeTransition.NONE
+        }
+
         return if (score >= confidenceThreshold) {
             activeListening.set(true)
+            lastVoiceActivityMs = now
             WakeTransition.WAKE_TRIGGERED
         } else {
             WakeTransition.NONE
@@ -116,6 +135,8 @@ class WakeWordBridge(
     companion object {
         const val WAKE_WINDOW_BYTES: Int = AudioStreamEngine.INPUT_FRAME_BYTES * 4
         const val DEFAULT_WAKE_THRESHOLD: Float = 0.55f
+        const val ACTIVE_SPEECH_HOLD_THRESHOLD: Float = 0.18f
+        const val DEFAULT_IDLE_TIMEOUT_MS: Long = 20_000L
 
         val SLEEP_PHRASES: Set<String> = setOf(
             "go to sleep",

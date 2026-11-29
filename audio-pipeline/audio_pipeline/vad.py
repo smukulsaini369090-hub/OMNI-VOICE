@@ -105,6 +105,16 @@ class SileroOnnxVadBackend:
         self._fallback: VadBackend = fallback_backend or EnergyFallbackVadBackend()
         self._session: Any | None = None
         self._input_names: set[str] = set()
+        self._v5_context_mode: bool = False
+        self._v5_window_samples: int = 512 if sample_rate == 16000 else 256
+        self._v5_context_samples: int = 64 if sample_rate == 16000 else 32
+        self._context: NDArray[np.float32] = np.zeros(
+            (1, self._v5_context_samples), dtype=np.float32
+        )
+        self._pending_samples: NDArray[np.float32] = np.empty(0, dtype=np.float32)
+        self._last_prob: float = 0.0
+        self._degraded: bool = False
+        self._consecutive_errors: int = 0
         self._state: NDArray[np.float32] = np.zeros((2, 1, 128), dtype=np.float32)
         self._h: NDArray[np.float32] = np.zeros((2, 1, 64), dtype=np.float32)
         self._c: NDArray[np.float32] = np.zeros((2, 1, 64), dtype=np.float32)
@@ -125,6 +135,11 @@ class SileroOnnxVadBackend:
             session = factory(str(resolved), ["CPUExecutionProvider"])
             inputs = session.get_inputs()
             self._input_names = {str(node.name) for node in inputs}
+            input_node = next((n for n in inputs if str(n.name) == "input"), None)
+            shape = list(getattr(input_node, "shape", []) or [])
+            # Silero v5 exposes [2, None, 128] state and dynamic input axis allowing 512+64 samples.
+            fixed_320 = len(shape) >= 2 and shape[1] == 320
+            self._v5_context_mode = ("state" in self._input_names) and not fixed_320
             self._session = session
             self._last_error = None
         except Exception as exc:
@@ -138,17 +153,20 @@ class SileroOnnxVadBackend:
 
     @staticmethod
     def _default_session_factory(path: str, providers: list[str] | None) -> Any:
-        return ort.InferenceSession(path, providers=providers)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        return ort.InferenceSession(path, sess_options=opts, providers=providers)
 
     @property
     def onnx_loaded(self) -> bool:
         """Return True when an onnxruntime session is initialized and active."""
-        return self._session is not None
+        return self._session is not None and not self._degraded
 
     @property
     def using_fallback(self) -> bool:
         """Return True when scoring delegates to the fallback backend."""
-        return self._session is None
+        return self._session is None or self._degraded
 
     @property
     def last_error(self) -> str | None:
@@ -156,19 +174,21 @@ class SileroOnnxVadBackend:
         return self._last_error
 
     def reset_states(self) -> None:
-        """Reset recurrent hidden state tensors between utterances."""
+        """Reset recurrent hidden states, v5 context buffer, and transient fallback flag."""
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._h = np.zeros((2, 1, 64), dtype=np.float32)
         self._c = np.zeros((2, 1, 64), dtype=np.float32)
+        self._context = np.zeros((1, self._v5_context_samples), dtype=np.float32)
+        self._pending_samples = np.empty(0, dtype=np.float32)
+        self._last_prob = 0.0
+        if self._session is not None and self._consecutive_errors < 3:
+            self._degraded = False
 
-    def score(self, pcm_frame: bytes) -> float:
-        """Run Silero ONNX inference on one 640-byte frame, falling back cleanly on error."""
-        validate_input_frame(pcm_frame)
-        if self._session is None:
-            return self._fallback.score(pcm_frame)
-
-        samples = (pcm16_to_float32(pcm_frame) / 32768.0).reshape(1, -1)
-        feeds: dict[str, Any] = {"input": samples}
+    def _run_onnx_chunk(self, chunk: NDArray[np.float32]) -> float:
+        assert_session = self._session
+        if assert_session is None:
+            raise RuntimeError("ONNX session not loaded")
+        feeds: dict[str, Any] = {"input": chunk}
         if "sr" in self._input_names:
             feeds["sr"] = np.array(self._sample_rate, dtype=np.int64)
         if "state" in self._input_names:
@@ -177,19 +197,54 @@ class SileroOnnxVadBackend:
             feeds["h"] = self._h
             feeds["c"] = self._c
 
+        outputs: list[Any] = assert_session.run(None, feeds)
+        raw_prob = float(np.asarray(outputs[0], dtype=np.float32).reshape(-1)[0])
+        if "state" in self._input_names and len(outputs) >= 2:
+            self._state = np.asarray(outputs[1], dtype=np.float32)
+        elif "h" in self._input_names and len(outputs) >= 3:
+            self._h = np.asarray(outputs[1], dtype=np.float32)
+            self._c = np.asarray(outputs[2], dtype=np.float32)
+        return max(0.0, min(1.0, raw_prob))
+
+    def score(self, pcm_frame: bytes) -> float:
+        """Run Silero ONNX inference on one 640-byte frame, falling back cleanly on error."""
+        validate_input_frame(pcm_frame)
+        if self._session is None or self._degraded:
+            return self._fallback.score(pcm_frame)
+
+        samples = (pcm16_to_float32(pcm_frame) / 32768.0).astype(np.float32, copy=False)
         try:
-            outputs: list[Any] = self._session.run(None, feeds)
-            raw_prob = float(np.asarray(outputs[0], dtype=np.float32).reshape(-1)[0])
-            if "state" in self._input_names and len(outputs) >= 2:
-                self._state = np.asarray(outputs[1], dtype=np.float32)
-            elif "h" in self._input_names and len(outputs) >= 3:
-                self._h = np.asarray(outputs[1], dtype=np.float32)
-                self._c = np.asarray(outputs[2], dtype=np.float32)
-            return max(0.0, min(1.0, raw_prob))
+            if self._v5_context_mode:
+                self._pending_samples = np.concatenate([self._pending_samples, samples])
+                win_n = self._v5_window_samples
+                ctx_n = self._v5_context_samples
+                if self._pending_samples.size < win_n:
+                    return self._last_prob
+                best_prob = 0.0
+                while self._pending_samples.size >= win_n:
+                    window = self._pending_samples[:win_n].reshape(1, win_n)
+                    self._pending_samples = self._pending_samples[win_n:]
+                    padded = np.concatenate([self._context, window], axis=1)
+                    self._context = window[:, -ctx_n:]
+                    prob = self._run_onnx_chunk(padded)
+                    if prob > best_prob:
+                        best_prob = prob
+                self._last_prob = best_prob
+                self._consecutive_errors = 0
+                return best_prob
+
+            prob = self._run_onnx_chunk(samples.reshape(1, -1))
+            self._last_prob = prob
+            self._consecutive_errors = 0
+            return prob
         except Exception as exc:
             self._last_error = f"Silero ONNX inference failed: {exc}"
+            self._consecutive_errors += 1
+            self._degraded = True
+            self._pending_samples = np.empty(0, dtype=np.float32)
             logger.warning("vad.silero_inference_failed", error=str(exc))
-            self._session = None
+            if self._consecutive_errors >= 3:
+                self._session = None
             return self._fallback.score(pcm_frame)
 
 

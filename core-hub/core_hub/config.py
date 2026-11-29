@@ -7,6 +7,7 @@ import secrets
 import sys
 from enum import StrEnum
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -67,8 +68,36 @@ def validate_live_model_id(model_id: str) -> str:
     return cleaned
 
 
+def validate_runtime_live_model_id(model_id: str) -> str:
+    """Validate runtime Live models (config allowlist or dynamically discovered Live models)."""
+    if not isinstance(model_id, str):
+        raise ValueError(f"Model identifier must be a string, got {type(model_id).__name__}")
+    cleaned = model_id.strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if not cleaned:
+        raise ValueError("Model identifier must not be empty or whitespace")
+    if cleaned in BANNED_LIVE_MODELS:
+        raise ValueError(
+            f"Model '{cleaned}' is strictly banned by OMNI-VOICE policy; "
+            f"allowed models: {ALLOWED_LIVE_MODELS}"
+        )
+    if cleaned in ALLOWED_LIVE_MODELS or "live" in cleaned.lower():
+        return cleaned
+    raise ValueError(
+        f"Model '{cleaned}' is not a permitted Gemini Live model; non-Live models are forbidden"
+    )
+
+
+def _env_or_default(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip()
+
+
 def _parse_bool_env(raw: str | None, default: bool) -> bool:
-    if raw is None:
+    if raw is None or not raw.strip():
         return default
     norm = raw.strip().lower()
     if norm in {"1", "true", "yes", "on"}:
@@ -178,6 +207,17 @@ class HubSettings(BaseModel):
     def _validate_model_policy(cls, value: str) -> str:
         return validate_live_model_id(value)
 
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _validate_loopback_ollama(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError(f"Invalid ollama_base_url scheme: {parsed.scheme!r}")
+        host = (parsed.hostname or "").lower()
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(f"ollama_base_url must target loopback host, got {host!r}")
+        return value.strip().rstrip("/")
+
     @property
     def resolved_api_keys(self) -> tuple[str, ...]:
         """Return deduplicated candidate API keys from gemini_api_keys and gemini_api_key."""
@@ -190,20 +230,22 @@ class HubSettings(BaseModel):
     def from_env(cls, *, dotenv_path: Path | None = None) -> HubSettings:
         """Construct validated HubSettings after loading .env cleanly."""
         load_clean_env(dotenv_path)
-        primary = os.environ.get("GEMINI_FAST_MODEL", ALLOWED_LIVE_MODELS[0])
-        escalation = os.environ.get("GEMINI_THINKING_MODEL", ALLOWED_LIVE_MODELS[1])
-        api_key = os.environ.get("GEMINI_API_KEY") or None
+        primary = _env_or_default("GEMINI_FAST_MODEL", ALLOWED_LIVE_MODELS[0])
+        escalation = _env_or_default("GEMINI_THINKING_MODEL", ALLOWED_LIVE_MODELS[1])
+        api_key = (os.environ.get("GEMINI_API_KEY") or "").strip() or None
         api_keys = _parse_api_key_pool(os.environ.get("GEMINI_API_KEYS"), api_key)
         local_only = _parse_bool_env(os.environ.get("LOCAL_ONLY_MODE"), False)
-        rtt_ms = float(os.environ.get("OMNI_RTT_THRESHOLD_MS", "1500.0"))
-        rtt_samples = int(os.environ.get("OMNI_RTT_CONSECUTIVE_SAMPLES", "3"))
-        db_path = Path(os.environ.get("OMNI_SQLITE_DB_PATH", "data/omni_voice.db"))
-        audit_path = Path(os.environ.get("OMNI_AUDIT_LOG_PATH", "logs/actions.jsonl"))
-        bearer = os.environ.get("OMNI_MCP_BEARER_TOKEN") or _generate_runtime_bearer_token()
-        eph_ttl = int(os.environ.get("OMNI_EPHEMERAL_TOKEN_TTL_S", "1800"))
-        ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-        ollama_model = os.environ.get("OLLAMA_MODEL", "llama3.2")
-        whisper_size = os.environ.get("WHISPER_MODEL_SIZE", "small")
+        rtt_ms = float(_env_or_default("OMNI_RTT_THRESHOLD_MS", "1500.0"))
+        rtt_samples = int(_env_or_default("OMNI_RTT_CONSECUTIVE_SAMPLES", "3"))
+        db_path = Path(_env_or_default("OMNI_SQLITE_DB_PATH", "data/omni_voice.db"))
+        audit_path = Path(_env_or_default("OMNI_AUDIT_LOG_PATH", "logs/actions.jsonl"))
+        bearer = (
+            os.environ.get("OMNI_MCP_BEARER_TOKEN") or ""
+        ).strip() or _generate_runtime_bearer_token()
+        eph_ttl = int(_env_or_default("OMNI_EPHEMERAL_TOKEN_TTL_S", "1800"))
+        ollama_url = _env_or_default("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        ollama_model = _env_or_default("OLLAMA_MODEL", "llama3.2")
+        whisper_size = _env_or_default("WHISPER_MODEL_SIZE", "small")
         piper_raw = (os.environ.get("PIPER_MODEL_PATH") or "").strip()
         piper_path = (
             Path(piper_raw)

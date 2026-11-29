@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 
@@ -24,6 +25,8 @@ _CATEGORY_PROCESS_BLOCKLIST: tuple[tuple[str, tuple[str, ...]], ...] = (
             "enpass",
             "nordpass",
             "protonpass",
+            "keeper",
+            "roboform",
         ),
     ),
     (
@@ -41,6 +44,9 @@ _CATEGORY_PROCESS_BLOCKLIST: tuple[tuple[str, tuple[str, ...]], ...] = (
             "trezor suite",
             "exodus",
             "electrum",
+            "rabby",
+            "binance",
+            "kraken",
         ),
     ),
     (
@@ -49,10 +55,17 @@ _CATEGORY_PROCESS_BLOCKLIST: tuple[tuple[str, tuple[str, ...]], ...] = (
             "consent.exe",
             "credentialuibroker.exe",
             "lsass.exe",
+            "winlogon.exe",
+            "logonui.exe",
             "ssh-askpass",
             "pinentry",
             "seahorse",
             "keychain access",
+            "gnome-keyring",
+            "kwalletd5",
+            "kwalletd6",
+            "polkit-gnome",
+            "polkit-kde",
         ),
     ),
 )
@@ -61,18 +74,24 @@ _CATEGORY_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "password_managers",
         re.compile(
-            r"(?i)\b(1password|bitwarden|keepass|lastpass|dashlane|vaultwarden|password manager)\b"
+            r"(?i)\b(1password|bitwarden|keepass|lastpass|dashlane|vaultwarden|"
+            r"keeper|roboform|password manager)\b"
         ),
     ),
     (
         "private_browsers",
-        re.compile(r"(?i)\b(inprivate|incognito|private browsing|tor browser)\b"),
+        re.compile(
+            r"(?i)(?:\b(?:inprivate|incognito|private\s+(?:browsing|tab|window|mode)|"
+            r"tor\s+browser|inkognito)\b|\(private\)|[-–—]\s*private\b|"
+            r"^\s*private\s*[-–—])"
+        ),
     ),
     (
         "banking_payments_crypto",
         re.compile(
             r"(?i)\b(bank|netbanking|chase|hdfc|icici|sbi online|upi|paypal|stripe dashboard|"
-            r"coinbase|metamask|phantom|checkout|credit card)\b"
+            r"coinbase|metamask|phantom|rabby|binance|kraken|revolut|wise|robinhood|"
+            r"fidelity|schwab|citibank|wells fargo|bank of america|hsbc|checkout|credit card)\b"
         ),
     ),
     (
@@ -111,6 +130,11 @@ def _normalize_process_tokens(process_name: str) -> tuple[str, str]:
     return base, stem
 
 
+@functools.lru_cache(maxsize=256)
+def _compiled_proc_pattern(ident_stem: str) -> re.Pattern[str]:
+    return re.compile(rf"(?:^|[._\-\s/\\]){re.escape(ident_stem)}(?:\d+)?(?:$|[._\-\s/\\])")
+
+
 def _process_matches(proc_base: str, proc_stem: str, identifier: str) -> bool:
     ident_norm = identifier.strip().lower()
     if not ident_norm:
@@ -118,10 +142,9 @@ def _process_matches(proc_base: str, proc_stem: str, identifier: str) -> bool:
     ident_stem = ident_norm[:-4] if ident_norm.endswith(".exe") else ident_norm
     if proc_base == ident_norm or proc_stem == ident_stem:
         return True
-    # Token-boundary check handles package names (e.g., com.x8bit.bitwarden)
-    # without false positives like "monitor.exe" matching "tor".
-    pattern = re.compile(rf"(?:^|[._\-\s/\\]){re.escape(ident_stem)}(?:$|[._\-\s/\\])")
-    return bool(pattern.search(proc_base))
+    # Allow optional version suffix (e.g. KeePass2.exe, 1Password7.exe) & package tokens
+    # while preventing false positives like "monitor.exe" matching "tor".
+    return bool(_compiled_proc_pattern(ident_stem).search(proc_base))
 
 
 class PrivacyFilter:

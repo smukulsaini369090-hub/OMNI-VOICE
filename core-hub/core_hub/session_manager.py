@@ -15,7 +15,11 @@ import structlog
 from google.genai import types
 from shared_contracts import compile_live_function_declarations
 
-from core_hub.config import HubSettings, validate_live_model_id
+from core_hub.config import (
+    HubSettings,
+    validate_runtime_live_model_id,
+)
+from core_hub.hub_tools import build_live_function_declaration
 from core_hub.memory_store import AsyncSQLiteMemoryStore
 
 _LOGGER = structlog.get_logger(__name__)
@@ -76,7 +80,10 @@ class SessionResilienceManager:
         self._active_ephemeral_token: str | None = None
         self._token_issued_epoch_ms: int | None = None
         self._token_expires_epoch_ms: int | None = None
+        self._token_lock = asyncio.Lock()
         self._ephemeral_handles: dict[str, str] = {}
+        self._ephemeral_handle_models: dict[str, str] = {}
+        self._last_persisted_handles: dict[str, tuple[str, str]] = {}
 
     @property
     def current_ephemeral_token(self) -> str | None:
@@ -92,11 +99,10 @@ class SessionResilienceManager:
         """Compile all 14 NON_BLOCKING FunctionDeclarations plus optional GoogleSearch."""
         raw_decls = compile_live_function_declarations()
         declarations = [
-            types.FunctionDeclaration(
-                name=str(decl["name"]),
-                description=str(decl["description"]),
-                behavior=types.Behavior.NON_BLOCKING,
-                parameters_json_schema=decl["parameters"],
+            build_live_function_declaration(
+                str(decl["name"]),
+                str(decl["description"]),
+                dict(decl["parameters"]),
             )
             for decl in raw_decls
         ]
@@ -115,6 +121,7 @@ class SessionResilienceManager:
         saved_handle: str | None = None,
         system_instruction: str | None = None,
         extended_thinking: bool = False,
+        include_thinking_config: bool = True,
         include_google_search: bool = True,
         extra_tools: list[types.Tool] | None = None,
     ) -> types.LiveConnectConfig:
@@ -129,7 +136,7 @@ class SessionResilienceManager:
                 thinking_level=types.ThinkingLevel.HIGH,
                 include_thoughts=False,
             )
-            if extended_thinking
+            if (extended_thinking and include_thinking_config)
             else None
         )
         return types.LiveConnectConfig(
@@ -158,17 +165,29 @@ class SessionResilienceManager:
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
 
-    async def load_saved_handle(self, session_id: str) -> str | None:
-        """Load the latest resumption handle from SQLite (or in-memory fallback)."""
+    async def load_saved_handle(
+        self,
+        session_id: str,
+        *,
+        expected_model: str | None = None,
+    ) -> str | None:
+        """Load latest resumption handle matching expected_model if provided."""
         if self._memory_store is not None and self._memory_store.is_initialized:
             record = await self._memory_store.load_resumption_handle(session_id)
             if record is not None:
+                if expected_model and record.model_name != expected_model:
+                    return None
                 return record.handle
+        if expected_model:
+            cached_model = self._ephemeral_handle_models.get(session_id)
+            if cached_model is not None and cached_model != expected_model:
+                return None
         return self._ephemeral_handles.get(session_id)
 
     async def clear_resumption_handle(self, session_id: str) -> None:
         """Clear any stale resumption handle when Gemini reports 1008 session expired."""
         self._ephemeral_handles.pop(session_id, None)
+        self._ephemeral_handle_models.pop(session_id, None)
         if self._memory_store is not None and self._memory_store.is_initialized:
             await self._memory_store.clear_resumption_handle(session_id)
 
@@ -178,15 +197,18 @@ class SessionResilienceManager:
         *,
         system_instruction: str | None = None,
         extended_thinking: bool = False,
+        include_thinking_config: bool = True,
         include_google_search: bool = True,
         extra_tools: list[types.Tool] | None = None,
+        target_model: str | None = None,
     ) -> types.LiveConnectConfig:
         """Load saved handle for session_id and compile a resumable LiveConnectConfig."""
-        saved_handle = await self.load_saved_handle(session_id)
+        saved_handle = await self.load_saved_handle(session_id, expected_model=target_model)
         return self.build_live_config(
             saved_handle=saved_handle,
             system_instruction=system_instruction,
             extended_thinking=extended_thinking,
+            include_thinking_config=include_thinking_config,
             include_google_search=include_google_search,
             extra_tools=extra_tools,
         )
@@ -199,13 +221,18 @@ class SessionResilienceManager:
         model_name: str,
     ) -> str | None:
         """Persist a resumable handle update emitted by Gemini Live."""
-        validate_live_model_id(model_name)
+        clean_model = validate_runtime_live_model_id(model_name)
         new_handle = update.new_handle
         if not new_handle or update.resumable is False:
             return None
+        pair = (new_handle, clean_model)
+        if self._last_persisted_handles.get(session_id) == pair:
+            return new_handle
         self._ephemeral_handles[session_id] = new_handle
+        self._ephemeral_handle_models[session_id] = clean_model
+        self._last_persisted_handles[session_id] = pair
         if self._memory_store is not None and self._memory_store.is_initialized:
-            await self._memory_store.save_resumption_handle(session_id, new_handle, model_name)
+            await self._memory_store.save_resumption_handle(session_id, new_handle, clean_model)
         return new_handle
 
     def record_rtt(self, rtt_ms: float) -> RttHealthSnapshot:
@@ -288,7 +315,8 @@ class SessionResilienceManager:
                     break
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(self.next_reconnect_delay_s(attempt))
-        assert last_exc is not None
+        if last_exc is None:
+            raise RuntimeError("Live reconnect attempts exhausted")
         raise last_exc
 
     def needs_token_refresh(self, *, now_epoch_ms: int | None = None) -> bool:
@@ -310,34 +338,39 @@ class SessionResilienceManager:
         now_epoch_ms: int | None = None,
     ) -> str:
         """Rotate and persist ephemeral token when missing or past refresh threshold."""
-        now_ms = now_epoch_ms if now_epoch_ms is not None else self._wall_clock_ms()
-        if not self.needs_token_refresh(now_epoch_ms=now_ms):
-            assert self._active_ephemeral_token is not None
-            return self._active_ephemeral_token
+        async with self._token_lock:
+            now_ms = now_epoch_ms if now_epoch_ms is not None else self._wall_clock_ms()
+            if (
+                not self.needs_token_refresh(now_epoch_ms=now_ms)
+                and self._active_ephemeral_token is not None
+            ):
+                return self._active_ephemeral_token
 
-        ttl_s = self._settings.ephemeral_token_ttl_seconds
-        if self._token_minter is not None:
-            minted = await self._token_minter()
-            if self._memory_store is not None and self._memory_store.is_initialized:
+            ttl_s = self._settings.ephemeral_token_ttl_seconds
+            if self._token_minter is not None:
+                minted = await self._token_minter()
+                if self._memory_store is not None and self._memory_store.is_initialized:
+                    record = await self._memory_store.issue_ephemeral_token(
+                        minted,
+                        ttl_seconds=ttl_s,
+                        now_epoch_ms=now_ms,
+                    )
+                    self._active_ephemeral_token = record.token_id
+                    self._token_expires_epoch_ms = record.expires_at_epoch_ms
+                else:
+                    self._active_ephemeral_token = minted
+                    self._token_expires_epoch_ms = now_ms + ttl_s * 1000
+            elif self._memory_store is not None and self._memory_store.is_initialized:
                 record = await self._memory_store.issue_ephemeral_token(
-                    minted,
                     ttl_seconds=ttl_s,
                     now_epoch_ms=now_ms,
                 )
                 self._active_ephemeral_token = record.token_id
                 self._token_expires_epoch_ms = record.expires_at_epoch_ms
             else:
-                self._active_ephemeral_token = minted
-                self._token_expires_epoch_ms = now_ms + ttl_s * 1000
-        elif self._memory_store is not None and self._memory_store.is_initialized:
-            record = await self._memory_store.issue_ephemeral_token(
-                ttl_seconds=ttl_s,
-                now_epoch_ms=now_ms,
-            )
-            self._active_ephemeral_token = record.token_id
-            self._token_expires_epoch_ms = record.expires_at_epoch_ms
-        else:
-            raise RuntimeError("No memory_store or token_minter available to mint ephemeral token")
+                raise RuntimeError(
+                    "No memory_store or token_minter available to mint ephemeral token"
+                )
 
-        self._token_issued_epoch_ms = now_ms
-        return self._active_ephemeral_token
+            self._token_issued_epoch_ms = now_ms
+            return self._active_ephemeral_token

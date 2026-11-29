@@ -22,10 +22,13 @@ from audio_pipeline.wire_spec import (
     INPUT_SAMPLE_RATE,
     OUTPUT_FRAME_BYTES,
     OUTPUT_SAMPLE_RATE,
+    PORTAUDIO_LOCK,
+    StatefulPolyphaseResampler,
+    float32_to_pcm16,
+    hostapi_priority,
+    names_match_or_truncated,
     pcm16_rms,
     pcm16_to_float32,
-    resample_float32,
-    resample_pcm16,
     silence_frame,
     slice_pcm_frames,
 )
@@ -52,66 +55,125 @@ class DesktopAudioConfig(BaseModel):
     max_queue_frames: int = Field(default=128, ge=16, le=2048)
 
 
-def resolve_device_index(
+def _entry_rank(dev: dict[str, Any], hostapis: list[Any]) -> int:
+    idx = dev.get("hostapi")
+    if isinstance(idx, int) and 0 <= idx < len(hostapis) and isinstance(hostapis[idx], dict):
+        return hostapi_priority(str(hostapis[idx].get("name", "")))
+    return 1 if hostapis else 2
+
+
+def _entry_hostapi_name(dev: dict[str, Any], hostapis: list[Any]) -> str | None:
+    idx = dev.get("hostapi")
+    if isinstance(idx, int) and 0 <= idx < len(hostapis) and isinstance(hostapis[idx], dict):
+        return str(hostapis[idx].get("name", ""))
+    return None
+
+
+def resolve_device_descriptor(
     device: str | int | None,
     *,
     kind: Literal["input", "output"],
-) -> tuple[int | None, int | None]:
-    """Resolve explicit name/index or system default device index + default sample rate."""
+) -> tuple[int | None, int | None, str | None, str | None]:
+    """Resolve explicit/default device returning (index, sample_rate, canonical_name, hostapi)."""
     try:
-        devices = list(sd.query_devices())
+        with PORTAUDIO_LOCK:
+            devices = list(sd.query_devices())
+            hostapis: list[Any] = []
+            with contextlib.suppress(Exception):
+                raw_apis = sd.query_hostapis()
+                hostapis = list(raw_apis) if raw_apis is not None else []
+            default_pair = getattr(getattr(sd, "default", None), "device", None)
+            kind_dev: Any = None
+            with contextlib.suppress(Exception):
+                kind_dev = sd.query_devices(kind=kind)
     except Exception:
-        return None, None
+        return None, None, None, None
 
     channel_key = "max_input_channels" if kind == "input" else "max_output_channels"
 
+    def _pack(idx: int, dev: dict[str, Any]) -> tuple[int, int, str, str | None]:
+        sr = int(round(float(dev.get("default_samplerate", 48000.0))))
+        return idx, sr, str(dev.get("name", "")), _entry_hostapi_name(dev, hostapis)
+
+    def _prefer_higher_hostapi(
+        base_idx: int, base_dev: dict[str, Any]
+    ) -> tuple[int, int, str, str | None]:
+        base_name = str(base_dev.get("name", ""))
+        base_rank = _entry_rank(base_dev, hostapis)
+        best: tuple[int, int, dict[str, Any]] = (base_rank, base_idx, base_dev)
+        for cand_idx, cand in enumerate(devices):
+            if not isinstance(cand, dict) or int(cand.get(channel_key, 0)) <= 0:
+                continue
+            cand_name = str(cand.get("name", ""))
+            if names_match_or_truncated(cand_name, base_name):
+                cand_rank = _entry_rank(cand, hostapis)
+                if cand_rank < best[0]:
+                    best = (cand_rank, cand_idx, cand)
+        return _pack(best[1], best[2])
+
     if isinstance(device, int):
-        if 0 <= device < len(devices) and int(devices[device].get(channel_key, 0)) > 0:
-            sr = int(round(float(devices[device].get("default_samplerate", 48000.0))))
-            return device, sr
+        if (
+            0 <= device < len(devices)
+            and isinstance(devices[device], dict)
+            and int(devices[device].get(channel_key, 0)) > 0
+        ):
+            return _prefer_higher_hostapi(device, devices[device])
     elif isinstance(device, str) and device.strip():
         needle = device.strip().lower()
-        # Exact match first, then substring match matching preferred rate compatibility
-        exact = [
-            (idx, dev)
-            for idx, dev in enumerate(devices)
-            if int(dev.get(channel_key, 0)) > 0
-            and str(dev.get("name", "")).strip().lower() == needle
-        ]
-        partial = [
-            (idx, dev)
-            for idx, dev in enumerate(devices)
-            if int(dev.get(channel_key, 0)) > 0
-            and needle in str(dev.get("name", "")).lower()
-        ]
-        chosen = exact[0] if exact else (partial[0] if partial else None)
-        if chosen is not None:
-            idx, dev = chosen
-            sr = int(round(float(dev.get("default_samplerate", 48000.0))))
-            return idx, sr
+        scored: list[tuple[int, int, int, dict[str, Any]]] = []
+        for idx, dev in enumerate(devices):
+            if not isinstance(dev, dict) or int(dev.get(channel_key, 0)) <= 0:
+                continue
+            dev_name = str(dev.get("name", "")).strip().lower()
+            if names_match_or_truncated(dev_name, needle):
+                scored.append((0, _entry_rank(dev, hostapis), idx, dev))
+            elif needle in dev_name:
+                scored.append((1, _entry_rank(dev, hostapis), idx, dev))
+        if scored:
+            scored.sort(key=lambda item: (item[0], item[1], item[2]))
+            _, _, idx, dev = scored[0]
+            return _pack(idx, dev)
 
-    default_pair = getattr(getattr(sd, "default", None), "device", None)
     slot = 0 if kind == "input" else 1
     if default_pair is not None:
         with contextlib.suppress(Exception):
             default_idx = int(default_pair[slot])
             if (
                 0 <= default_idx < len(devices)
+                and isinstance(devices[default_idx], dict)
                 and int(devices[default_idx].get(channel_key, 0)) > 0
             ):
-                sr = int(round(float(devices[default_idx].get("default_samplerate", 48000.0))))
-                return default_idx, sr
+                return _prefer_higher_hostapi(default_idx, devices[default_idx])
 
-    with contextlib.suppress(Exception):
-        dev_info = sd.query_devices(kind=kind)
-        if isinstance(dev_info, dict):
-            idx_val = dev_info.get("index")
-            sr_val = int(round(float(dev_info.get("default_samplerate", 48000.0))))
-            return (int(idx_val) if idx_val is not None else None), sr_val
-    return None, None
+    if isinstance(kind_dev, dict):
+        idx_val = kind_dev.get("index")
+        if (
+            isinstance(idx_val, int)
+            and 0 <= idx_val < len(devices)
+            and isinstance(devices[idx_val], dict)
+        ):
+            return _prefer_higher_hostapi(idx_val, devices[idx_val])
+        sr_val = int(round(float(kind_dev.get("default_samplerate", 48000.0))))
+        return (
+            (int(idx_val) if idx_val is not None else None),
+            sr_val,
+            str(kind_dev.get("name", "")) or None,
+            _entry_hostapi_name(kind_dev, hostapis),
+        )
+    return None, None, None, None
 
 
-def probe_openable_sample_rate(
+def resolve_device_index(
+    device: str | int | None,
+    *,
+    kind: Literal["input", "output"],
+) -> tuple[int | None, int | None]:
+    """Resolve explicit name/index or system default device index + default sample rate."""
+    idx, sr, _name, _api = resolve_device_descriptor(device, kind=kind)
+    return idx, sr
+
+
+def probe_openable_stream_settings(
     *,
     device: str | int | None,
     kind: Literal["input", "output"],
@@ -119,8 +181,8 @@ def probe_openable_sample_rate(
     device_default_rate: int | None = None,
     check_input_fn: RateCheckerFn | None = None,
     check_output_fn: RateCheckerFn | None = None,
-) -> int:
-    """Return the first openable hardware sample rate to avoid PortAudio Invalid sample rate."""
+) -> tuple[int, int]:
+    """Return first openable (sample_rate, channels) trying mono then stereo fallback."""
     candidates: list[int] = [preferred_rate]
     if device_default_rate and device_default_rate not in candidates:
         candidates.append(device_default_rate)
@@ -133,15 +195,49 @@ def probe_openable_sample_rate(
         if kind == "input"
         else (check_output_fn or sd.check_output_settings)
     )
+    use_lock = (check_input_fn is None and kind == "input") or (
+        check_output_fn is None and kind == "output"
+    )
 
-    for rate in candidates:
-        try:
-            checker(device=device, channels=1, samplerate=rate)
-            return rate
-        except Exception as exc:
-            _LOGGER.debug("desktop_audio.rate_probe_skipped", rate=rate, error=str(exc))
+    for channels in (1, 2):
+        for rate in candidates:
+            try:
+                if use_lock:
+                    with PORTAUDIO_LOCK:
+                        checker(device=device, channels=channels, samplerate=rate)
+                else:
+                    checker(device=device, channels=channels, samplerate=rate)
+                return rate, channels
+            except Exception as exc:
+                _LOGGER.debug(
+                    "desktop_audio.rate_probe_skipped",
+                    rate=rate,
+                    channels=channels,
+                    error=str(exc),
+                )
 
-    return device_default_rate or preferred_rate
+    return (device_default_rate or preferred_rate), 1
+
+
+def probe_openable_sample_rate(
+    *,
+    device: str | int | None,
+    kind: Literal["input", "output"],
+    preferred_rate: int,
+    device_default_rate: int | None = None,
+    check_input_fn: RateCheckerFn | None = None,
+    check_output_fn: RateCheckerFn | None = None,
+) -> int:
+    """Return the first openable hardware sample rate to avoid PortAudio Invalid sample rate."""
+    rate, _ch = probe_openable_stream_settings(
+        device=device,
+        kind=kind,
+        preferred_rate=preferred_rate,
+        device_default_rate=device_default_rate,
+        check_input_fn=check_input_fn,
+        check_output_fn=check_output_fn,
+    )
+    return rate
 
 
 class DesktopAudioEngine:
@@ -175,10 +271,13 @@ class DesktopAudioEngine:
         self._running = False
         self._want_running = False
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._lifecycle_lock = asyncio.Lock()
         self._in_stream: Any | None = None
         self._out_stream: Any | None = None
         self._capture_rate: int = INPUT_SAMPLE_RATE
         self._playback_rate: int = OUTPUT_SAMPLE_RATE
+        self._in_channels: int = 1
+        self._out_channels: int = 1
         self._input_index: int | None = None
         self._output_index: int | None = None
         self._capture_queue: deque[bytes] = deque(maxlen=self._config.max_queue_frames)
@@ -189,6 +288,15 @@ class DesktopAudioEngine:
         self._capture_remainder: bytes = b""
         self._last_error: str | None = None
         self._recovering = False
+        self._input_xrun_count: int = 0
+        self._output_xrun_count: int = 0
+        self._silence_output_frame: bytes = silence_frame(OUTPUT_FRAME_BYTES)
+        self._capture_resampler = StatefulPolyphaseResampler(
+            INPUT_SAMPLE_RATE, INPUT_SAMPLE_RATE
+        )
+        self._playback_resampler = StatefulPolyphaseResampler(
+            OUTPUT_SAMPLE_RATE, OUTPUT_SAMPLE_RATE
+        )
 
     @property
     def running(self) -> bool:
@@ -206,6 +314,16 @@ class DesktopAudioEngine:
         return self._playback_rate
 
     @property
+    def input_xrun_count(self) -> int:
+        """Count of PortAudio capture overflow/underflow xrun events."""
+        return self._input_xrun_count
+
+    @property
+    def output_xrun_count(self) -> int:
+        """Count of PortAudio playback overflow/underflow xrun events."""
+        return self._output_xrun_count
+
+    @property
     def last_error(self) -> str | None:
         """Return most recent hardware initialization error, if any."""
         return self._last_error
@@ -214,6 +332,12 @@ class DesktopAudioEngine:
     def config(self) -> DesktopAudioConfig:
         """Return active DesktopAudioConfig."""
         return self._config
+
+    def halt_playback_immediate(self) -> int:
+        """Flush buffered playback audio and reset resampler filter state immediately."""
+        res = self._ring_buffer.flush()
+        self._playback_resampler.reset()
+        return res.flushed_bytes
 
     def _enqueue_captured_bytes(self, raw_pcm: bytes) -> None:
         if not raw_pcm or not self._running:
@@ -233,13 +357,23 @@ class DesktopAudioEngine:
         _time_info: Any,
         status: Any,
     ) -> None:
-        if status and getattr(status, "input_underflow", False) is False:
+        if status:
+            if getattr(status, "input_overflow", False) or getattr(
+                status, "input_underflow", False
+            ):
+                self._input_xrun_count += 1
             _LOGGER.debug("desktop_audio.input_status", status=str(status))
         if frames <= 0 or not self._running:
             return
         arr = np.asarray(indata)
         if arr.ndim > 1:
-            arr = arr[:, 0]
+            if arr.shape[1] >= 2:
+                mono = (
+                    arr[:, 0].astype(np.int32) + arr[:, 1].astype(np.int32)
+                ) // 2
+                arr = mono.astype("<i2")
+            else:
+                arr = arr[:, 0]
         raw = np.asarray(arr, dtype="<i2").tobytes()
         self._enqueue_captured_bytes(raw)
 
@@ -250,15 +384,17 @@ class DesktopAudioEngine:
         _time_info: Any,
         status: Any,
     ) -> None:
-        if status and getattr(status, "output_underflow", False) is False:
+        if status:
+            if getattr(status, "output_underflow", False) or getattr(
+                status, "output_overflow", False
+            ):
+                self._output_xrun_count += 1
             _LOGGER.debug("desktop_audio.output_status", status=str(status))
         if frames <= 0:
             return
         avail = self._ring_buffer.available_bytes()
         if avail <= 0:
             outdata.fill(0)
-            if self._on_playback_ref is not None:
-                self._on_playback_ref(silence_frame(OUTPUT_FRAME_BYTES))
             return
 
         need_24k_samples = max(1, int(round(frames * (OUTPUT_SAMPLE_RATE / self._playback_rate))))
@@ -266,8 +402,6 @@ class DesktopAudioEngine:
         chunk_24k = self._ring_buffer.read(min(avail, need_24k_bytes))
         if not chunk_24k:
             outdata.fill(0)
-            if self._on_playback_ref is not None:
-                self._on_playback_ref(silence_frame(OUTPUT_FRAME_BYTES))
             return
 
         if len(chunk_24k) < need_24k_bytes:
@@ -277,21 +411,24 @@ class DesktopAudioEngine:
         if self._on_playback_ref is not None:
             ref = chunk_24k[:OUTPUT_FRAME_BYTES]
             if len(ref) < OUTPUT_FRAME_BYTES:
-                ref = ref + (b"\x00" * (OUTPUT_FRAME_BYTES - len(ref)))
+                ref = ref + self._silence_output_frame[len(ref) :]
             self._on_playback_ref(ref)
 
         samples_24k = pcm16_to_float32(chunk_24k)
         if self._playback_rate != OUTPUT_SAMPLE_RATE:
-            samples_out = resample_float32(samples_24k, OUTPUT_SAMPLE_RATE, self._playback_rate)
+            samples_out = self._playback_resampler.process(samples_24k)
         else:
             samples_out = samples_24k
 
-        pcm_out = np.clip(np.rint(samples_out), -32768.0, 32767.0).astype(np.int16)
+        clean_out = np.nan_to_num(
+            samples_out, nan=0.0, posinf=32767.0, neginf=-32768.0
+        )
+        pcm_out = np.clip(np.rint(clean_out), -32768.0, 32767.0).astype(np.int16)
         copy_len = min(frames, pcm_out.size)
         outdata.fill(0)
         if copy_len > 0:
             if outdata.ndim > 1:
-                outdata[:copy_len, 0] = pcm_out[:copy_len]
+                outdata[:copy_len, :] = pcm_out[:copy_len, np.newaxis]
             else:
                 outdata[:copy_len] = pcm_out[:copy_len]
 
@@ -311,11 +448,8 @@ class DesktopAudioEngine:
 
             raw_chunk = b"".join(batch)
             if self._capture_rate != INPUT_SAMPLE_RATE:
-                pcm_16k = resample_pcm16(
-                    raw_chunk,
-                    self._capture_rate,
-                    INPUT_SAMPLE_RATE,
-                )
+                resampled = self._capture_resampler.process(pcm16_to_float32(raw_chunk))
+                pcm_16k = float32_to_pcm16(resampled)
             else:
                 pcm_16k = raw_chunk
 
@@ -326,9 +460,12 @@ class DesktopAudioEngine:
             for frame in frames:
                 if not self._running:
                     break
-                maybe = self._on_capture_frame(frame)
-                if asyncio.iscoroutine(maybe) or hasattr(maybe, "__await__"):
-                    await maybe
+                try:
+                    maybe = self._on_capture_frame(frame)
+                    if asyncio.iscoroutine(maybe) or hasattr(maybe, "__await__"):
+                        await maybe
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.warning("desktop_audio.capture_callback_failed", error=str(exc))
 
     def _create_stream_with_finished_hook(
         self,
@@ -378,72 +515,83 @@ class DesktopAudioEngine:
             init = getattr(sd, "_initialize", None)
             if callable(term) and callable(init):
                 def _reset() -> None:
-                    with contextlib.suppress(Exception):
-                        term()
-                    with contextlib.suppress(Exception):
-                        init()
+                    with PORTAUDIO_LOCK:
+                        with contextlib.suppress(Exception):
+                            term()
+                        with contextlib.suppress(Exception):
+                            init()
 
                 await asyncio.to_thread(_reset)
 
     async def _recover_streams_loop(self, reason: str) -> None:
         self._recovering = True
         try:
-            delays = (0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 8.0, 8.0)
+            base_delays = (0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 8.0, 10.0)
             await self._emit_recovery_event(
                 f"Audio device interrupted ({reason}); attempting auto-recovery...",
                 False,
             )
-            for attempt, delay in enumerate(delays, start=1):
-                if not self._want_running:
-                    return
+            attempt = 0
+            while self._want_running:
+                delay = base_delays[attempt] if attempt < len(base_delays) else 10.0
+                attempt += 1
                 await asyncio.sleep(delay)
                 if not self._want_running:
                     return
-                await self._close_streams_only()
-                await self._reinitialize_portaudio_if_real()
-                try:
-                    await self._open_streams()
-                    self._last_error = None
-                    _LOGGER.info("desktop_audio.recovered", reason=reason, attempt=attempt)
-                    await self._emit_recovery_event(
-                        f"Audio devices restored automatically (attempt {attempt}).",
-                        True,
-                    )
-                    return
-                except Exception as exc:  # noqa: BLE001
-                    self._last_error = str(exc)
-                    _LOGGER.warning(
-                        "desktop_audio.recovery_retry_failed",
-                        attempt=attempt,
-                        error=str(exc),
-                    )
+                async with self._lifecycle_lock:
+                    if not self._want_running:
+                        return
+                    await self._close_streams_only()
+                    await self._reinitialize_portaudio_if_real()
+                    try:
+                        await self._open_streams()
+                        self._last_error = None
+                        _LOGGER.info("desktop_audio.recovered", reason=reason, attempt=attempt)
+                        await self._emit_recovery_event(
+                            f"Audio devices restored automatically (attempt {attempt}).",
+                            True,
+                        )
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        self._last_error = str(exc)
+                        _LOGGER.warning(
+                            "desktop_audio.recovery_retry_failed",
+                            attempt=attempt,
+                            error=str(exc),
+                        )
         finally:
             self._recovering = False
 
     async def _open_streams(self) -> None:
-        in_idx, in_default_sr = await asyncio.to_thread(
-            resolve_device_index,
+        in_idx, in_default_sr, in_canonical, _in_api = await asyncio.to_thread(
+            resolve_device_descriptor,
             self._config.input_device,
             kind="input",
         )
-        out_idx, out_default_sr = await asyncio.to_thread(
-            resolve_device_index,
+        out_idx, out_default_sr, out_canonical, _out_api = await asyncio.to_thread(
+            resolve_device_descriptor,
             self._config.output_device,
             kind="output",
         )
+        # Canonicalize explicit integer indices to stable device names across reconnections
+        if isinstance(self._config.input_device, int) and in_canonical:
+            self._config = self._config.model_copy(update={"input_device": in_canonical})
+        if isinstance(self._config.output_device, int) and out_canonical:
+            self._config = self._config.model_copy(update={"output_device": out_canonical})
+
         self._input_index = in_idx
         self._output_index = out_idx
 
-        self._capture_rate = await asyncio.to_thread(
-            probe_openable_sample_rate,
+        self._capture_rate, self._in_channels = await asyncio.to_thread(
+            probe_openable_stream_settings,
             device=in_idx,
             kind="input",
             preferred_rate=self._config.preferred_input_rate,
             device_default_rate=in_default_sr,
             check_input_fn=self._rate_checker_in,
         )
-        self._playback_rate = await asyncio.to_thread(
-            probe_openable_sample_rate,
+        self._playback_rate, self._out_channels = await asyncio.to_thread(
+            probe_openable_stream_settings,
             device=out_idx,
             kind="output",
             preferred_rate=self._config.preferred_output_rate,
@@ -451,37 +599,59 @@ class DesktopAudioEngine:
             check_output_fn=self._rate_checker_out,
         )
 
+        self._capture_resampler = StatefulPolyphaseResampler(
+            self._capture_rate, INPUT_SAMPLE_RATE
+        )
+        self._playback_resampler = StatefulPolyphaseResampler(
+            OUTPUT_SAMPLE_RATE, self._playback_rate
+        )
+
         in_block = max(1, int(round(self._capture_rate * (self._config.block_ms / 1000.0))))
         out_block = max(1, int(round(self._playback_rate * (self._config.block_ms / 1000.0))))
 
+        def _open_and_start() -> tuple[Any, Any]:
+            in_stream: Any | None = None
+            out_stream: Any | None = None
+            with PORTAUDIO_LOCK:
+                try:
+                    in_stream = self._create_stream_with_finished_hook(
+                        self._input_factory,
+                        kind="input",
+                        device=in_idx,
+                        samplerate=self._capture_rate,
+                        blocksize=in_block,
+                        channels=self._in_channels,
+                        dtype="int16",
+                        callback=self._on_input_callback,
+                    )
+                    out_stream = self._create_stream_with_finished_hook(
+                        self._output_factory,
+                        kind="output",
+                        device=out_idx,
+                        samplerate=self._playback_rate,
+                        blocksize=out_block,
+                        channels=self._out_channels,
+                        dtype="int16",
+                        callback=self._on_output_callback,
+                    )
+                    in_stream.start()
+                    out_stream.start()
+                    return in_stream, out_stream
+                except Exception:
+                    for partial in (out_stream, in_stream):
+                        if partial is not None:
+                            with contextlib.suppress(Exception):
+                                partial.stop()
+                            with contextlib.suppress(Exception):
+                                partial.close()
+                    raise
+
+        in_stream, out_stream = await asyncio.to_thread(_open_and_start)
+        self._in_stream = in_stream
+        self._out_stream = out_stream
         self._running = True
         if self._consumer_task is None or self._consumer_task.done():
             self._consumer_task = asyncio.create_task(self._capture_consumer_loop())
-
-        in_stream = self._create_stream_with_finished_hook(
-            self._input_factory,
-            kind="input",
-            device=in_idx,
-            samplerate=self._capture_rate,
-            blocksize=in_block,
-            channels=1,
-            dtype="int16",
-            callback=self._on_input_callback,
-        )
-        out_stream = self._create_stream_with_finished_hook(
-            self._output_factory,
-            kind="output",
-            device=out_idx,
-            samplerate=self._playback_rate,
-            blocksize=out_block,
-            channels=1,
-            dtype="int16",
-            callback=self._on_output_callback,
-        )
-        in_stream.start()
-        out_stream.start()
-        self._in_stream = in_stream
-        self._out_stream = out_stream
         self._last_error = None
         _LOGGER.info(
             "desktop_audio.started",
@@ -489,26 +659,30 @@ class DesktopAudioEngine:
             output_device=out_idx,
             capture_rate=self._capture_rate,
             playback_rate=self._playback_rate,
+            in_channels=self._in_channels,
+            out_channels=self._out_channels,
         )
 
     async def start(self) -> None:
         """Negotiate WASAPI/PortAudio rates and start input & output audio streams."""
-        if self._running:
-            return
-        self._want_running = True
-        self._loop = asyncio.get_running_loop()
-        self._capture_wakeup = asyncio.Event()
-        self._capture_remainder = b""
-        with self._capture_lock:
-            self._capture_queue.clear()
+        async with self._lifecycle_lock:
+            if self._running:
+                return
+            self._want_running = True
+            self._loop = asyncio.get_running_loop()
+            self._capture_wakeup = asyncio.Event()
+            self._capture_remainder = b""
+            with self._capture_lock:
+                self._capture_queue.clear()
 
-        try:
-            await self._open_streams()
-        except Exception as exc:
-            self._last_error = str(exc)
-            _LOGGER.warning("desktop_audio.start_failed", error=str(exc))
-            await self.stop()
-            raise
+            try:
+                await self._open_streams()
+            except Exception as exc:
+                self._want_running = False
+                self._last_error = str(exc)
+                _LOGGER.warning("desktop_audio.start_failed", error=str(exc))
+                await self._close_streams_only()
+                raise
 
     async def _close_streams_only(self) -> None:
         self._running = False
@@ -537,7 +711,8 @@ class DesktopAudioEngine:
             with contextlib.suppress(BaseException):
                 await self._recovery_task
             self._recovery_task = None
-        await self._close_streams_only()
+        async with self._lifecycle_lock:
+            await self._close_streams_only()
 
     async def reconfigure_devices(
         self,
@@ -546,11 +721,15 @@ class DesktopAudioEngine:
         output_device: str | int | None = None,
     ) -> None:
         """Restart desktop audio streams cleanly targeting updated input/output devices."""
-        should_be_running = self._running or self._want_running
-        if self._running or self._want_running:
-            await self.stop()
-        self._config = self._config.model_copy(
-            update={"input_device": input_device, "output_device": output_device}
-        )
-        if should_be_running:
-            await self.start()
+        await self.stop()
+        async with self._lifecycle_lock:
+            self._config = self._config.model_copy(
+                update={"input_device": input_device, "output_device": output_device}
+            )
+            self._want_running = True
+            self._loop = asyncio.get_running_loop()
+            self._capture_wakeup = asyncio.Event()
+            self._capture_remainder = b""
+            with self._capture_lock:
+                self._capture_queue.clear()
+            await self._open_streams()

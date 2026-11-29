@@ -115,6 +115,7 @@ class AsyncSQLiteMemoryStore:
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS session_resumption (
@@ -182,10 +183,11 @@ class AsyncSQLiteMemoryStore:
 
     async def get_journal_mode(self) -> str:
         """Query the active SQLite PRAGMA journal_mode."""
-        conn = self._require_conn()
-        async with conn.execute("PRAGMA journal_mode;") as cursor:
-            row = await cursor.fetchone()
-            return str(row[0]) if row is not None else ""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute("PRAGMA journal_mode;") as cursor:
+                row = await cursor.fetchone()
+                return str(row[0]) if row is not None else ""
 
     async def save_resumption_handle(
         self,
@@ -226,24 +228,25 @@ class AsyncSQLiteMemoryStore:
 
     async def load_resumption_handle(self, session_id: str) -> SessionResumptionRecord | None:
         """Load the stored Live resumption handle record for a session, if present."""
-        conn = self._require_conn()
-        async with conn.execute(
-            """
-            SELECT session_id, handle, model_name, updated_utc
-            FROM session_resumption
-            WHERE session_id = ?;
-            """,
-            (session_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-            if row is None:
-                return None
-            return SessionResumptionRecord(
-                session_id=str(row["session_id"]),
-                handle=str(row["handle"]),
-                model_name=str(row["model_name"]),
-                updated_utc=str(row["updated_utc"]),
-            )
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT session_id, handle, model_name, updated_utc
+                FROM session_resumption
+                WHERE session_id = ?;
+                """,
+                (session_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is None:
+                    return None
+                return SessionResumptionRecord(
+                    session_id=str(row["session_id"]),
+                    handle=str(row["handle"]),
+                    model_name=str(row["model_name"]),
+                    updated_utc=str(row["updated_utc"]),
+                )
 
     async def append_turn(
         self,
@@ -281,18 +284,19 @@ class AsyncSQLiteMemoryStore:
         """Return the latest up-to-`limit` turns for a session in chronological order."""
         if limit <= 0:
             return []
-        conn = self._require_conn()
-        async with conn.execute(
-            """
-            SELECT id, session_id, role, quarantined_text, created_utc
-            FROM recent_turns
-            WHERE session_id = ?
-            ORDER BY id DESC
-            LIMIT ?;
-            """,
-            (session_id, limit),
-        ) as cursor:
-            rows = await cursor.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT id, session_id, role, quarantined_text, created_utc
+                FROM recent_turns
+                WHERE session_id = ?
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (session_id, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
         records = [
             TurnRecord(
                 id=int(row["id"]),
@@ -347,17 +351,18 @@ class AsyncSQLiteMemoryStore:
         """Return True iff the ephemeral token exists, is unrevoked, and has not expired."""
         if not token_id:
             return False
-        conn = self._require_conn()
         check_ms = now_epoch_ms if now_epoch_ms is not None else _epoch_ms_now()
-        async with conn.execute(
-            """
-            SELECT expires_at_epoch_ms, revoked
-            FROM ephemeral_tokens
-            WHERE token_id = ?;
-            """,
-            (token_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT expires_at_epoch_ms, revoked
+                FROM ephemeral_tokens
+                WHERE token_id = ?;
+                """,
+                (token_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
         if row is None:
             return False
         if int(row["revoked"]) != 0:
@@ -390,17 +395,15 @@ class AsyncSQLiteMemoryStore:
             _sanitize_clean_memory_text(category, source="memory_category", max_chars=40).strip()
             or "preference"
         )
-        clean_val = (
-            _sanitize_clean_memory_text(value, source=f"memory:{clean_key}", max_chars=500)
-            if quarantine
-            else value.strip()[:500]
+        clean_val = _sanitize_clean_memory_text(
+            value, source=f"memory:{clean_key}", max_chars=500
         )
         if not clean_val:
             raise ValueError("Memory value must not be blank")
 
-        conn = self._require_conn()
         updated_utc = _utc_iso_now()
         async with self._lock:
+            conn = self._require_conn()
             await conn.execute(
                 """
                 INSERT INTO user_memories (memory_key, category, value_text, updated_utc)
@@ -420,6 +423,10 @@ class AsyncSQLiteMemoryStore:
             updated_utc=updated_utc,
         )
 
+    @staticmethod
+    def _escape_like(needle: str) -> str:
+        return needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     async def recall_memories(
         self,
         query: str = "",
@@ -430,59 +437,64 @@ class AsyncSQLiteMemoryStore:
         """Search user_memories by substring match on key or value (and optional category)."""
         if limit <= 0:
             return []
-        conn = self._require_conn()
         clean_query = query.strip()
         clean_cat = category.strip() if category else ""
-        if clean_query and clean_cat:
-            like = f"%{clean_query}%"
-            async with conn.execute(
-                """
-                SELECT memory_key, category, value_text, updated_utc
-                FROM user_memories
-                WHERE (LOWER(memory_key) LIKE LOWER(?) OR LOWER(value_text) LIKE LOWER(?))
-                  AND LOWER(category) = LOWER(?)
-                ORDER BY updated_utc DESC
-                LIMIT ?;
-                """,
-                (like, like, clean_cat, limit),
-            ) as cursor:
-                rows = await cursor.fetchall()
-        elif clean_query:
-            like = f"%{clean_query}%"
-            async with conn.execute(
-                """
-                SELECT memory_key, category, value_text, updated_utc
-                FROM user_memories
-                WHERE LOWER(memory_key) LIKE LOWER(?) OR LOWER(value_text) LIKE LOWER(?)
-                ORDER BY updated_utc DESC
-                LIMIT ?;
-                """,
-                (like, like, limit),
-            ) as cursor:
-                rows = await cursor.fetchall()
-        elif clean_cat:
-            async with conn.execute(
-                """
-                SELECT memory_key, category, value_text, updated_utc
-                FROM user_memories
-                WHERE LOWER(category) = LOWER(?)
-                ORDER BY updated_utc DESC
-                LIMIT ?;
-                """,
-                (clean_cat, limit),
-            ) as cursor:
-                rows = await cursor.fetchall()
-        else:
-            async with conn.execute(
-                """
-                SELECT memory_key, category, value_text, updated_utc
-                FROM user_memories
-                ORDER BY updated_utc DESC
-                LIMIT ?;
-                """,
-                (limit,),
-            ) as cursor:
-                rows = await cursor.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            if clean_query and clean_cat:
+                like = f"%{self._escape_like(clean_query)}%"
+                async with conn.execute(
+                    """
+                    SELECT memory_key, category, value_text, updated_utc
+                    FROM user_memories
+                    WHERE (
+                        LOWER(memory_key) LIKE LOWER(?) ESCAPE '\\'
+                        OR LOWER(value_text) LIKE LOWER(?) ESCAPE '\\'
+                    )
+                      AND LOWER(category) = LOWER(?)
+                    ORDER BY updated_utc DESC
+                    LIMIT ?;
+                    """,
+                    (like, like, clean_cat, limit),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            elif clean_query:
+                like = f"%{self._escape_like(clean_query)}%"
+                async with conn.execute(
+                    """
+                    SELECT memory_key, category, value_text, updated_utc
+                    FROM user_memories
+                    WHERE LOWER(memory_key) LIKE LOWER(?) ESCAPE '\\'
+                       OR LOWER(value_text) LIKE LOWER(?) ESCAPE '\\'
+                    ORDER BY updated_utc DESC
+                    LIMIT ?;
+                    """,
+                    (like, like, limit),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            elif clean_cat:
+                async with conn.execute(
+                    """
+                    SELECT memory_key, category, value_text, updated_utc
+                    FROM user_memories
+                    WHERE LOWER(category) = LOWER(?)
+                    ORDER BY updated_utc DESC
+                    LIMIT ?;
+                    """,
+                    (clean_cat, limit),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            else:
+                async with conn.execute(
+                    """
+                    SELECT memory_key, category, value_text, updated_utc
+                    FROM user_memories
+                    ORDER BY updated_utc DESC
+                    LIMIT ?;
+                    """,
+                    (limit,),
+                ) as cursor:
+                    rows = await cursor.fetchall()
         return [
             UserMemoryRecord(
                 memory_key=str(row["memory_key"]),

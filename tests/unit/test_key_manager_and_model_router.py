@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
 import os
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,7 @@ import pytest
 from core_hub.app import create_app
 from core_hub.config import HubSettings, load_clean_env
 from fastapi.testclient import TestClient
+from google.genai import types
 from shared_contracts.security_types import BANNED_LIVE_MODELS
 
 # Synthetic test-only placeholder keys (never real credentials)
@@ -277,7 +282,6 @@ def test_admin_reload_keys_endpoint_is_authenticated_loopback_and_masked(
 
 async def test_live_client_and_orchestrator_failover_across_404_and_429(tmp_path: Path) -> None:
     import contextlib
-    from collections.abc import AsyncIterator
 
     from core_hub.key_manager import ApiKeyManager, KeyProbeOutcome
     from core_hub.live_client import LiveSessionClient
@@ -384,4 +388,131 @@ async def test_live_client_and_orchestrator_failover_across_404_and_429(tmp_path
         assert orch.circuit_breaker.state == CircuitState.CLOSED
     finally:
         await orch.close()
+
+
+async def test_single_key_404_rotates_to_priority3_without_cooling_key_and_recovers_cooled_probe(
+    tmp_path: Path,
+) -> None:
+    """CRIT-12 & HIGH-07 & MED-01: Single-key 404 keeps key HEALTHY & cooled probe runs."""
+    from core_hub.key_manager import ApiKeyManager, KeyHealthState, KeyProbeOutcome
+    from core_hub.live_client import LiveSessionClient
+    from core_hub.memory_store import AsyncSQLiteMemoryStore
+    from core_hub.model_router import AdaptiveModelRouter
+    from core_hub.session_manager import SessionResilienceManager
+
+    clock = _FakeClock(2000.0)
+    probe_calls = 0
+
+    async def fake_probe(_k: str) -> KeyProbeOutcome:
+        nonlocal probe_calls
+        probe_calls += 1
+        return KeyProbeOutcome(
+            ok=False, status_code=429, error_code="RESOURCE_EXHAUSTED", permanent=False
+        )
+
+    mgr = ApiKeyManager(raw_keys=[FAKE_REPAIRED_KEY], probe_fn=fake_probe, clock=clock)
+    mgr.report_success(FAKE_REPAIRED_KEY)
+    mgr.report_failure(FAKE_REPAIRED_KEY, status_code=429, error_code="RESOURCE_EXHAUSTED")
+    clock.advance(65.0)
+    # Checking has_healthy_key after cooldown must NOT skip recover_cooled_keys probe!
+    _ = mgr.has_healthy_key()
+    recovered = await mgr.recover_cooled_keys()
+    assert recovered is False
+    assert probe_calls == 1
+    assert mgr.status_snapshot()[0].state == KeyHealthState.COOLDOWN
+
+    # Single-key model 404 falls back cleanly to Priority 3 without cooling the key
+    single_mgr = ApiKeyManager(raw_keys=[FAKE_REPAIRED_KEY], clock=clock)
+    single_mgr.report_success(FAKE_REPAIRED_KEY)
+    settings = HubSettings(sqlite_db_path=tmp_path / "single404.db")
+    router = AdaptiveModelRouter(
+        settings=settings,
+        key_manager=single_mgr,
+        list_models_fn=lambda _k: asyncio.sleep(
+            0,
+            result=[
+                _FakeModelInfo(
+                    name="models/gemini-3.8-live",
+                    supported_actions=["bidiGenerateContent"],
+                ),
+                _FakeModelInfo(
+                    name="models/gemini-live-2.5-flash-preview",
+                    supported_actions=["bidiGenerateContent"],
+                ),
+            ],
+        ),
+        ollama_tags_fn=lambda _u: asyncio.sleep(0, result=[]),
+        clock=clock,
+    )
+    router.record_turn_outcome("gemini-3.8-live", status_code=403, error="PERMISSION_DENIED")
+    snap_403 = {s.model_id: s for s in router.health_snapshot()}["gemini-3.8-live"]
+    assert snap_403.failures == 1 and snap_403.successes == 0
+
+    class _P3Session:
+        async def send_realtime_input(self, **_kw: Any) -> None:
+            return None
+
+        async def send_client_content(self, **_kw: Any) -> None:
+            return None
+
+        async def send_tool_response(self, **_kw: Any) -> None:
+            return None
+
+        async def receive(self) -> AsyncIterator[Any]:
+            if False:
+                yield None
+
+    @contextlib.asynccontextmanager
+    async def p3_connector(model: str, _cfg: types.LiveConnectConfig) -> AsyncIterator[Any]:
+        if model in {"gemini-3.8-live", "gemini-3.8-live-extended-thinking"}:
+            err = RuntimeError("MODEL_NOT_FOUND")
+            err.code = 404
+            raise err
+        yield _P3Session()
+
+    store = AsyncSQLiteMemoryStore(tmp_path / "single404.db")
+    await store.initialize()
+    try:
+        live = LiveSessionClient(
+            settings,
+            session_manager=SessionResilienceManager(settings, memory_store=store),
+            key_manager=single_mgr,
+            model_router=router,
+            connector_factory=p3_connector,
+        )
+        await live.connect(session_id="p3")
+        assert live.active_model == "gemini-live-2.5-flash-preview"
+        assert single_mgr.status_snapshot()[0].state == KeyHealthState.HEALTHY
+        await live.close()
+    finally:
+        await store.close()
+
+
+async def test_schema_cleaner_and_non_thinking_fallback_and_resumption_validation(
+    tmp_path: Path,
+) -> None:
+    """CRIT-11 & HIGH-06: Clean schema, priority-3 resumption, and ThinkingConfig gate."""
+    from core_hub.memory_store import AsyncSQLiteMemoryStore
+    from core_hub.session_manager import SessionResilienceManager
+
+    store = AsyncSQLiteMemoryStore(tmp_path / "resum_p3.db")
+    await store.initialize()
+    try:
+        mgr = SessionResilienceManager(HubSettings(), memory_store=store)
+        upd = types.LiveServerSessionResumptionUpdate(new_handle="h_p3_ok", resumable=True)
+        saved = await mgr.persist_resumption_update(
+            "default", upd, model_name="gemini-live-2.5-flash-preview"
+        )
+        assert saved == "h_p3_ok"
+        cfg = await mgr.build_live_config_for_session(
+            "default",
+            extended_thinking=True,
+            include_thinking_config=False,
+        )
+        assert cfg.thinking_config is None
+        dumped_cfg = json.dumps(cfg.model_dump(by_alias=True, exclude_none=True))
+        assert "additionalProperties" not in dumped_cfg
+        assert "anyOf" not in dumped_cfg
+    finally:
+        await store.close()
 

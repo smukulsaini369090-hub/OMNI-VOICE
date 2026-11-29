@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import os
 import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 import psutil  # type: ignore[import-untyped]
 import structlog
@@ -41,7 +44,7 @@ _MEETING_TITLE_RE = re.compile(
     r"zoom\s+meeting|zoom\s+workplace|"
     r"microsoft\s+teams|ms\s+teams|"
     r"google\s+meet|meet\.google\.com|"
-    r"cisco\s+webex|webex|"
+    r"(?:cisco\s+)?webex\s+(?:meeting|meetings|call)|"
     r"discord\b.*\b(?:voice|call|channel)|"
     r"slack\s+huddle"
     r")\b"
@@ -55,12 +58,10 @@ _GAME_PROCESS_STEMS: frozenset[str] = frozenset(
         "cs2",
         "dota2",
         "minecraft",
-        "javaw",
         "forza",
         "starfield",
         "witcher3",
         "balatro",
-        "steamwebhelper",
     }
 )
 
@@ -93,8 +94,28 @@ def _normalize_stem(process_name: str | None) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
+def _is_self_consent_subkey(subkey_name: str) -> bool:
+    """Return True if a Windows ConsentStore NonPackaged subkey refers to OMNI-VOICE's Python."""
+    normalized_subkey = subkey_name.strip().replace("#", "\\").lower()
+    if not normalized_subkey:
+        return False
+    candidates: set[str] = set()
+    for raw_exe in (
+        sys.executable,
+        getattr(sys, "_base_executable", ""),
+        os.path.join(sys.prefix, "Scripts", "python.exe"),
+        os.path.join(sys.prefix, "python.exe"),
+    ):
+        if raw_exe:
+            try:
+                candidates.add(str(Path(raw_exe).resolve(strict=False)).lower())
+            except OSError:
+                candidates.add(str(raw_exe).lower())
+    return normalized_subkey in candidates
+
+
 def _default_foreground_probe() -> tuple[str | None, str | None, bool]:
-    """Query foreground window process, title, and fullscreen state without raising."""
+    """Query foreground process, title, and multi-monitor fullscreen state safely."""
     if sys.platform != "win32":
         return None, None, False
     try:
@@ -115,20 +136,53 @@ def _default_foreground_probe() -> tuple[str | None, str | None, bool]:
                 proc_name = None
 
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        screen_w = int(win32api.GetSystemMetrics(0))
-        screen_h = int(win32api.GetSystemMetrics(1))
-        is_fullscreen = (
-            screen_w > 0
-            and screen_h > 0
-            and left <= 0
-            and top <= 0
-            and right >= screen_w
-            and bottom >= screen_h
+        hmon = win32api.MonitorFromWindow(hwnd, 2)
+        mon_info = win32api.GetMonitorInfo(hmon)
+        mon_left, mon_top, mon_right, mon_bottom = mon_info.get("Monitor", (0, 0, 0, 0))
+        _, _, _, work_bottom = mon_info.get("Work", (mon_left, mon_top, mon_right, mon_bottom))
+        covers_monitor = (
+            mon_right > mon_left
+            and mon_bottom > mon_top
+            and left <= mon_left
+            and top <= mon_top
+            and right >= mon_right
+            and bottom >= mon_bottom
         )
+        # Maximized DWM desktop windows extend over -8px invisible borders without covering taskbar.
+        style = int(win32gui.GetWindowLong(hwnd, -16))
+        is_maximized_with_caption = bool(style & 0x01000000) and (
+            (style & 0x00C00000) == 0x00C00000
+        )
+        taskbar_visible = mon_bottom > work_bottom
+        if (
+            covers_monitor
+            and is_maximized_with_caption
+            and taskbar_visible
+            and bottom <= work_bottom + 12
+        ):
+            is_fullscreen = False
+        else:
+            is_fullscreen = covers_monitor
         return proc_name, title, is_fullscreen
     except Exception as exc:
         _LOGGER.debug("focus_guard_foreground_probe_failed", error=str(exc))
         return None, None, False
+
+
+def _default_dnd_probe() -> bool:
+    """Query Windows shell notification state (presentation, fullscreen D3D, quiet time)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        state = ctypes.c_int(0)
+        rc = int(windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)))
+        # 3=QUNS_RUNNING_D3D_FULL_SCREEN, 4=QUNS_PRESENTATION_MODE, 6=QUNS_QUIET_TIME
+        return rc == 0 and state.value in {3, 4, 6}
+    except Exception:
+        return False
 
 
 def _default_mic_active_probe() -> bool:
@@ -155,6 +209,8 @@ def _scan_mic_reg_key(root: int, subkey_path: str) -> bool:
             num_subkeys, _, _ = winreg.QueryInfoKey(key)
             for idx in range(num_subkeys):
                 name = winreg.EnumKey(key, idx)
+                if _is_self_consent_subkey(name):
+                    continue
                 child_path = f"{subkey_path}\\{name}"
                 try:
                     with winreg.OpenKey(root, child_path, 0, winreg.KEY_READ) as child:
@@ -172,18 +228,6 @@ def _scan_mic_reg_key(root: int, subkey_path: str) -> bool:
     except OSError:
         return False
     return False
-
-
-def _default_process_list_probe() -> list[str]:
-    names: list[str] = []
-    for proc in psutil.process_iter(["name"]):
-        try:
-            proc_name = proc.info.get("name")
-            if isinstance(proc_name, str) and proc_name:
-                names.append(proc_name)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return names
 
 
 class FocusGuard:
@@ -206,7 +250,9 @@ class FocusGuard:
         self._foreground_probe = foreground_probe or _default_foreground_probe
         self._mic_active_probe = mic_active_probe or _default_mic_active_probe
         self._process_list_probe = process_list_probe
-        self._dnd_probe = dnd_probe
+        self._dnd_probe = dnd_probe if dnd_probe is not None else (
+            _default_dnd_probe if foreground_probe is None else None
+        )
         self._meeting_stems = _MEETING_PROCESS_STEMS | frozenset(
             _normalize_stem(p) for p in extra_meeting_processes if p.strip()
         )

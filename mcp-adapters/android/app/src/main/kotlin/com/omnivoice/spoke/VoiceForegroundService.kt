@@ -1,5 +1,6 @@
 package com.omnivoice.spoke
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,11 +8,16 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +27,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VoiceForegroundService : Service() {
@@ -31,15 +41,26 @@ class VoiceForegroundService : Service() {
 
     private val binder = LocalBinder()
     private val serviceJob = SupervisorJob()
-    private val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        wsStatusState.value = WsConnectionState.ERROR
+    }
+    private val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO + serviceExceptionHandler)
     private val running = AtomicBoolean(false)
+    private val directTalkEnabled = AtomicBoolean(false)
 
     private lateinit var audioStreamEngine: AudioStreamEngine
     private lateinit var wakeWordBridge: WakeWordBridge
     private lateinit var toolRegistry: ToolRegistry
+    @Volatile
     private var mcpClient: McpStreamableHttpClient? = null
+    @Volatile
     private var audioWsClient: HubAudioWebSocketClient? = null
+    @Volatile
+    private var sharedTlsHttpClient: OkHttpClient? = null
+    @Volatile
     private var uplinkLoopJob: Job? = null
+    @Volatile
+    private var serverRequestStreamJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -48,9 +69,16 @@ class VoiceForegroundService : Service() {
         audioStreamEngine = AudioStreamEngine { pcmFrame640 ->
             val transition = wakeWordBridge.processPcmFrame(pcmFrame640)
             if (transition == WakeTransition.ENTER_IDLE_SLEEP) {
+                directTalkEnabled.set(false)
                 audioStreamEngine.flushBargeIn()
                 audioWsClient?.sendBargeIn()
-            } else if (wakeWordBridge.isListeningActive() || audioWsClient?.isConnected() == true) {
+            } else if (
+                shouldStreamUplinkFrame(
+                    wakeActive = wakeWordBridge.isListeningActive(),
+                    wsConnected = audioWsClient?.isConnected() == true,
+                    directTalkActive = directTalkEnabled.get(),
+                )
+            ) {
                 audioWsClient?.sendUplinkPcm(pcmFrame640)
             }
         }
@@ -71,17 +99,39 @@ class VoiceForegroundService : Service() {
             }
         }
 
-        ServiceCompat.startForeground(
+        val hasMicPerm = ContextCompat.checkSelfPermission(
             this,
-            NOTIFICATION_ID,
-            buildForegroundNotification(audioStreamEngine.isMuted()),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-        )
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            wsStatusState.value = WsConnectionState.ERROR
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        val hubEndpoint = intent?.getStringExtra(EXTRA_HUB_MCP_URL)
-        val bearerToken = intent?.getStringExtra(EXTRA_BEARER_TOKEN)
-        val pairedCaPem = intent?.getStringExtra(EXTRA_PAIRED_CA_PEM)
-        val caSha256 = intent?.getStringExtra(EXTRA_CA_SHA256)
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildForegroundNotification(audioStreamEngine.isMuted()),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            )
+        } catch (_: SecurityException) {
+            wsStatusState.value = WsConnectionState.ERROR
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        directTalkEnabled.set(intent?.getBooleanExtra(EXTRA_DIRECT_TALK_MODE, false) ?: false)
+        val storedCreds = readEncryptedHubConfig()
+        val hubEndpoint = intent?.getStringExtra(EXTRA_HUB_MCP_URL)?.takeIf { it.isNotBlank() }
+            ?: storedCreds.hubUrl
+        val bearerToken = intent?.getStringExtra(EXTRA_BEARER_TOKEN)?.takeIf { it.isNotBlank() }
+            ?: storedCreds.bearerToken
+        val pairedCaPem = intent?.getStringExtra(EXTRA_PAIRED_CA_PEM)?.takeIf { it.isNotBlank() }
+            ?: storedCreds.caPem
+        val caSha256 = intent?.getStringExtra(EXTRA_CA_SHA256)?.takeIf { it.isNotBlank() }
+            ?: storedCreds.caSha256
         if (!hubEndpoint.isNullOrBlank() && !bearerToken.isNullOrBlank()) {
             configureHubConnection(
                 hubEndpoint,
@@ -122,12 +172,21 @@ class VoiceForegroundService : Service() {
         caSha256Fingerprint: String? = null,
     ) {
         val mcpUrl = deriveMcpEndpointUrl(endpointUrl)
-        val sharedTlsClient = McpStreamableHttpClient.buildDefaultTls13Client(
-            pairedCaPem = pairedCaPem,
-            expectedSha256Fingerprint = caSha256Fingerprint,
-        )
-        serviceScope.launch {
-            mcpClient?.close()
+        serviceScope.launch(Dispatchers.IO) {
+            val sharedTlsClient = runCatching {
+                McpStreamableHttpClient.buildDefaultTls13Client(
+                    pairedCaPem = pairedCaPem,
+                    expectedSha256Fingerprint = caSha256Fingerprint,
+                )
+            }.getOrElse {
+                wsStatusState.value = WsConnectionState.ERROR
+                refreshForegroundNotification()
+                return@launch
+            }
+            val previousClient = sharedTlsHttpClient
+            sharedTlsHttpClient = sharedTlsClient
+            serverRequestStreamJob?.cancel()
+            mcpClient?.close(shutdownClient = false)
             val client = McpStreamableHttpClient(
                 endpointUrl = mcpUrl,
                 bearerToken = bearerToken,
@@ -135,8 +194,15 @@ class VoiceForegroundService : Service() {
             )
             mcpClient = client
             runCatching { client.initialize() }
+            serverRequestStreamJob = client.startServerRequestStream(toolRegistry, this)
 
             audioWsClient?.close()
+            if (previousClient != null && previousClient !== sharedTlsClient) {
+                runCatching {
+                    previousClient.dispatcher.executorService.shutdown()
+                    previousClient.connectionPool.evictAll()
+                }
+            }
             val wsClient = HubAudioWebSocketClient(
                 hubBaseOrWsUrl = mcpUrl,
                 bearerToken = bearerToken,
@@ -148,10 +214,56 @@ class VoiceForegroundService : Service() {
                     refreshForegroundNotification()
                 },
                 httpClient = sharedTlsClient,
+                onControlMessage = { rawMsg ->
+                    handleDownlinkControlMessage(rawMsg)
+                },
             )
             audioWsClient = wsClient
             wsClient.connect()
         }
+    }
+
+    private fun handleDownlinkControlMessage(rawMsg: String) {
+        runCatching {
+            val obj = Json.parseToJsonElement(rawMsg).jsonObject
+            val msgType = obj["type"]?.jsonPrimitive?.content.orEmpty()
+            if (msgType == "transcript" || msgType == "user_transcript") {
+                val transcript = obj["text"]?.jsonPrimitive?.content.orEmpty()
+                if (wakeWordBridge.evaluateTranscriptControlPhrase(transcript) == WakeTransition.ENTER_IDLE_SLEEP) {
+                    directTalkEnabled.set(false)
+                    audioStreamEngine.flushBargeIn()
+                    audioWsClient?.sendBargeIn()
+                }
+            }
+        }
+    }
+
+    private data class StoredHubConfig(
+        val hubUrl: String? = null,
+        val bearerToken: String? = null,
+        val caPem: String? = null,
+        val caSha256: String? = null,
+    )
+
+    private fun readEncryptedHubConfig(): StoredHubConfig {
+        return runCatching {
+            val masterKey = MasterKey.Builder(applicationContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            val prefs = EncryptedSharedPreferences.create(
+                applicationContext,
+                PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+            StoredHubConfig(
+                hubUrl = prefs.getString(KEY_HUB_URL, null),
+                bearerToken = prefs.getString(KEY_BEARER_TOKEN, null),
+                caPem = prefs.getString(KEY_PAIRED_CA_PEM, null),
+                caSha256 = prefs.getString(KEY_CA_SHA256, null),
+            )
+        }.getOrDefault(StoredHubConfig())
     }
 
     fun getToolRegistry(): ToolRegistry = toolRegistry
@@ -162,16 +274,29 @@ class VoiceForegroundService : Service() {
 
     override fun onDestroy() {
         running.set(false)
+        directTalkEnabled.set(false)
         serviceRunningState.value = false
         wsStatusState.value = WsConnectionState.DISCONNECTED
+        serverRequestStreamJob?.cancel()
+        serverRequestStreamJob = null
         uplinkLoopJob?.cancel()
+        uplinkLoopJob = null
         serviceScope.cancel()
         audioWsClient?.close()
         audioWsClient = null
         audioStreamEngine.release()
         wakeWordBridge.release()
-        mcpClient?.close()
+        mcpClient?.close(shutdownClient = false)
         mcpClient = null
+        sharedTlsHttpClient?.let { client ->
+            sharedTlsHttpClient = null
+            Thread {
+                runCatching {
+                    client.dispatcher.executorService.shutdown()
+                    client.connectionPool.evictAll()
+                }
+            }.start()
+        }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -247,12 +372,24 @@ class VoiceForegroundService : Service() {
         const val EXTRA_BEARER_TOKEN: String = "extra_bearer_token"
         const val EXTRA_PAIRED_CA_PEM: String = "extra_paired_ca_pem"
         const val EXTRA_CA_SHA256: String = "extra_ca_sha256"
+        const val EXTRA_DIRECT_TALK_MODE: String = "extra_direct_talk_mode"
+        private const val PREFS_NAME = "omni_voice_secure_prefs"
+        private const val KEY_HUB_URL = "hub_https_url"
+        private const val KEY_BEARER_TOKEN = "bearer_token"
+        private const val KEY_PAIRED_CA_PEM = "paired_ca_pem"
+        private const val KEY_CA_SHA256 = "ca_sha256_fingerprint"
 
         private val serviceRunningState = MutableStateFlow(false)
         private val wsStatusState = MutableStateFlow(WsConnectionState.DISCONNECTED)
 
         val isServiceRunning: StateFlow<Boolean> = serviceRunningState.asStateFlow()
         val wsConnectionStatus: StateFlow<WsConnectionState> = wsStatusState.asStateFlow()
+
+        fun shouldStreamUplinkFrame(
+            wakeActive: Boolean,
+            wsConnected: Boolean,
+            directTalkActive: Boolean = false,
+        ): Boolean = wsConnected && (wakeActive || directTalkActive)
 
         fun deriveMcpEndpointUrl(rawUrl: String): String {
             val cleaned = rawUrl.trim().trimEnd('/')

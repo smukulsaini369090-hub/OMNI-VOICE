@@ -12,6 +12,7 @@ from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.security_types import (
     AuditRecordInput,
     ConfirmationOrigin,
+    OsPlatform,
     PolicyDecision,
     PolicyDecisionKind,
     PolicyEvaluationRequest,
@@ -53,15 +54,17 @@ _DESTRUCTIVE_OR_ESCALATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)(?:\breg(?:\.exe)?\s+(?:add|delete|import|export|save)\b"
             r"|\b(?:regedit|bcdedit|bootcfg|efibootmgr)(?:\.exe)?\b"
-            r"|hklm\\|hkcu\\software\\microsoft\\windows\\currentversion\\run)"
+            r"|(?:hklm|hkey_local_machine)(?:[\\/]|::)"
+            r"|hkcu[\\/]software[\\/]microsoft[\\/]windows[\\/]currentversion[\\/]run)"
         ),
     ),
     (
         "encoded_or_arbitrary_shell",
         re.compile(
-            r"(?i)(?:(?:^|\s)-enc(?:odedcommand)?\b"
+            r"(?i)(?:(?:^|\s)[-/]enc(?:odedcommand)?\b"
+            r"|(?:^|\s)[-/]command\b"
             r"|\b(?:invoke-expression|iex)\b"
-            r"|\b(?:cmd(?:\.exe)?\s+/c|bash\s+-c|sh\s+-c)\b"
+            r"|\b(?:cmd(?:\.exe)?\s+/[ck]|(?:bash|sh|zsh|python\d*|pwsh|powershell)(?:\.exe)?\s+-[cm])\b"
             r"|\b(?:eval|exec)\s*\("
             r"|shell\s*=\s*true)"
         ),
@@ -71,7 +74,9 @@ _DESTRUCTIVE_OR_ESCALATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)(?:\b(?:credentialmanager|vaultcmd|sekurlsa|mimikatz|dpapi|libsecret)\b"
             r"|\bsecurity\s+find-generic-password\b"
-            r"|c:\\windows\\system32\\config|/etc/shadow)"
+            r"|(?:c:|%systemroot%)[\\/]windows[\\/]system32[\\/]config"
+            r"|%systemroot%[\\/]system32[\\/]config"
+            r"|/etc/shadow)"
         ),
     ),
     (
@@ -94,7 +99,104 @@ _SHELL_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"commandId", "command_id", "confirmationNonce", "confirmation_nonce"}
 )
 
-_BLOCKED_LAUNCH_TARGETS: frozenset[str] = frozenset(
+ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
+    {
+        "notepad",
+        "calculator",
+        "calc",
+        "paint",
+        "mspaint",
+        "explorer",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "terminal",
+        "wt",
+        "vscode",
+        "code",
+        "chrome",
+        "edge",
+        "msedge",
+        "firefox",
+        "firefox-esr",
+        "chromium",
+        "google-chrome",
+        "spotify",
+        "slack",
+        "teams",
+        "ms-teams",
+        "python",
+        "textedit",
+        "safari",
+        "notes",
+        "finder",
+        "nautilus",
+        "gedit",
+        "gnome-text-editor",
+        "gnome-calculator",
+        "thunderbird",
+    }
+)
+
+UNSAVED_STATE_PROCESS_STEMS: frozenset[str] = frozenset(
+    {
+        "code",
+        "vscode",
+        "vs code",
+        "notepad",
+        "notepad++",
+        "winword",
+        "word",
+        "excel",
+        "powerpnt",
+        "powerpoint",
+        "chrome",
+        "msedge",
+        "edge",
+        "firefox",
+        "pycharm",
+        "pycharm64",
+        "devenv",
+        "sublime_text",
+        "obsidian",
+        "notion",
+        "libreoffice",
+        "textedit",
+        "notes",
+    }
+)
+
+SHELL_INTERPRETER_STEMS: frozenset[str] = frozenset(
+    {
+        "powershell",
+        "powershell_ise",
+        "pwsh",
+        "cmd",
+        "python",
+        "python3",
+        "pythonw",
+        "py",
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "fish",
+        "wscript",
+        "cscript",
+        "mshta",
+        "node",
+        "ruby",
+        "perl",
+    }
+)
+
+_INTERPRETER_EXEC_FLAG_RE = re.compile(
+    r"(?i)^(?:[-/](?:c|cmd|command|e|en|ec|enc|encodedcommand|f|file|k|r|m|eval|script)|"
+    r"--(?:eval|command|file|exec))"
+)
+_SCRIPT_EXT_RE = re.compile(r"(?i)\.(?:ps1|psm1|psd1|bat|cmd|vbs|vbe|js|jse|wsf|wsh|hta|py|pyc)$")
+
+BLOCKED_LAUNCH_TARGETS: frozenset[str] = frozenset(
     {
         "runas",
         "sudo",
@@ -116,24 +218,31 @@ _BLOCKED_LAUNCH_TARGETS: frozenset[str] = frozenset(
         "procdump",
         "seahorse",
         "keychain access",
+        "wscript",
+        "cscript",
+        "mshta",
     }
 )
+_BLOCKED_LAUNCH_TARGETS = BLOCKED_LAUNCH_TARGETS
 
-_PROTECTED_SECURITY_PROCESSES_RE = re.compile(
+PROTECTED_SECURITY_PROCESSES_RE = re.compile(
     r"(?i)\b(?:defender|msmpeng|windefend|crowdstrike|sentinelone|carbonblack|"
     r"voiceforegroundservice|omni[-_]?voice|lsass|csrss|winlogon|securityhealthservice)\b"
 )
+_PROTECTED_SECURITY_PROCESSES_RE = PROTECTED_SECURITY_PROCESSES_RE
 
-_TIER_3_UI_CLICK_RE = re.compile(
+TIER_3_UI_CLICK_RE = re.compile(
     r"(?i)\b(?:upi\s+transfer|confirm\s+upi|send\s+money|wire\s+transfer|bank\s+transfer|"
     r"crypto\s+sign|sign\s+transaction|confirm\s+transfer|approve\s+uac|"
     r"user\s+account\s+control|run\s+as\s+administrator)\b"
 )
+_TIER_3_UI_CLICK_RE = TIER_3_UI_CLICK_RE
 
-_TIER_2_UI_CLICK_RE = re.compile(
+TIER_2_UI_CLICK_RE = re.compile(
     r"(?i)(?:\b(?:send|submit|pay|buy|checkout|delete|transfer|confirm|reply|post|uninstall|"
-    r"overwrite)\b|save[-\s]?overwrite)"
+    r"overwrite|reset|format|erase|revoke|grant)\b|save[-\s]?overwrite|sign\s+out)"
 )
+_TIER_2_UI_CLICK_RE = TIER_2_UI_CLICK_RE
 
 _SSRF_HOST_RE = re.compile(
     r"(?i)\b(?:169\.254\.169\.254|127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|"
@@ -165,10 +274,26 @@ def _extract_optional_str(value: Any) -> str | None:
     return None
 
 
-def _normalize_exec_stem(identifier: str) -> str:
-    cleaned = identifier.strip().lower().strip("\"'")
-    base = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-    return base[:-4] if base.endswith(".exe") else base
+def normalize_exec_stem(identifier: str) -> str:
+    """Normalize executable name/path, stripping quotes, whitespace, dots, and suffix."""
+    cleaned = identifier.strip().strip("\"'").rstrip(". \t").strip("\"'").lower()
+    base = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].rstrip(". \t")
+    for suffix in (".exe", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".mshta"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+_normalize_exec_stem = normalize_exec_stem
+
+
+def target_may_have_unsaved_state(target_query: str) -> bool:
+    """Return True if app.focus target query likely refers to an app with unsaved work."""
+    norm = normalize_exec_stem(target_query)
+    if norm in UNSAVED_STATE_PROCESS_STEMS:
+        return True
+    lowered = target_query.strip().lower()
+    return any(stem in lowered for stem in UNSAVED_STATE_PROCESS_STEMS if len(stem) >= 4)
 
 
 class PolicyEngine:
@@ -257,6 +382,7 @@ class PolicyEngine:
 
         elif tool_name == "app.launch":
             raw_ident = _extract_optional_str(args.get("appIdentifier", args.get("app_identifier")))
+            stem = normalize_exec_stem(raw_ident) if raw_ident is not None else ""
             if raw_ident is not None:
                 if (
                     "\x00" in raw_ident
@@ -265,14 +391,22 @@ class PolicyEngine:
                     or _SHELL_METACHAR_RE.search(raw_ident)
                 ):
                     return "Blocked Tier-3 unsafe appIdentifier path or shell metacharacters"
-                stem = _normalize_exec_stem(raw_ident)
                 if stem in _BLOCKED_LAUNCH_TARGETS:
                     return f"Blocked Tier-3 elevated or credential application: {raw_ident!r}"
             raw_launch_args = args.get("launchArgs", args.get("launch_args"))
             if isinstance(raw_launch_args, list):
                 for arg_item in raw_launch_args:
-                    if isinstance(arg_item, str) and _SHELL_METACHAR_RE.search(arg_item):
-                        return "Blocked Tier-3 shell metacharacters in launchArgs"
+                    if isinstance(arg_item, str):
+                        if _SHELL_METACHAR_RE.search(arg_item):
+                            return "Blocked Tier-3 shell metacharacters in launchArgs"
+                        if stem in SHELL_INTERPRETER_STEMS and (
+                            _INTERPRETER_EXEC_FLAG_RE.match(arg_item.strip())
+                            or _SCRIPT_EXT_RE.search(arg_item.strip())
+                        ):
+                            return (
+                                f"Blocked Tier-3 arbitrary execution argument {arg_item!r} "
+                                f"for interpreter {stem!r}"
+                            )
 
         elif tool_name == "app.focus":
             raw_action = args.get("action")
@@ -347,14 +481,24 @@ class PolicyEngine:
         tool_name = request.tool_name
 
         if tool_name == "app.launch" and isinstance(parsed_input, AppLaunchInput):
-            if not request.target_app_allowlisted:
+            explicitly_flagged = (
+                "target_app_allowlisted" in request.model_fields_set
+                and not request.target_app_allowlisted
+            )
+            stem = normalize_exec_stem(parsed_input.app_identifier)
+            is_allowlisted = (
+                stem in ALLOWLISTED_APP_STEMS
+                if request.platform != OsPlatform.ANDROID
+                else bool(request.target_app_allowlisted)
+            )
+            if explicitly_flagged or not is_allowlisted:
                 return True, f"Launch non-allowlisted app '{parsed_input.app_identifier}'?"
             return False, ""
 
         if tool_name == "app.focus" and isinstance(parsed_input, AppFocusInput):
-            if (
-                parsed_input.action == AppFocusAction.CLOSE
-                and request.target_may_have_unsaved_state
+            if parsed_input.action == AppFocusAction.CLOSE and (
+                request.target_may_have_unsaved_state
+                or target_may_have_unsaved_state(parsed_input.target_query)
             ):
                 return (
                     True,
@@ -376,6 +520,11 @@ class PolicyEngine:
             combined = " ".join(target_parts)
             if combined and _TIER_2_UI_CLICK_RE.search(combined):
                 return True, f"Click sensitive UI action '{combined}'?"
+            if parsed_input.coordinates is not None and not combined:
+                return (
+                    True,
+                    f"Click screen coordinates {parsed_input.coordinates} without resolved label?",
+                )
             return False, ""
 
         if tool_name == "clipboard.manage" and isinstance(parsed_input, ClipboardManageInput):
@@ -390,6 +539,10 @@ class PolicyEngine:
             request.args.get("confirmationNonce", request.args.get("confirmation_nonce"))
         )
         req_nonce = request.confirmation_nonce
+        if arg_nonce is not None and not arg_nonce.strip():
+            arg_nonce = None
+        if req_nonce is not None and not req_nonce.strip():
+            req_nonce = None
         if req_nonce is not None and arg_nonce is not None and req_nonce != arg_nonce:
             return req_nonce, True
         if req_nonce is not None:
@@ -435,7 +588,7 @@ class PolicyEngine:
                 request, decision, args_hash, start_perf, outcome="UNKNOWN_TOOL_REJECTED"
             )
 
-        if request.tool_name in {"screen.capture_safe", "ui.inspect"}:
+        if request.tool_name in {"screen.capture_safe", "ui.inspect", "ui.click"}:
             privacy = self._privacy_filter.check_window(
                 request.foreground_process,
                 request.foreground_window_title,

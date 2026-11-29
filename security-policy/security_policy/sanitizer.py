@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # Strip ANSI CSI, OSC, and other ESC/C1 sequences BEFORE individual control chars
 # so multi-byte escape parameters (e.g. "[31m", "]0;Title") do not leak into output.
@@ -13,19 +14,26 @@ _ANSI_SEQUENCE_RE = re.compile(
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
     r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
     r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|\x07)"
+    r"|\x1b\][^\x07\x1b\r\n]*"
+    r"|\x1b[PX^_][^\x1b\r\n]*"
+    r"|\x1b\[[0-?]*[ -/]*"
     r"|\x1b[ -/]*[@-~]"
+    r"|\x1b[ -/]*"
     r")"
 )
 
 # C0 (except \t \x09 and \n \x0a), DEL (\x7f), and C1 (\x80-\x9f) control characters.
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]")
 
-# Bidirectional Unicode override and isolate spoofing characters.
+# Bidirectional Unicode override, isolate spoofing, and zero-width formatting characters.
 _BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u061c\u2060\ufeff\u00ad\u034f]")
 
-# Delimiter breakout tags (case-insensitive, closed or unclosed).
+# Delimiter and role breakout tags (case-insensitive, closed or unclosed).
 _BREAKOUT_TAG_RE = re.compile(
-    r"<\s*/?\s*(?:untrusted_os_data|system|instructions)\b(?:[^<>\r\n]*?>)?",
+    r"(?:<\s*/?\s*(?:untrusted_os_data|system|instructions|developer|assistant|"
+    r"user|tool_call|function_call|prompt|context)\b(?:[^<>\r\n]*?>)?"
+    r"|<\|(?:im_start|im_end|system|user|assistant)\|>)",
     re.IGNORECASE,
 )
 
@@ -34,11 +42,12 @@ _SAFE_SOURCE_RE = re.compile(r"[^A-Za-z0-9_.:/@ -]")
 
 # Secret redaction patterns.
 _PRIVATE_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+    r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
     re.IGNORECASE,
 )
 _PRIVATE_KEY_HEADER_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
     re.IGNORECASE,
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
@@ -58,6 +67,7 @@ _KNOWN_API_KEY_RE = re.compile(
 )
 _GENERIC_SECRET_KV_RE = re.compile(
     r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"refresh[_-]?token|bearer[_-]?token|private[_-]?key|session[_-]?secret|"
     r"client[_-]?secret|passwd|password)\s*([:=])\s*['\"]?([^\s'\"]{6,})['\"]?"
 )
 _OTP_AFTER_LABEL_RE = re.compile(
@@ -73,9 +83,11 @@ _OTP_CODE_KV_RE = re.compile(r"(?i)\b(code\s*[:#-]\s*)(\d{4,8})\b")
 
 
 def _sanitize_source_label(source: str) -> str:
-    cleaned = _ANSI_SEQUENCE_RE.sub("", source)
+    cleaned = unicodedata.normalize("NFKC", source)
+    cleaned = _ANSI_SEQUENCE_RE.sub("", cleaned)
     cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
     cleaned = _BIDI_OVERRIDE_RE.sub("", cleaned)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
     cleaned = _SAFE_SOURCE_RE.sub("_", cleaned).strip()
     return cleaned[:128] if cleaned else "unknown"
 
@@ -97,14 +109,19 @@ def redact_secrets(text: str) -> str:
     return masked
 
 
-def quarantine_untrusted_text(source: str, raw_text: str, max_chars: int = 2048) -> str:
-    """Strip control/ANSI/bidi spoofing & breakout tags, truncate, and wrap safely."""
-    safe_source = _sanitize_source_label(source)
+def sanitize_plain_text(raw_text: str, max_chars: int = 2048) -> str:
+    """Strip ANSI, control, bidi, zero-width spoofing, normalize NFKC, and strip breakout tags."""
     cleaned = _ANSI_SEQUENCE_RE.sub("", raw_text)
     cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
     cleaned = _BIDI_OVERRIDE_RE.sub("", cleaned)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
     cleaned = _BREAKOUT_TAG_RE.sub("[TAG_STRIPPED]", cleaned)
+    return cleaned[: max(0, max_chars)]
 
-    limit = max(0, max_chars)
-    truncated = cleaned[:limit]
+
+def quarantine_untrusted_text(source: str, raw_text: str, max_chars: int = 2048) -> str:
+    """Strip ANSI/bidi/zero-width spoofing & breakout tags, normalize, truncate, and wrap."""
+    safe_source = _sanitize_source_label(source)
+    truncated = sanitize_plain_text(raw_text, max_chars=max_chars)
     return f'<untrusted_os_data source="{safe_source}">{truncated}</untrusted_os_data>'

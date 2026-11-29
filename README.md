@@ -12,7 +12,7 @@
 | **Dual Gemini Live Models** | `core_hub/config.py` (`HubSettings`, `VoiceMode`, `validate_live_model_id`) | **Allowed models ONLY:** `gemini-3.8-live` (fast primary) and `gemini-3.8-live-extended-thinking` (escalation). Deprecated 2.0/2.5/3.1 models and text-only `generateContent` loops are hard-rejected at startup. |
 | **Live Protocol Controls** | `core_hub/live_client.py`, `core_hub/session_manager.py`, `core_hub/memory_store.py` | Native bidirectional WSS (`client.aio.live.connect`), `BidiGenerateContentContextUpdate` (`session.send_context_update`), `NON_BLOCKING` tool declarations (`INTERRUPT` / `WHEN_IDLE` / `SILENT`), `BidiGenerateContentToolCallCancellation` future cancellation, SQLite WAL `SessionResumptionConfig` handle persistence (`data/omni_voice.db`), and `ContextWindowCompressionConfig` sliding window (`12000` target tokens). |
 | **Audio Wire & Acoustic Front-End** | `audio-pipeline/audio_pipeline/` (`wire_spec.py`, `ring_buffer.py`, `acoustic_frontend.py`, `vad.py`, `wake_word.py`) | **Capture:** `audio/pcm;rate=16000` (16 kHz, 16-bit signed mono LE PCM, 20 ms = `320` samples = `640` bytes/frame).<br>**Playback:** `audio/pcm;rate=24000` (24 kHz, 16-bit signed mono LE PCM, `960` bytes/20 ms frame, `1920` bytes pre-roll) over lock-free SPSC `RingBufferPCM`.<br>AEC/NS/AGC + Silero ONNX VAD (with `EnergyFallbackVadBackend`) + `openWakeWord` ONNX (with `EnergyFeatureWakeBackend`). |
-| **Barge-In FSM** | `audio_pipeline/fsm.py` (`BargeInFsm`, `VoiceState`) | 8-state FSM (`IDLE_WAKEWORD`, `LISTENING`, `STREAMING_AUDIO`, `MODEL_SPEAKING`, `BARGE_IN_FLUSH`, `ASYNC_TOOL_RUNNING`, `FOLLOWUP_WINDOW` 8–12 s default `10.0 s`). Budgets: `< 50 ms` ring flush, `< 100 ms` speaker halt, `< 150 ms` local MCP dispatch, `< 800 ms` active-turn latency (`560 ms` target baseline). |
+| **Barge-In FSM** | `audio_pipeline/fsm.py` (`BargeInFsm`, `VoiceState`) | 7-state FSM (`IDLE_WAKEWORD`, `LISTENING`, `STREAMING_AUDIO`, `MODEL_SPEAKING`, `BARGE_IN_FLUSH`, `ASYNC_TOOL_RUNNING`, `FOLLOWUP_WINDOW` 8–12 s default `10.0 s`). Budgets: `< 50 ms` ring flush, `< 100 ms` speaker halt, `< 150 ms` local MCP dispatch, `< 800 ms` active-turn latency (`560 ms` target baseline). |
 | **3-Tier Security Sandbox** | `security-policy/security_policy/` (`PolicyEngine`, `NonceManager`, `PrivacyFilter`, `PathGuard`, `HashChainedAuditLogger`, `sanitizer.py`) | Synchronous `PolicyEngine.evaluate()` before every tool dispatch:<br>**Tier 1:** Auto-execute.<br>**Tier 2:** CSPRNG `secrets.token_urlsafe(16)` nonce (`15 s` TTL, single-use, SHA-256 `actionDigest`, verified `USER_MIC` / `ANDROID_MIC` origin).<br>**Tier 3:** Hard-blocked destructive/shell/registry/credential/path/financial actions.<br>All external OS/RSS/clipboard strings are quarantined inside `<untrusted_os_data source="...">...</untrusted_os_data>`. Every evaluation appends a SHA-256 hash-chained entry to `logs/actions.jsonl`. |
 | **Universal MCP Spokes** | `shared-contracts/` (`SCHEMAS.json`), `mcp-adapters/{windows,android,macos,linux}` | 14 identical tools across all 4 OSes (`app.launch`, `app.focus`, `system.media`, `system.volume_brightness`, `system.power`, `ui.inspect`, `ui.click`, `clipboard.manage`, `notifications.read`, `notifications.triage`, `news.briefing`, `file.search`, `screen.capture_safe`, `shell.safe_run`). Same-host spokes use MCP `stdio`; cross-device spokes (Android) use TLS 1.3 Streamable HTTP `/mcp` + `/ws/audio`. |
 | **Background Workers** | `workers/workers/` (`FocusGuard`, `NotificationTriageWorker`, `NewsBriefingWorker`) | 30 s burst deduplication, `CRITICAL`/`DIGEST`/`SILENT` triage with Focus Guard downgrade + VIP overrides, and SQLite TTL-cached SSRF/XXE-hardened RSS/Atom + Open-Meteo weather briefings. |
@@ -72,7 +72,7 @@ Key variables read by `core_hub.config.HubSettings.from_env()` and `security_pol
 | `OMNI_PRIVACY_BLOCKED_PROCESSES` | `""` | Comma-separated process identifiers appended to `PrivacyFilter`. |
 | `OMNI_PRIVACY_BLOCKED_TITLE_REGEX` | `""` | Case-insensitive regex appended to `PrivacyFilter` window title checks. |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Loopback-only Ollama endpoint (`127.0.0.1`, `localhost`, or `::1`). |
-| `OLLAMA_MODEL` | `llama3.2` | Local tool-calling LLM model name for offline mode. |
+| `OLLAMA_MODEL` | `qwen2.5:3b` | Local tool-calling LLM model name for offline mode. |
 | `WHISPER_MODEL_SIZE` | `small` | `faster-whisper` INT8 CPU model size (`tiny`, `base`, `small`, `medium`). |
 | `PIPER_MODEL_PATH` | `""` | Path to local Piper `.onnx` voice model for offline 24 kHz PCM synthesis. |
 
@@ -102,7 +102,7 @@ uv run --no-sync python scripts/generate_dev_certs.py `
 $env:PYTHONPATH = "shared-contracts;security-policy;audio-pipeline;core-hub;workers;mcp-adapters\windows"
 uv run --no-sync uvicorn core_hub.app:create_app --factory `
   --host 127.0.0.1 `
-  --port 8443 `
+  --port 8765 `
   --ssl-certfile certs/server.crt `
   --ssl-keyfile certs/server.key `
   --env-file .env
@@ -114,7 +114,7 @@ uv run --no-sync uvicorn core_hub.app:create_app --factory `
 export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/darwin/macos/')"
 uv run --no-sync uvicorn core_hub.app:create_app --factory \
   --host 127.0.0.1 \
-  --port 8443 \
+  --port 8765 \
   --ssl-certfile certs/server.crt \
   --ssl-keyfile certs/server.key \
   --env-file .env
@@ -125,7 +125,7 @@ uv run --no-sync uvicorn core_hub.app:create_app --factory \
 Verify Hub health (and confirm legacy `/sse` returns HTTP `410`):
 
 ```powershell
-curl.exe --cacert certs/ca.crt https://localhost:8443/health
+curl.exe --cacert certs/ca.crt https://localhost:8765/health
 ```
 
 ---
@@ -155,14 +155,14 @@ uv run --no-sync python -c "from audio_pipeline import probe_audio_devices; prin
 # Preview without modifying Task Scheduler:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 -WhatIf
 
-# Register the logon daemon (defaults: TaskName=OMNI-VOICE-CoreHub, BindHost=127.0.0.1, Port=8443):
+# Register the logon daemon (defaults: TaskName=OMNI-VOICE-CoreHub, BindHost=127.0.0.1, Port=8765):
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1
 
 # Register with LAN/Tailscale binding and explicit Python executable:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 `
   -TaskName "OMNI-VOICE-CoreHub" `
   -BindHost "0.0.0.0" `
-  -Port 8443 `
+  -Port 8765 `
   -PythonExe ".venv\Scripts\python.exe"
 
 # Remove the Scheduled Task:
@@ -228,7 +228,7 @@ adb shell settings put secure accessibility_enabled 1
 - Headers: `Authorization: Bearer <token>`, `MCP-Protocol-Version: 2025-03-26`, and stateful `Mcp-Session-Id`
 
 `VoiceForegroundService.kt` accepts configuration intent extras:
-- `extra_hub_mcp_url` (`VoiceForegroundService.EXTRA_HUB_MCP_URL`, e.g. `https://100.64.0.12:8443/mcp`)
+- `extra_hub_mcp_url` (`VoiceForegroundService.EXTRA_HUB_MCP_URL`, e.g. `https://100.64.0.12:8765/mcp`)
 - `extra_bearer_token` (`VoiceForegroundService.EXTRA_BEARER_TOKEN`, matching `OMNI_MCP_BEARER_TOKEN`)
 
 For local dev TLS over LAN/Tailscale:
@@ -237,7 +237,7 @@ For local dev TLS over LAN/Tailscale:
    uv run --no-sync python scripts/generate_dev_certs.py --out-dir certs --san-ip 100.64.0.12 --android-client
    ```
 2. Install `certs/ca.crt` (and optionally `certs/android-client.p12`) on the Android device via **Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate** (or wire a debug `network_security_config` / custom `TrustManager` in `McpStreamableHttpClient.buildDefaultTls13Client()` if trusting user-installed CAs in non-debug builds).
-3. Bind the Hub to your Tailscale/LAN interface (`--host 0.0.0.0 --port 8443`) and ensure `OMNI_MCP_BEARER_TOKEN` in `.env` matches the Android spoke token.
+3. Bind the Hub to your Tailscale/LAN interface (`--host 0.0.0.0 --port 8765`) and ensure `OMNI_MCP_BEARER_TOKEN` in `.env` matches the Android spoke token.
 
 ---
 
@@ -261,7 +261,7 @@ Grant the following permissions under **System Settings -> Privacy & Security** 
 
 ### 5.3 `launchd` LaunchAgent Example
 
-Save as `~/Library/LaunchAgents/com.omnivoice.mcp.macos.plist` (update paths to match your checkout):
+Save as `~/Library/LaunchAgents/com.omnivoice.corehub.plist` (Core Hub automatically spawns `omni_mcp_macos.server` over `stdio`; update paths to match your checkout):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -270,7 +270,7 @@ Save as `~/Library/LaunchAgents/com.omnivoice.mcp.macos.plist` (update paths to 
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.omnivoice.mcp.macos</string>
+  <string>com.omnivoice.corehub</string>
   <key>WorkingDirectory</key>
   <string>/Users/YOUR_USER/omni-voice</string>
   <key>EnvironmentVariables</key>
@@ -288,7 +288,7 @@ Save as `~/Library/LaunchAgents/com.omnivoice.mcp.macos.plist` (update paths to 
     <string>--host</string>
     <string>127.0.0.1</string>
     <string>--port</string>
-    <string>8443</string>
+    <string>8765</string>
     <string>--ssl-certfile</string>
     <string>certs/server.crt</string>
     <string>--ssl-keyfile</string>
@@ -311,9 +311,9 @@ Save as `~/Library/LaunchAgents/com.omnivoice.mcp.macos.plist` (update paths to 
 Load / unload the LaunchAgent:
 
 ```bash
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.omnivoice.mcp.macos.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.omnivoice.corehub.plist
 # Unload:
-launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.omnivoice.mcp.macos.plist
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.omnivoice.corehub.plist
 ```
 
 ---
@@ -385,13 +385,13 @@ systemctl --user status omni-voice-linux.service
 2. **Start loopback `Ollama` (`127.0.0.1:11434`):**
    `OllamaLlmBackend` strictly rejects non-loopback URLs (`_validate_loopback_ollama_url` allows only `127.0.0.1`, `localhost`, `::1`).
    ```powershell
-   ollama pull llama3.2
+   ollama pull qwen2.5:3b
    ollama serve
    ```
 3. **Configure local `piper` TTS (optional 24 kHz raw PCM synthesis):**
    Ensure the `piper` CLI is on `PATH` and set `PIPER_MODEL_PATH` in `.env` to a local `.onnx` voice model (for example `models/piper/en_US-lessac-medium.onnx`).
 4. **Enable Offline Mode:**
-   Set `LOCAL_ONLY_MODE=true` in `.env`. In `HALF_OPEN` auto-recovery mode (`LOCAL_ONLY_MODE=false`), the Hub probes cloud RTT every 15 seconds and restores `gemini-3.8-live` automatically once healthy.
+   Set `LOCAL_ONLY_MODE=true` in `.env`. In `HALF_OPEN` auto-recovery mode (`LOCAL_ONLY_MODE=false`), the Hub probes cloud RTT every 20 seconds and restores `gemini-3.8-live` automatically once healthy.
 
 ---
 
@@ -415,7 +415,9 @@ uv run --no-sync mypy --strict `
   mcp-adapters/linux/omni_mcp_linux `
   scripts/generate_dev_certs.py `
   scripts/check_zero_stubs.py `
-  scripts/benchmark_latency.py
+  scripts/benchmark_latency.py `
+  scripts/health_check.py `
+  scripts/tray_app.py
 
 # 3. Linting & formatting checks
 uv run --no-sync ruff check .

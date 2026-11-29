@@ -32,9 +32,13 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
+import java.io.StringReader
 import java.net.InetAddress
 import java.net.URI
 import java.nio.file.Files
@@ -87,6 +91,12 @@ data class ToolParamSpec(
     val required: Boolean,
     val nullable: Boolean = false,
     val enumValues: List<String> = emptyList(),
+    val minLength: Int? = null,
+    val maxLength: Int? = null,
+    val minimum: Double? = null,
+    val maximum: Double? = null,
+    val minItems: Int? = null,
+    val maxItems: Int? = null,
 )
 
 data class ToolSpec(
@@ -177,7 +187,7 @@ interface AndroidPlatformBridge {
 class AndroidNonceManager {
     private data class StoredChallenge(
         val digest: String,
-        val expiresAtEpochMs: Long,
+        val expiresAtNano: Long,
         var consumed: Boolean = false,
     )
 
@@ -207,10 +217,12 @@ class AndroidNonceManager {
         random.nextBytes(bytes)
         val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         val digest = canonicalDigest(toolName, args)
-        val now = System.currentTimeMillis()
-        val expires = now + TTL_SECONDS * 1000L
+        val nowNano = System.nanoTime()
+        val expiresAtNano = nowNano + TTL_SECONDS * 1_000_000_000L
+        val expires = System.currentTimeMillis() + TTL_SECONDS * 1000L
         synchronized(lock) {
-            active[nonce] = StoredChallenge(digest = digest, expiresAtEpochMs = expires)
+            pruneExpiredLocked(nowNano)
+            active[nonce] = StoredChallenge(digest = digest, expiresAtNano = expiresAtNano)
         }
         return ConfirmationChallengePayload(
             nonce = nonce,
@@ -224,14 +236,25 @@ class AndroidNonceManager {
 
     fun consume(nonce: String, toolName: String, args: JsonObject): Boolean {
         val expectedDigest = canonicalDigest(toolName, args)
-        val now = System.currentTimeMillis()
+        val nowNano = System.nanoTime()
         synchronized(lock) {
+            pruneExpiredLocked(nowNano)
             val stored = active.remove(nonce) ?: return false
-            if (stored.consumed || now > stored.expiresAtEpochMs) {
+            if (stored.consumed || nowNano > stored.expiresAtNano) {
                 return false
             }
             stored.consumed = true
             return stored.digest == expectedDigest
+        }
+    }
+
+    private fun pruneExpiredLocked(nowNano: Long) {
+        val iter = active.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            if (entry.consumed || nowNano > entry.expiresAtNano) {
+                iter.remove()
+            }
         }
     }
 
@@ -800,7 +823,9 @@ class RealAndroidPlatformBridge(
         val now = System.currentTimeMillis()
         val cacheValid = !forceRefresh && cachedBriefingAtMs > 0L && (now - cachedBriefingAtMs) < BRIEFING_TTL_MS
         if (!cacheValid) {
-            refreshWeatherAndHeadlines()
+            if (refreshWeatherAndHeadlines()) {
+                cachedBriefingAtMs = now
+            }
         }
         val filtered = cachedNewsItems
             .filter { category == "all" || it["category"]?.jsonPrimitive?.content == category }
@@ -812,7 +837,12 @@ class RealAndroidPlatformBridge(
             quarantined = true,
             data = buildJsonObject {
                 put("cacheHit", cacheValid)
-                put("generatedAtUtc", Instant.ofEpochMilli(if (cachedBriefingAtMs > 0L) cachedBriefingAtMs else now).toString())
+                put(
+                    "generatedAtUtc",
+                    Instant.ofEpochMilli(
+                        if (cachedBriefingAtMs > 0L) cachedBriefingAtMs else now,
+                    ).toString(),
+                )
                 put("weatherSummary", cachedWeatherSummary)
                 put("items", buildJsonArray { filtered.forEach { add(it) } })
             },
@@ -884,18 +914,15 @@ class RealAndroidPlatformBridge(
             return privacyRedactedOutcome(privacy.reason)
         }
 
-        val now = System.currentTimeMillis()
-        val prev = lastScreenCaptureMs.get()
-        if (now - prev < SCREEN_CAPTURE_MIN_INTERVAL_MS) {
-            return BridgeExecutionOutcome(
-                ok = false,
-                securityTier = SecurityTier.TIER_1,
-                error = ToolErrorPayload(
-                    code = ToolErrorCode.TIMEOUT.wireValue,
-                    message = "Screen capture rate limit active (<= 1 FPS).",
-                    retryable = true,
-                ),
-            )
+        while (true) {
+            val now = System.currentTimeMillis()
+            val prev = lastScreenCaptureMs.get()
+            if (now - prev < SCREEN_CAPTURE_MIN_INTERVAL_MS) {
+                return timeoutOutcome("Screen capture rate limit active (<= 1 FPS).")
+            }
+            if (lastScreenCaptureMs.compareAndSet(prev, now)) {
+                break
+            }
         }
 
         var capturedBitmap: Bitmap? = null
@@ -904,7 +931,10 @@ class RealAndroidPlatformBridge(
             capturedBitmap = bmp
             latch.countDown()
         }
-        latch.await(2000L, TimeUnit.MILLISECONDS)
+        val completed = latch.await(2000L, TimeUnit.MILLISECONDS)
+        if (!completed) {
+            return timeoutOutcome("Android accessibility screenshot callback timed out after 2000 ms.")
+        }
 
         val rawBitmap = capturedBitmap
             ?: return permissionRequiredOutcome(
@@ -912,7 +942,6 @@ class RealAndroidPlatformBridge(
                 "Ensure Android 11+ Accessibility screenshot capability or MediaProjection consent is granted.",
             )
 
-        lastScreenCaptureMs.set(System.currentTimeMillis())
         val targetMax = maxDimensionPx.coerceIn(256, 1024)
         val quality = jpegQuality.coerceIn(40, 85)
         val scaled = scaleDownBitmap(rawBitmap, targetMax)
@@ -925,6 +954,7 @@ class RealAndroidPlatformBridge(
         scaled.recycle()
 
         val encoded = Base64.getEncoder().encodeToString(baos.toByteArray())
+        val safeTitle = title?.let { TextQuarantineSanitizer.stripControlAndAnsi(it) }.orEmpty()
         return BridgeExecutionOutcome(
             ok = true,
             securityTier = SecurityTier.TIER_1,
@@ -933,7 +963,7 @@ class RealAndroidPlatformBridge(
                 put("mimeType", "image/jpeg")
                 put("width", width)
                 put("height", height)
-                put("windowTitle", title)
+                put("windowTitle", safeTitle)
                 put("imageBase64", encoded)
             },
         )
@@ -1010,29 +1040,137 @@ class RealAndroidPlatformBridge(
         return "gateway=${gateway.hostAddress}, reachable=$reachable"
     }
 
-    private fun refreshWeatherAndHeadlines() {
+    private fun refreshWeatherAndHeadlines(): Boolean {
         val weatherUrl = "https://api.open-meteo.com/v1/forecast?latitude=37.7749&longitude=-122.4194&current_weather=true"
+        val newsFeedUrl = "https://feeds.bbci.co.uk/news/world/rss.xml"
+        val safeClient = httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(
+                Dns { hostname ->
+                    val addrs = Dns.SYSTEM.lookup(hostname)
+                    val safe = addrs.filter { !isUnsafeNetworkAddress(it) }
+                    if (safe.isEmpty() || safe.size != addrs.size) {
+                        throw java.net.UnknownHostException("Blocked non-public DNS address for $hostname")
+                    }
+                    safe
+                },
+            )
+            .build()
+
+        var anySuccess = false
         runCatching {
             if (isSafeExternalHttpsUrl(weatherUrl)) {
                 val req = Request.Builder().url(weatherUrl).get().build()
-                httpClient.newCall(req).execute().use { resp ->
+                safeClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val body = resp.body?.string().orEmpty()
                         val (quarantined, _) = TextQuarantineSanitizer.quarantine("weather:open-meteo", body, maxChars = 512)
                         cachedWeatherSummary = quarantined
+                        anySuccess = true
                     }
                 }
             }
         }
-        cachedBriefingAtMs = System.currentTimeMillis()
+        runCatching {
+            if (isSafeExternalHttpsUrl(newsFeedUrl)) {
+                val req = Request.Builder().url(newsFeedUrl).get().build()
+                safeClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val xmlText = resp.body?.string().orEmpty()
+                        val parsed = parseSafeRssItems(xmlText, category = "world", limit = 15)
+                        if (parsed.isNotEmpty()) {
+                            cachedNewsItems = parsed
+                            anySuccess = true
+                        }
+                    }
+                }
+            }
+        }
+        return anySuccess
+    }
+
+    private fun parseSafeRssItems(xmlText: String, category: String, limit: Int): List<JsonObject> {
+        if (xmlText.isBlank()) return emptyList()
+        if (xmlText.contains("<!DOCTYPE", ignoreCase = true) || xmlText.contains("<!ENTITY", ignoreCase = true)) {
+            return emptyList()
+        }
+        val factory = XmlPullParserFactory.newInstance().apply {
+            isNamespaceAware = false
+            runCatching { setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
+            runCatching { setFeature(XmlPullParser.FEATURE_VALIDATION, false) }
+        }
+        val parser = factory.newPullParser()
+        parser.setInput(StringReader(xmlText))
+        val items = ArrayList<JsonObject>()
+        var insideItem = false
+        var currentTag: String? = null
+        var itemTitle = ""
+        var itemLink = ""
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT && items.size < limit) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    currentTag = parser.name?.lowercase()
+                    if (currentTag == "item" || currentTag == "entry") {
+                        insideItem = true
+                        itemTitle = ""
+                        itemLink = ""
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    if (insideItem) {
+                        val text = parser.text.orEmpty().trim()
+                        when (currentTag) {
+                            "title" -> if (text.isNotEmpty()) itemTitle = text
+                            "link" -> if (text.isNotEmpty()) itemLink = text
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    val endName = parser.name?.lowercase()
+                    if (insideItem && (endName == "item" || endName == "entry")) {
+                        if (itemTitle.isNotBlank()) {
+                            val (quarantinedTitle, _) = TextQuarantineSanitizer.quarantine(
+                                source = "rss:$category",
+                                rawText = itemTitle,
+                                maxChars = 240,
+                            )
+                            items.add(
+                                buildJsonObject {
+                                    put("title", quarantinedTitle)
+                                    put("category", category)
+                                    put("url", TextQuarantineSanitizer.stripControlAndAnsi(itemLink).take(300))
+                                },
+                            )
+                        }
+                        insideItem = false
+                    }
+                    currentTag = null
+                }
+            }
+            event = parser.next()
+        }
+        return items
+    }
+
+    private fun isUnsafeNetworkAddress(addr: InetAddress): Boolean {
+        val raw = addr.address
+        val isIpv6Ula = raw.size == 16 && (raw[0].toInt() and 0xfe) == 0xfc
+        return addr.isAnyLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress ||
+            isIpv6Ula
     }
 
     private fun isSafeExternalHttpsUrl(url: String): Boolean {
         val uri = runCatching { URI.create(url) }.getOrNull() ?: return false
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
         val host = uri.host ?: return false
-        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
-        return !(addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress)
+        val addrs = runCatching { InetAddress.getAllByName(host).toList() }.getOrNull() ?: return false
+        return addrs.isNotEmpty() && addrs.none { isUnsafeNetworkAddress(it) }
     }
 
     private fun resolveAndroidScopeDir(scope: String): java.io.File {
@@ -1052,9 +1190,16 @@ class RealAndroidPlatformBridge(
     }
 
     private fun isBlockedSensitiveFile(relPath: String): Boolean {
-        val lower = relPath.lowercase()
-        val blocked = listOf(".ssh", ".aws", ".gnupg", "cookies", "login data", "web data", ".env", "/sam")
-        return blocked.any { lower.contains(it) }
+        val lower = relPath.lowercase().replace('\\', '/')
+        val fileName = lower.substringAfterLast('/')
+        val blockedParts = listOf(".ssh", ".aws", ".gnupg", "cookies", "login data", "web data", ".env")
+        val blockedNames = setOf("sam", "shadow", "ntds.dit")
+        val blockedExts = listOf(".key", ".pem", ".p12")
+        return blockedParts.any { lower.contains(it) } ||
+            fileName in blockedNames ||
+            fileName.startsWith("id_rsa") ||
+            fileName.startsWith("id_ed25519") ||
+            blockedExts.any { fileName.endsWith(it) }
     }
 
     private fun scaleDownBitmap(bitmap: Bitmap, maxDim: Int): Bitmap {
@@ -1113,6 +1258,18 @@ class RealAndroidPlatformBridge(
                 code = ToolErrorCode.INTERNAL_ERROR.wireValue,
                 message = msg,
                 retryable = false,
+            ),
+        )
+    }
+
+    private fun timeoutOutcome(msg: String): BridgeExecutionOutcome {
+        return BridgeExecutionOutcome(
+            ok = false,
+            securityTier = SecurityTier.TIER_1,
+            error = ToolErrorPayload(
+                code = ToolErrorCode.TIMEOUT.wireValue,
+                message = msg,
+                retryable = true,
             ),
         )
     }
@@ -1578,6 +1735,63 @@ class ToolRegistry(
                 return "Missing required parameter '${param.name}' for ${spec.name}"
             }
             if (value == null || value is JsonNull) continue
+            when (param.jsonType) {
+                "string" -> {
+                    val prim = value as? JsonPrimitive
+                    if (prim == null || !prim.isString) {
+                        return "Parameter '${param.name}' must be a string"
+                    }
+                    val text = prim.content
+                    param.minLength?.let { minLen ->
+                        if (text.length < minLen) {
+                            return "Parameter '${param.name}' must have length >= $minLen"
+                        }
+                    }
+                    param.maxLength?.let { maxLen ->
+                        if (text.length > maxLen) {
+                            return "Parameter '${param.name}' must have length <= $maxLen"
+                        }
+                    }
+                }
+                "integer" -> {
+                    val prim = value as? JsonPrimitive
+                    val intVal = if (prim != null && !prim.isString) prim.intOrNull else null
+                    if (intVal == null) {
+                        return "Parameter '${param.name}' must be an integer"
+                    }
+                    val dVal = intVal.toDouble()
+                    param.minimum?.let { minVal ->
+                        if (dVal < minVal) {
+                            return "Parameter '${param.name}' must be >= $minVal"
+                        }
+                    }
+                    param.maximum?.let { maxVal ->
+                        if (dVal > maxVal) {
+                            return "Parameter '${param.name}' must be <= $maxVal"
+                        }
+                    }
+                }
+                "boolean" -> {
+                    val prim = value as? JsonPrimitive
+                    if (prim == null || prim.isString || prim.booleanOrNull == null) {
+                        return "Parameter '${param.name}' must be a boolean"
+                    }
+                }
+                "array" -> {
+                    val arr = value as? JsonArray
+                        ?: return "Parameter '${param.name}' must be an array"
+                    param.minItems?.let { minCnt ->
+                        if (arr.size < minCnt) {
+                            return "Parameter '${param.name}' must have >= $minCnt items"
+                        }
+                    }
+                    param.maxItems?.let { maxCnt ->
+                        if (arr.size > maxCnt) {
+                            return "Parameter '${param.name}' must have <= $maxCnt items"
+                        }
+                    }
+                }
+            }
             if (param.enumValues.isNotEmpty()) {
                 val prim = value as? JsonPrimitive
                 if (prim == null || !prim.isString || prim.content !in param.enumValues) {
@@ -1648,14 +1862,27 @@ class ToolRegistry(
                 idempotent = true,
                 nonBlocking = true,
                 params = listOf(
-                    ToolParamSpec(name = "targetQuery", jsonType = "string", required = true),
+                    ToolParamSpec(
+                        name = "targetQuery",
+                        jsonType = "string",
+                        required = true,
+                        minLength = 1,
+                        maxLength = 256,
+                    ),
                     ToolParamSpec(
                         name = "action",
                         jsonType = "string",
                         required = true,
                         enumValues = listOf("focus", "minimize", "maximize", "close"),
                     ),
-                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                    ToolParamSpec(
+                        name = "confirmationNonce",
+                        jsonType = "string",
+                        required = false,
+                        nullable = true,
+                        minLength = 8,
+                        maxLength = 128,
+                    ),
                 ),
                 requiredOutputFields = listOf("applied", "action", "matchedWindowTitle", "matchedProcess"),
                 outputFields = listOf("applied", "action", "matchedWindowTitle", "matchedProcess"),
@@ -1752,16 +1979,16 @@ class ToolRegistry(
                 idempotent = false,
                 nonBlocking = true,
                 params = listOf(
-                    ToolParamSpec(name = "nodeId", jsonType = "string", required = false, nullable = true),
-                    ToolParamSpec(name = "labelQuery", jsonType = "string", required = false, nullable = true),
-                    ToolParamSpec(name = "coordinates", jsonType = "array", required = false, nullable = true),
+                    ToolParamSpec(name = "nodeId", jsonType = "string", required = false, nullable = true, maxLength = 256),
+                    ToolParamSpec(name = "labelQuery", jsonType = "string", required = false, nullable = true, maxLength = 256),
+                    ToolParamSpec(name = "coordinates", jsonType = "array", required = false, nullable = true, minItems = 2, maxItems = 2),
                     ToolParamSpec(
                         name = "clickType",
                         jsonType = "string",
                         required = false,
                         enumValues = listOf("single", "double", "right"),
                     ),
-                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true, minLength = 8, maxLength = 128),
                 ),
                 requiredOutputFields = listOf("clicked", "resolvedLabel", "methodUsed"),
                 outputFields = listOf("clicked", "resolvedLabel", "methodUsed"),
@@ -1860,14 +2087,14 @@ class ToolRegistry(
                 idempotent = true,
                 nonBlocking = true,
                 params = listOf(
-                    ToolParamSpec(name = "query", jsonType = "string", required = true),
+                    ToolParamSpec(name = "query", jsonType = "string", required = true, minLength = 1, maxLength = 256),
                     ToolParamSpec(
                         name = "scope",
                         jsonType = "string",
                         required = false,
                         enumValues = listOf("documents", "downloads", "desktop", "music", "workspace"),
                     ),
-                    ToolParamSpec(name = "maxResults", jsonType = "integer", required = false),
+                    ToolParamSpec(name = "maxResults", jsonType = "integer", required = false, minimum = 1.0, maximum = 50.0),
                 ),
                 requiredOutputFields = listOf("scopeRoot", "matches"),
                 outputFields = listOf("scopeRoot", "matches"),
@@ -1881,9 +2108,9 @@ class ToolRegistry(
                 idempotent = true,
                 nonBlocking = true,
                 params = listOf(
-                    ToolParamSpec(name = "reason", jsonType = "string", required = false),
-                    ToolParamSpec(name = "maxDimensionPx", jsonType = "integer", required = false),
-                    ToolParamSpec(name = "jpegQuality", jsonType = "integer", required = false),
+                    ToolParamSpec(name = "reason", jsonType = "string", required = false, maxLength = 256),
+                    ToolParamSpec(name = "maxDimensionPx", jsonType = "integer", required = false, minimum = 256.0, maximum = 1024.0),
+                    ToolParamSpec(name = "jpegQuality", jsonType = "integer", required = false, minimum = 40.0, maximum = 85.0),
                 ),
                 requiredOutputFields = listOf("captured", "mimeType", "width", "height", "windowTitle", "imageBase64"),
                 outputFields = listOf("captured", "mimeType", "width", "height", "windowTitle", "imageBase64"),

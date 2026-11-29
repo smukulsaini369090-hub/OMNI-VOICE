@@ -368,9 +368,10 @@ class OmniAccessibilityService : AccessibilityService() {
         return if (node.isPassword) {
             PASSWORD_MASK
         } else {
-            node.text?.toString()
+            val raw = node.text?.toString()
                 ?: node.contentDescription?.toString()
                 ?: node.viewIdResourceName
+            raw?.let { TextQuarantineSanitizer.stripControlAndAnsi(it) }
         }
     }
 
@@ -385,7 +386,7 @@ class OmniAccessibilityService : AccessibilityService() {
         var bestArea = Long.MAX_VALUE
         var visited = 0
         val rect = Rect()
-        while (queue.isNotEmpty() && visited < 250) {
+        while (queue.isNotEmpty() && visited < MAX_A11Y_TRAVERSAL_NODES) {
             val current = queue.removeFirst()
             visited++
             current.getBoundsInScreen(rect)
@@ -455,9 +456,9 @@ class OmniAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var idx = 0
-        while (queue.isNotEmpty() && idx < 250) {
+        while (queue.isNotEmpty() && idx < MAX_A11Y_TRAVERSAL_NODES) {
             val current = queue.removeFirst()
-            val syntheticId = current.viewIdResourceName ?: "node_$idx"
+            val syntheticId = current.viewIdResourceName?.takeIf { it.isNotBlank() } ?: "node_$idx"
             val idMatch = !nodeId.isNullOrBlank() &&
                 (syntheticId == nodeId || current.viewIdResourceName == nodeId)
             val labelText = if (current.isPassword) "" else current.text?.toString().orEmpty()
@@ -517,6 +518,7 @@ class OmniAccessibilityService : AccessibilityService() {
 
     companion object {
         const val PASSWORD_MASK: String = "[REDACTED_PASSWORD]"
+        const val MAX_A11Y_TRAVERSAL_NODES: Int = 1000
         private val activeInstance = AtomicReference<OmniAccessibilityService?>(null)
 
         fun currentInstance(): OmniAccessibilityService? = activeInstance.get()

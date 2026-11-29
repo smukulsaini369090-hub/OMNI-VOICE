@@ -494,3 +494,108 @@ def test_android_10_second_pairing_json_ca_pinning_and_health_ping_wired() -> No
     assert "EXTRA_PAIRED_CA_PEM" in fg_src
     assert "EXTRA_CA_SHA256" in fg_src
 
+
+def test_android_tls_pinning_streamable_http_sse_and_envelope_parity() -> None:
+    mcp_src = (SPOKE_SRC / "McpStreamableHttpClient.kt").read_text(encoding="utf-8")
+
+    # F-01: tools/call response must emit canonical MCP content + structuredContent + isError
+    assert '"toolResult"' not in mcp_src
+    assert '"structuredContent"' in mcp_src
+    assert '"isError"' in mcp_src
+
+    # F-02: GET /mcp server-initiated SSE request stream must exist
+    assert "fun startServerRequestStream(" in mcp_src
+    assert "text/event-stream" in mcp_src
+
+    # F-03: Custom CA pinning must not mix in systemTm fallback; SHA-256 without PEM fails closed
+    assert "combinedTm" not in mcp_src
+    assert "expectedSha256Fingerprint" in mcp_src
+    assert "CA certificate PEM required" in mcp_src or "require(trimmedPem.isNotEmpty())" in mcp_src
+
+    # F-04: Bootstrap dev CA fetch must verify cert signature chain and reject multi-cert smuggling
+    assert "certs.singleOrNull()" in mcp_src or "certificates.size == 1" in mcp_src
+    assert ".verify(" in mcp_src
+
+
+def test_android_audio_fg_service_and_ws_resilience() -> None:
+    fg_src = (SPOKE_SRC / "VoiceForegroundService.kt").read_text(encoding="utf-8")
+    audio_src = (SPOKE_SRC / "AudioStreamEngine.kt").read_text(encoding="utf-8")
+    ws_src = (SPOKE_SRC / "HubAudioWebSocketClient.kt").read_text(encoding="utf-8")
+    wake_src = (SPOKE_SRC / "WakeWordBridge.kt").read_text(encoding="utf-8")
+
+    # F-05: Uplink gate must not unconditionally stream idle mic just because WS is connected
+    assert (
+        "wakeWordBridge.isListeningActive() || audioWsClient?.isConnected() == true"
+        not in fg_src
+    )
+    assert "shouldStreamUplinkFrame(" in fg_src
+
+    # F-14, F-15, F-16, F-17: Lifecycle, CoroutineExceptionHandler, SecurityException, off-main TLS
+    assert "CoroutineExceptionHandler" in fg_src
+    assert "serverRequestStreamJob" in fg_src
+    assert "SecurityException" in fg_src
+    assert "RECORD_AUDIO" in fg_src
+
+    # F-06: Playback lock + DEAD_OBJECT recovery + join before release
+    assert "playbackLock" in audio_src
+    assert "ERROR_DEAD_OBJECT" in audio_src
+
+    # F-07: WebSocket serialized connect + backoff reconnect + ping keepalive + control callback
+    assert "connecting.compareAndSet(" in ws_src
+    assert "sendPing(" in ws_src or "pingInterval" in ws_src
+    assert "onControlMessage" in ws_src
+
+    # F-18: WakeWord idle timeout / sleep transition
+    assert "IDLE_TIMEOUT" in wake_src or "inactivityTimeoutMs" in wake_src
+
+
+def test_android_registry_a11y_notifications_security_and_manifest_hardening() -> None:
+    reg_src = (SPOKE_SRC / "ToolRegistry.kt").read_text(encoding="utf-8")
+    a11y_src = (SPOKE_SRC / "OmniAccessibilityService.kt").read_text(encoding="utf-8")
+    notif_src = (SPOKE_SRC / "OmniNotificationListener.kt").read_text(encoding="utf-8")
+    main_src = (SPOKE_SRC / "MainActivity.kt").read_text(encoding="utf-8")
+    manifest_src = MANIFEST_PATH.read_text(encoding="utf-8")
+    wrapper_props = (
+        ANDROID_ROOT / "gradle" / "wrapper" / "gradle-wrapper.properties"
+    ).read_text(encoding="utf-8")
+    kotlin_test_src = (SPOKE_TEST / "ToolParityTest.kt").read_text(encoding="utf-8")
+
+    # Monotonic nonce TTL, atomic capture cooldown + timeout handling, SSRF + XXE protection
+    assert "System.nanoTime()" in reg_src
+    assert "compareAndSet(" in reg_src
+    assert "ToolErrorCode.TIMEOUT" in reg_src
+    assert "followRedirects(false)" in reg_src
+    assert "followSslRedirects(false)" in reg_src
+    assert "XmlPullParser" in reg_src
+    assert "FEATURE_PROCESS_DOCDECL" in reg_src or "disallow-doctype-decl" in reg_src
+    for sensitive in ("id_rsa", "id_ed25519", "ntds.dit", ".pem", ".p12"):
+        assert sensitive in reg_src
+    assert "minLength" in reg_src and "maxLength" in reg_src
+
+    # Accessibility sanitization, node bound >= 1000, consistent node_ id fallback
+    assert "stripControlAndAnsi" in a11y_src
+    assert "250" not in a11y_src
+    assert "node_" in a11y_src
+
+    # Stable notification ID keyed by sbn.key without postTime churn
+    assert "sbn.key" in notif_src
+
+    # MainActivity password mask, EncryptedPrefs recovery, WindowInsets, no token in Intent extras
+    assert "TYPE_TEXT_VARIATION_PASSWORD" in main_src
+    assert "WindowInsetsCompat" in main_src
+    assert "putExtra(VoiceForegroundService.EXTRA_BEARER_TOKEN" not in main_src
+    assert "ACTION_MANAGE_WRITE_SETTINGS" in main_src
+    assert "POST_NOTIFICATIONS" in main_src
+
+    # Manifest WRITE_SETTINGS & verified Gradle wrapper SHA-256
+    assert "android.permission.WRITE_SETTINGS" in manifest_src
+    assert (
+        "distributionSha256Sum=d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab"
+        in wrapper_props
+    )
+
+    # Kotlin unit test coverage expanded for structuredContent & schema validation
+    assert "structuredContent" in kotlin_test_src
+    assert "isError" in kotlin_test_src
+
+

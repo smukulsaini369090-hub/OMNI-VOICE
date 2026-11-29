@@ -17,9 +17,72 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
 Set-Location -LiteralPath $RepoRoot
 
-# Refresh PATH so winget tools (ollama, gitleaks, trivy) resolve cleanly
-$env:PATH = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
-    [System.Environment]::GetEnvironmentVariable("Path", "User")
+function ConvertTo-QuotedWinArg {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+    if ($Value -eq "") { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Join-QuotedProcessArgs {
+    param([Parameter(Mandatory = $true)][string[]]$Values)
+    return (($Values | ForEach-Object { ConvertTo-QuotedWinArg -Value $_ }) -join " ")
+}
+
+function Get-DotEnvKeys {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $keys = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $keys }
+    foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+        $idx = $trimmed.IndexOf("=")
+        if ($idx -gt 0) {
+            $k = $trimmed.Substring(0, $idx).Trim()
+            $v = $trimmed.Substring($idx + 1).Trim()
+            if ($v) { $keys[$k] = $true }
+        }
+    }
+    return $keys
+}
+
+function Test-TcpPortListening {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetHost,
+        [Parameter(Mandatory = $true)][int]$TargetPort
+    )
+    $probeHost = if ($TargetHost -in @("0.0.0.0", "::", "*")) { "127.0.0.1" } else { $TargetHost }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $async = $client.BeginConnect($probeHost, $TargetPort, $null, $null)
+        if ($async.AsyncWaitHandle.WaitOne(250, $false)) {
+            $client.EndConnect($async)
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
+# Merge existing session PATH with Machine and User PATH without duplicates
+$existingEnvPath = if ($env:PATH) { $env:PATH } else { "" }
+$rawSegments = @(
+    ($existingEnvPath -split ";"),
+    ([System.Environment]::GetEnvironmentVariable("Path", "Machine") -split ";"),
+    ([System.Environment]::GetEnvironmentVariable("Path", "User") -split ";")
+) | ForEach-Object { $_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+$seenPath = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+$mergedPath = New-Object System.Collections.Generic.List[string]
+foreach ($seg in $rawSegments) {
+    $norm = $seg.Trim().TrimEnd('\')
+    if ($seenPath.Add($norm)) { $mergedPath.Add($seg.Trim()) }
+}
+$env:PATH = $mergedPath -join ";"
 
 # Ensure all monorepo workspace packages resolve cleanly on Python sys.path
 $workspacePkgs = @(
@@ -43,17 +106,28 @@ if ($env:GEMINI_API_KEYS -or $env:GEMINI_API_KEY) {
     Remove-Item Env:\GOOGLE_GENAI_USE_VERTEXAI -ErrorAction SilentlyContinue
 }
 
-# Enable full live interactive voice experience for desktop runs
+$envFile = Join-Path $RepoRoot ".env"
+$dotEnvKeys = Get-DotEnvKeys -Path $envFile
+
+# Enable full live interactive voice experience for desktop runs without clobbering .env
 $env:OMNI_AUTO_REGISTER_HOST_SPOKE = "true"
 if (-not $NoAudio -and -not $SmokeOnly) {
-    $env:OMNI_ENABLE_DESKTOP_AUDIO = "true"
-    $env:OMNI_AUTO_CONNECT_LIVE = "true"
-    $env:OMNI_ENABLE_BACKGROUND_TRIAGE = "true"
-    $env:OMNI_ENABLE_HOTKEYS = "true"
-    if (-not $env:OMNI_LISTENING_MODE) {
+    if (-not $env:OMNI_ENABLE_DESKTOP_AUDIO -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_DESKTOP_AUDIO")) {
+        $env:OMNI_ENABLE_DESKTOP_AUDIO = "true"
+    }
+    if (-not $env:OMNI_AUTO_CONNECT_LIVE -and -not $dotEnvKeys.ContainsKey("OMNI_AUTO_CONNECT_LIVE")) {
+        $env:OMNI_AUTO_CONNECT_LIVE = "true"
+    }
+    if (-not $env:OMNI_ENABLE_BACKGROUND_TRIAGE -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_BACKGROUND_TRIAGE")) {
+        $env:OMNI_ENABLE_BACKGROUND_TRIAGE = "true"
+    }
+    if (-not $env:OMNI_ENABLE_HOTKEYS -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_HOTKEYS")) {
+        $env:OMNI_ENABLE_HOTKEYS = "true"
+    }
+    if (-not $env:OMNI_LISTENING_MODE -and -not $dotEnvKeys.ContainsKey("OMNI_LISTENING_MODE")) {
         $env:OMNI_LISTENING_MODE = "direct_talk"
     }
-    if (-not $env:OMNI_AUDIO_PROFILE) {
+    if (-not $env:OMNI_AUDIO_PROFILE -and -not $dotEnvKeys.ContainsKey("OMNI_AUDIO_PROFILE")) {
         $env:OMNI_AUDIO_PROFILE = "laptop_echo_safe"
     }
 }
@@ -92,12 +166,16 @@ $uvicornArgs = @(
     "-m", "uvicorn",
     "core_hub.app:create_app",
     "--factory",
+    "--no-proxy-headers",
     "--host", $BindHost,
     "--port", "$Port"
 )
-$envFile = Join-Path $RepoRoot ".env"
 if (Test-Path -LiteralPath $envFile) {
     $uvicornArgs += @("--env-file", $envFile)
+}
+
+if ($Port -lt 1 -or $Port -gt 65535) {
+    throw "Port $Port is out of valid range (1-65535)."
 }
 
 # Use dev TLS 1.3 certs when -EnableTls is passed OR when binding non-loopback for Android pairing;
@@ -105,7 +183,20 @@ if (Test-Path -LiteralPath $envFile) {
 $isLoopbackHost = ($BindHost -in @("127.0.0.1", "localhost", "::1"))
 $certPath = Join-Path $RepoRoot "certs/server.crt"
 $keyPath = Join-Path $RepoRoot "certs/server.key"
-$useTls = ($EnableTls -or -not $isLoopbackHost) -and (Test-Path -LiteralPath $certPath) -and (Test-Path -LiteralPath $keyPath)
+$caPath = Join-Path $RepoRoot "certs/ca.crt"
+$requiresTls = ($EnableTls -or -not $isLoopbackHost)
+$hasTlsCerts = (Test-Path -LiteralPath $certPath -PathType Leaf) -and (Test-Path -LiteralPath $keyPath -PathType Leaf)
+if ($requiresTls -and -not $hasTlsCerts) {
+    throw "TLS required (-EnableTls or non-loopback BindHost '$BindHost'), but certs/server.crt or certs/server.key is missing."
+}
+$useTls = $requiresTls -and $hasTlsCerts
+if ($useTls -and (Test-Path -LiteralPath $caPath -PathType Leaf) -and -not $env:OMNI_CA_CERT_PATH) {
+    $env:OMNI_CA_CERT_PATH = $caPath
+}
+
+if (Test-TcpPortListening -TargetHost $BindHost -TargetPort $Port) {
+    throw "Port $Port on $BindHost is already in use by another listener."
+}
 
 $consoleUrl = if ($useTls) {
     $uvicornArgs += @("--ssl-certfile", $certPath, "--ssl-keyfile", $keyPath)
@@ -114,7 +205,39 @@ $consoleUrl = if ($useTls) {
     "http://${BindHost}:${Port}/"
 }
 
+function Wait-HubHealthReady {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetUrl,
+        [Parameter(Mandatory = $false)]$ChildProcess = $null
+    )
+    $healthUri = $TargetUrl.TrimEnd("/") + "/health"
+    for ($i = 0; $i -lt 30; $i++) {
+        if ($null -ne $ChildProcess -and $ChildProcess.HasExited) {
+            throw "OMNI-VOICE exited prematurely with code $($ChildProcess.ExitCode)."
+        }
+        Start-Sleep -Milliseconds 350
+        try {
+            if ($TargetUrl.StartsWith("https://")) {
+                & $venvPython -c "import os, ssl, urllib.request; ca = os.environ.get('OMNI_CA_CERT_PATH'); ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context(); r = urllib.request.urlopen('$healthUri', context=ctx, timeout=1.5); raise SystemExit(0 if r.status == 200 else 1)" 2>$null
+                if ($LASTEXITCODE -eq 0) { return $true }
+            } else {
+                $resp = Invoke-WebRequest -Uri $healthUri -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                if ($resp.StatusCode -eq 200) { return $true }
+            }
+        } catch {
+            continue
+        }
+    }
+    return $false
+}
+
 if ($Tray) {
+    if (-not $env:OMNI_MCP_BEARER_TOKEN -and -not $dotEnvKeys.ContainsKey("OMNI_MCP_BEARER_TOKEN")) {
+        $randBytes = New-Object byte[] 32
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($randBytes) } finally { $rng.Dispose() }
+        $env:OMNI_MCP_BEARER_TOKEN = [Convert]::ToBase64String($randBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    }
     $venvPythonw = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
     $trayPy = if (Test-Path -LiteralPath $venvPythonw) { $venvPythonw } else { $venvPython }
     $trayArgs = @(
@@ -126,13 +249,21 @@ if ($Tray) {
     if ($NoAudio) { $trayArgs += "--no-audio" }
     if ($useTls) { $trayArgs += "--enable-tls" }
     Write-Host "Starting OMNI-VOICE in Windows System Tray mode ($consoleUrl)..."
-    Start-Process -FilePath $trayPy -ArgumentList $trayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -ErrorAction Stop
+    $quotedTrayArgs = Join-QuotedProcessArgs -Values $trayArgs
+    $trayProc = Start-Process -FilePath $trayPy -ArgumentList $quotedTrayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -ErrorAction Stop
+    if (-not (Wait-HubHealthReady -TargetUrl $consoleUrl -ChildProcess $trayProc)) {
+        throw "OMNI-VOICE Tray/Hub failed to become healthy at $consoleUrl/health within timeout."
+    }
     exit 0
 }
 
 if ($Background) {
     Write-Host "Starting OMNI-VOICE Core Hub cleanly in background at $consoleUrl..."
-    Start-Process -FilePath $venvPython -ArgumentList $uvicornArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -ErrorAction Stop
+    $quotedUvicornArgs = Join-QuotedProcessArgs -Values $uvicornArgs
+    $bgProc = Start-Process -FilePath $venvPython -ArgumentList $quotedUvicornArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -ErrorAction Stop
+    if (-not (Wait-HubHealthReady -TargetUrl $consoleUrl -ChildProcess $bgProc)) {
+        throw "OMNI-VOICE background Core Hub failed /health check at $consoleUrl/health."
+    }
     exit 0
 }
 

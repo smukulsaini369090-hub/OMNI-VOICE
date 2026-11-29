@@ -61,17 +61,24 @@ VOICE CHAT BOT BY CLASS/
 │       ├── vad.py                         # Silero VAD ONNX + WebRTC VAD fallback (500-750ms EOS)
 │       ├── wake_word.py                   # openWakeWord ONNX local idle detector (<2% CPU)
 │       ├── acoustic_frontend.py           # WebRTC/Hardware AEC, NS, AGC wrapper + device router
+│       ├── desktop_audio.py               # WASAPI / PortAudio full-duplex stream + resampling
+│       ├── hotkeys.py                     # Windows global hotkeys (mute / barge-in toggle)
 │       └── fsm.py                         # Deterministic Barge-In Finite State Machine
 ├── core-hub/
 │   ├── pyproject.toml
 │   └── core_hub/
 │       ├── __init__.py
 │       ├── config.py                      # Pydantic Settings + strict Live model ban validation
-│       ├── app.py                         # FastAPI Hub + Streamable HTTP /mcp + LiveKit/WSS bridge
+│       ├── app.py                         # FastAPI Hub + Streamable HTTP /mcp + /ws/ui & /ws/audio
+│       ├── console.py                     # Dark Operator Console UI (HTML/CSS/JS)
+│       ├── hub_tools.py                   # Built-in Tier-1 memory.remember / memory.recall tools
+│       ├── key_manager.py                 # Multi-key Gemini pool + cooldown & OCR key repair
+│       ├── model_router.py                # Dynamic bidiGenerateContent model discovery & ranker
+│       ├── pairing.py                     # Android 5-minute QR pairing + TLS CA fingerprint check
 │       ├── live_client.py                 # google-genai async Live API client (3.8-live / extended)
 │       ├── session_manager.py             # Resumption handles, sliding window, ephemeral tokens
 │       ├── mcp_router.py                  # stdio & Streamable HTTP MCP client pool + retry/timeout
-│       ├── memory_store.py                # SQLite WAL session handles, recency index, briefing cache
+│       ├── memory_store.py                # SQLite WAL session handles, memories, briefing cache
 │       ├── offline_fallback.py            # Network/RTT circuit breaker + Whisper/Ollama/Piper
 │       └── orchestrator.py                # Coordinates FSM, audio loop, non-blocking tools, triage
 ├── workers/
@@ -99,11 +106,14 @@ VOICE CHAT BOT BY CLASS/
 │   │       └── src/main/
 │   │           ├── AndroidManifest.xml
 │   │           └── kotlin/com/omnivoice/spoke/
+│   │               ├── MainActivity.kt
+│   │               ├── ToolRegistry.kt
 │   │               ├── VoiceForegroundService.kt
 │   │               ├── OmniAccessibilityService.kt
 │   │               ├── OmniNotificationListener.kt
 │   │               ├── AudioStreamEngine.kt
 │   │               ├── WakeWordBridge.kt
+│   │               ├── HubAudioWebSocketClient.kt
 │   │               └── McpStreamableHttpClient.kt
 │   ├── macos/
 │   │   ├── pyproject.toml
@@ -126,6 +136,8 @@ VOICE CHAT BOT BY CLASS/
 │   ├── check_zero_stubs.py                # Automated AST check for TODO/FIXME/NotImplementedError/stubs
 │   ├── benchmark_latency.py               # Live/mock latency & barge-in benchmark runner
 │   ├── generate_dev_certs.py              # Local mTLS / LAN self-signed cert generator
+│   ├── health_check.py                    # Core Hub health & readiness verification CLI
+│   ├── tray_app.py                        # Windows system tray daemon controller
 │   └── install_windows_task.ps1           # Windows Task Scheduler daemon setup
 └── tests/
     ├── unit/                              # Model ban, FSM, ring buffer, VAD, nonce, sanitizer, parity
@@ -251,7 +263,7 @@ flowchart TD
 ### 6.1 MCP Transport Architecture
 - **Local Spokes (Windows, macOS, Linux):** Spawned and supervised by `core-hub` over JSON-RPC 2.0 `stdio` (`stdin`/`stdout` newline-delimited JSON; logs isolated to `stderr`).
 - **Remote Spokes (Android <-> Core Hub, or secondary LAN workstation):** MCP **Streamable HTTP** (`2025-03-26` spec) over TLS 1.3 (LAN/Tailscale) with mandatory `Authorization: Bearer <ephemeral-or-paired-token>` (plus optional client mTLS certificate) and stateful `Mcp-Session-Id` header on `/mcp`. Legacy HTTP+SSE (`/sse`) is explicitly unimplemented and banned.
-- **Audio Ingress from Android:** Dedicated authenticated binary WebSocket (`/ws/audio/v1`) or LiveKit WebRTC room streaming 16 kHz PCM frames uplink and 24 kHz PCM frames downlink, decoupled from the `/mcp` JSON-RPC control endpoint.
+- **Audio Ingress from Android:** Dedicated authenticated binary WebSocket (`/ws/audio`) streaming 16 kHz PCM frames uplink and 24 kHz PCM frames downlink, decoupled from the `/mcp` JSON-RPC control endpoint.
 
 ### 6.2 Privacy-Safe Visual GUI Fallback
 1. **Trigger Condition:** Executed **only** when `ui.inspect` fails to locate a target element (e.g., canvas/Electron/game/custom-drawn widget) and the model explicitly calls `screen.capture_safe`.
@@ -282,9 +294,9 @@ flowchart TD
 
 | Capability | Windows 11 | Android 14+ (API 34/35) | macOS 14+ (Sonoma/Sequoia) | Linux (Wayland & X11) | Graceful Degradation When Denied |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Microphone Capture** | Windows Privacy -> Microphone access for Desktop Apps | `RECORD_AUDIO` + `FOREGROUND_SERVICE_MICROPHONE` | TCC Microphone Permission | PipeWire / PulseAudio ALSA user group | Audio loop pauses cleanly; emits `AUDIO_PERMISSION_DENIED` status event & hotkey/UI prompt. |
+| **Microphone Capture** | Windows Privacy -> Microphone access for Desktop Apps | `RECORD_AUDIO` + `FOREGROUND_SERVICE_MICROPHONE` | TCC Microphone Permission | PipeWire / PulseAudio ALSA user group | Audio loop pauses cleanly; emits `PERMISSION_REQUIRED` status event & hotkey/UI prompt. |
 | **UI Tree Inspect & Click** | UI Automation (`uiautomation` COM MTA, non-elevated; UIPI blocks elevated apps unless signed/UIACCESS) | `OmniAccessibilityService` (`BIND_ACCESSIBILITY_SERVICE`, user enabled in Settings) | Accessibility (`AXIsProcessTrustedWithOptions`) | AT-SPI2 D-Bus (`org.a11y.Bus`) + `ydotool` (`/dev/uinput` udev rule) or `xdotool` (X11) | Returns `PERMISSION_REQUIRED` with OS-specific Settings deep-link / onboarding hint; offers `screen.capture_safe` only if permitted & non-sensitive. |
-| **Live Notifications** | **Primary:** WinRT `UserNotificationListener` (requires MSIX/Sparse Package identity)<br>**Fallback:** UIA Toast + Action Center Observer (unpackaged Python) | `OmniNotificationListener` (`BIND_NOTIFICATION_LISTENER_SERVICE`) | Notification Center SQLite / AX observer (requires Full Disk Access for historical DB; AX banner observer otherwise) | `dbus-next` `org.freedesktop.Notifications` eavesdrop (`BecomeMonitor`) | Automatically falls back from WinRT -> UIA observer on unpackaged Windows; reports `"degraded"` health in `notifications.read` if OS listener disabled. |
-| **Safe Screen Capture** | Win32 `mss` / DXGI Desktop Duplication (cannot capture UAC Secure Desktop) | `MediaProjection` consent token (requested strictly on-demand) | Screen Recording TCC (`CGPreflightScreenCaptureAccess`) | XDG Desktop Portal ScreenCast (Wayland) / `scrot`/`mss` (X11) | Never silently returns black frames; returns `SCREEN_CAPTURE_DENIED` or `PRIVACY_REDACTED` when privacy filter trips. |
-| **Audio / Brightness / Media** | `pycaw` WASAPI, `screen_brightness_control` WMI/DDC-CI, Win32 media keys | `AudioManager`, `Settings.System.WRITE_SETTINGS`, `MediaSessionManager` | CoreAudio / `osascript`, IOKit / brightness CLI, MediaRemote | `wpctl`/`pactl`, `brightnessctl`/D-Bus, MPRIS2 (`org.mpris.MediaPlayer2`) | DDC-CI external monitors lacking brightness control return explicit `UNSUPPORTED_DISPLAY_CONTROL` instead of crashing. |
+| **Live Notifications** | **Primary:** WinRT `UserNotificationListener` (requires MSIX/Sparse Package identity)<br>**Fallback:** UIA Toast + Action Center Observer (unpackaged Python) | `OmniNotificationListener` (`BIND_NOTIFICATION_LISTENER_SERVICE`) | Notification Center SQLite / AX observer (requires Full Disk Access for historical DB; AX banner observer otherwise) | `dbus-next` / `dunstctl` `org.freedesktop.Notifications` monitor | Automatically falls back from WinRT -> UIA observer on unpackaged Windows; reports `"degraded"` health in `notifications.read` if OS listener disabled. |
+| **Safe Screen Capture** | Win32 `mss` / DXGI Desktop Duplication (cannot capture UAC Secure Desktop) | `MediaProjection` consent token (requested strictly on-demand) | Screen Recording TCC (`CGPreflightScreenCaptureAccess`) | XDG Desktop Portal ScreenCast (Wayland) / `scrot`/`mss` (X11) | Never silently returns black frames; returns `PERMISSION_REQUIRED` or `PRIVACY_REDACTED` when privacy filter trips. |
+| **Audio / Brightness / Media** | `pycaw` WASAPI, `screen_brightness_control` WMI/DDC-CI, Win32 media keys | `AudioManager`, `Settings.System.WRITE_SETTINGS`, `MediaSessionManager` | CoreAudio / `osascript`, IOKit / brightness CLI, MediaRemote | `wpctl`/`pactl`, `brightnessctl`/D-Bus, MPRIS2 (`org.mpris.MediaPlayer2`) | DDC-CI external monitors lacking brightness control return explicit `UNSUPPORTED_ON_PLATFORM` instead of crashing. |
 | **Background Daemon** | Windows Task Scheduler / Startup service (`scripts/install_windows_task.ps1`) | Sticky `VoiceForegroundService` + `BOOT_COMPLETED` receiver (optional) | `launchd` LaunchAgent (`~/Library/LaunchAgents`) | `systemd --user` unit (`omni-voice-linux.service`) | CLI foreground mode (`uv run omni-voice`) remains fully functional without daemon registration. |

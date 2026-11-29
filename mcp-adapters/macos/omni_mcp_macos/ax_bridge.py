@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import re
 import shutil
 import sys
@@ -34,7 +33,9 @@ _LOGGER = structlog.get_logger(__name__)
 _MASKED_UI_VALUE = "[REDACTED_PASSWORD]"
 _SHELL_METACHAR_RE = re.compile(r"(?:[;&|`$><\r\n\x00]|\$\()")
 _DANGEROUS_ARG_RE = re.compile(
-    r"(?i)(?:(?:^|\s)-enc(?:odedcommand)?\b|\b(?:invoke-expression|iex|sekurlsa|mimikatz)\b)"
+    r"(?i)(?:(?:^|\s)[-/](?:c|m|command|file|enc(?:odedcommand)?)\b"
+    r"|(?:^|\s)/[ck]\b"
+    r"|\b(?:invoke-expression|iex|sekurlsa|mimikatz|eval|exec)\b)"
 )
 _BLOCKED_LAUNCH_STEMS: frozenset[str] = frozenset(
     {
@@ -114,7 +115,6 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "textedit": ("TextEdit",),
     "settings": ("System Settings",),
     "system settings": ("System Settings",),
-    "python": (sys.executable,),
 }
 
 
@@ -187,10 +187,22 @@ def _load_darwin_module(module_name: str) -> Any | None:
     if sys.platform != "darwin":
         return None
     try:
-        return importlib.import_module(module_name)
+        if module_name == "AppKit":
+            import AppKit
+
+            return AppKit
+        if module_name == "ApplicationServices":
+            import ApplicationServices
+
+            return ApplicationServices
+        if module_name == "Quartz":
+            import Quartz
+
+            return Quartz
     except ImportError as exc:
         _LOGGER.debug("darwin_framework_import_unavailable", module=module_name, error=str(exc))
         return None
+    return None
 
 
 async def run_osascript(
@@ -212,7 +224,16 @@ async def run_osascript(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise MacosToolError(
+            ToolErrorCode.TIMEOUT,
+            "osascript command timed out",
+            retryable=True,
+        ) from exc
     return (
         int(proc.returncode or 0),
         stdout_b.decode("utf-8", errors="replace").strip(),
@@ -352,6 +373,9 @@ def _default_window_actor(_window_id: int, pid: int, action: str) -> bool:
     if action == AppFocusAction.MINIMIZE.value:
         return app_services.AXUIElementSetAttributeValue(focused_win, "AXMinimized", True) == 0
     if action == AppFocusAction.MAXIMIZE.value:
+        zoom_btn = _ax_attr(focused_win, "AXZoomButton", app_services)
+        if zoom_btn is not None and app_services.AXUIElementPerformAction(zoom_btn, "AXPress") == 0:
+            return True
         return app_services.AXUIElementSetAttributeValue(focused_win, "AXFullScreen", True) == 0
     if action == AppFocusAction.CLOSE.value:
         close_btn = _ax_attr(focused_win, "AXCloseButton", app_services)
@@ -383,7 +407,16 @@ async def _default_app_launcher(target: str, launch_args: list[str]) -> tuple[in
     if target == sys.executable:
         return int(proc.pid), target
 
-    _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+    try:
+        _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise MacosToolError(
+            ToolErrorCode.TIMEOUT,
+            f"Timed out launching macOS application '{target}'",
+            retryable=True,
+        ) from exc
     if proc.returncode != 0:
         decoded_err = stderr_b.decode("utf-8", errors="replace").strip()
         err_msg = decoded_err or f"open exited {proc.returncode}"
@@ -391,7 +424,17 @@ async def _default_app_launcher(target: str, launch_args: list[str]) -> tuple[in
             ToolErrorCode.TARGET_NOT_FOUND,
             f"Unable to launch macOS application '{target}': {err_msg}",
         )
-    return int(proc.pid), target
+    resolved_pid = int(proc.pid)
+    appkit = _load_darwin_module("AppKit")
+    if appkit is not None:
+        stem_lower = _normalize_stem(target)
+        for running in appkit.NSWorkspace.sharedWorkspace().runningApplications():
+            loc_name = str(running.localizedName() or "").lower()
+            bundle_id = str(running.bundleIdentifier() or "").lower()
+            if stem_lower in loc_name or stem_lower in bundle_id:
+                resolved_pid = int(running.processIdentifier())
+                break
+    return resolved_pid, target
 
 
 def _resolve_app_target(app_identifier: str) -> tuple[str, bool]:
@@ -452,9 +495,9 @@ class MacosAxController:
         self._platform_name = platform_name or sys.platform
         self._node_cache: dict[str, tuple[MacosUiNodeSnapshot, object | None]] = {}
 
-    def _check_accessibility_or_platform(self, *, require_custom_driver: bool = True) -> None:
+    async def _check_accessibility_or_platform(self, *, require_custom_driver: bool = True) -> None:
         if self._accessibility_probe is not None:
-            allowed, hint = self._accessibility_probe()
+            allowed, hint = await asyncio.to_thread(self._accessibility_probe)
             if not allowed:
                 raise MacosToolError(
                     ToolErrorCode.PERMISSION_REQUIRED,
@@ -473,7 +516,7 @@ class MacosAxController:
                 )
             return
 
-        allowed, hint = probe_accessibility_permission()
+        allowed, hint = await asyncio.to_thread(probe_accessibility_permission)
         if not allowed:
             raise MacosToolError(
                 ToolErrorCode.PERMISSION_REQUIRED,
@@ -521,6 +564,21 @@ class MacosAxController:
             enabled_val = _ax_attr(elem, "AXEnabled", app_services)
             enabled = bool(True if enabled_val is None else enabled_val)
             bounds = [0, 0, 0, 0]
+            try:
+                pos_val = _ax_attr(elem, "AXPosition", app_services)
+                size_val = _ax_attr(elem, "AXSize", app_services)
+                if pos_val is not None and size_val is not None:
+                    ok_p, pt = app_services.AXValueGetValue(
+                        pos_val, app_services.kAXValueCGPointType, None
+                    )
+                    ok_s, sz = app_services.AXValueGetValue(
+                        size_val, app_services.kAXValueCGSizeType, None
+                    )
+                    if ok_p and ok_s:
+                        x, y = int(pt.x), int(pt.y)
+                        bounds = [x, y, x + int(sz.width), y + int(sz.height)]
+            except Exception:
+                bounds = [0, 0, 0, 0]
 
             if not filter_norm or filter_norm in role.lower():
                 node_id = f"ax_{len(results)}"
@@ -632,16 +690,24 @@ class MacosAxController:
 
         launcher = self._app_launcher or _default_app_launcher
         pid, window_title = await launcher(target_app, list(params.launch_args))
-        if params.focus_after_launch and pid > 0 and self._window_lister is not None:
-            windows = await asyncio.to_thread(self._window_lister)
+        if params.focus_after_launch and pid > 0:
+            lister = self._window_lister or _default_window_lister
             actor = self._window_actor or _default_window_actor
-            for win in windows:
-                if ident.lower() in win.title.lower() or stem in win.process_name.lower():
-                    await asyncio.to_thread(
-                        actor, win.window_id, win.pid, AppFocusAction.FOCUS.value
-                    )
-                    window_title = win.title
+            max_polls = 6 if self._window_lister is None else 1
+            for _ in range(max_polls):
+                windows = await asyncio.to_thread(lister)
+                focused = False
+                for win in windows:
+                    if ident.lower() in win.title.lower() or stem in win.process_name.lower():
+                        await asyncio.to_thread(
+                            actor, win.window_id, win.pid, AppFocusAction.FOCUS.value
+                        )
+                        window_title = win.title
+                        focused = True
+                        break
+                if focused or max_polls == 1:
                     break
+                await asyncio.sleep(0.05)
 
         return AppLaunchOutput(
             launched=True,
@@ -718,7 +784,7 @@ class MacosAxController:
                 remediation_hint="Switch away from sensitive windows before inspecting UI.",
             )
 
-        self._check_accessibility_or_platform(require_custom_driver=self._ax_walker is None)
+        await self._check_accessibility_or_platform(require_custom_driver=self._ax_walker is None)
         walker = self._ax_walker or self._default_ax_walk
         raw_nodes = await asyncio.to_thread(
             walker, params.max_depth, params.max_nodes, params.role_filter
@@ -808,20 +874,24 @@ class MacosAxController:
             )
 
         proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
-        if proc_name or window_title:
-            priv = self._privacy_filter.check_partial_metadata(proc_name, window_title)
-            if not priv.allowed:
-                raise MacosToolError(
-                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
-                    f"Blocked Tier-3 ui.click inside sensitive window: {priv.reason}",
-                )
+        if not (proc_name and proc_name.strip()) and not (window_title and window_title.strip()):
+            raise MacosToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                "Foreground window identity unavailable; fail-closed privacy block applied",
+            )
+        priv = self._privacy_filter.check_partial_metadata(proc_name, window_title)
+        if not priv.allowed:
+            raise MacosToolError(
+                ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                f"Blocked Tier-3 ui.click inside sensitive window: {priv.reason}",
+            )
 
         has_nonce = bool(params.confirmation_nonce)
         if params.label_query:
             self._enforce_click_label_policy(params.label_query, has_nonce=has_nonce)
 
         if self._accessibility_probe is not None:
-            allowed, hint = self._accessibility_probe()
+            allowed, hint = await asyncio.to_thread(self._accessibility_probe)
             if not allowed:
                 raise MacosToolError(
                     ToolErrorCode.PERMISSION_REQUIRED,
@@ -839,7 +909,7 @@ class MacosAxController:
                 and self._node_resolver is None
                 and self._platform_name == "darwin"
             ):
-                self._check_accessibility_or_platform(require_custom_driver=True)
+                await self._check_accessibility_or_platform(require_custom_driver=True)
 
             resolved_node_id, pre_resolved_label = await self._resolve_click_target(
                 params.node_id, params.label_query
@@ -852,7 +922,7 @@ class MacosAxController:
             if (params.node_id is not None or params.label_query is not None)
             else self._coord_clicker is not None
         )
-        self._check_accessibility_or_platform(require_custom_driver=not has_custom_clicker)
+        await self._check_accessibility_or_platform(require_custom_driver=not has_custom_clicker)
 
         if params.node_id is not None or params.label_query is not None:
             if self._node_clicker is not None:
@@ -877,6 +947,10 @@ class MacosAxController:
                     resolved_label=resolved,
                     method_used=UiClickMethod.ACCESSIBILITY_NODE,
                 )
+            raise MacosToolError(
+                ToolErrorCode.TARGET_NOT_FOUND,
+                "Target accessibility element could not be resolved",
+            )
 
         if params.coordinates is not None:
             coord_clicker = self._coord_clicker or self._default_coord_click

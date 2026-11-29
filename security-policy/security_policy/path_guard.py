@@ -21,18 +21,35 @@ _BLOCKED_SEGMENT_NAMES: frozenset[str] = frozenset(
         "ntds.dit",
         "shadow",
         "security",
+        "system",
         ".git-credentials",
         ".netrc",
         ".npmrc",
         ".pypirc",
         "ntuser.dat",
+        "authorized_keys",
+        "kubeconfig",
     }
 )
 _BLOCKED_ENV_RE = re.compile(r"(?i)^\.env(?:\..+)?$")
 _BLOCKED_KEY_PREFIX_RE = re.compile(r"(?i)^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$")
+_BLOCKED_SECRET_EXT_RE = re.compile(r"(?i)\.(?:pem|key|p12|pfx|kdbx)$")
 _BLOCKED_SUBPATH_RE = re.compile(
-    r"(?i)(?:^|/)(?:etc/(?:shadow|passwd)|windows/system32/config|\.ssh/|\.aws/|\.gnupg/)"
+    r"(?i)(?:^|/)(?:etc/(?:shadow|passwd)|windows/system32/config(?:/(?:sam|security|system|software|default))?|"
+    r"\.ssh/|\.aws/|\.gnupg/)"
 )
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn):
+        try:
+            return bool(is_junction_fn())
+        except OSError:
+            return False
+    return False
 
 
 class PathSecurityError(ValueError):
@@ -51,12 +68,13 @@ def _default_scope_roots() -> dict[FileScope, Path]:
 
 
 def _has_blocked_segment(parts: tuple[str, ...]) -> str | None:
-    joined_lower = "/".join(p.lower() for p in parts if p)
+    joined_lower = "/".join(p.rstrip(". \t").lower() for p in parts if p.rstrip(". \t"))
     if _BLOCKED_SUBPATH_RE.search(joined_lower):
         return joined_lower
 
     for part in parts:
-        lower = part.strip().lower()
+        # Windows treats trailing dots/spaces as equivalent to the stripped filename.
+        lower = part.strip().rstrip(". \t").lower()
         if not lower:
             continue
         if lower in _BLOCKED_SEGMENT_NAMES:
@@ -64,6 +82,8 @@ def _has_blocked_segment(parts: tuple[str, ...]) -> str | None:
         if _BLOCKED_ENV_RE.match(lower):
             return part
         if _BLOCKED_KEY_PREFIX_RE.match(lower):
+            return part
+        if _BLOCKED_SECRET_EXT_RE.search(lower):
             return part
     return None
 
@@ -108,21 +128,27 @@ class PathGuard:
             raise PathSecurityError("Empty relative path segments")
         if raw_parts[0].startswith("~"):
             raise PathSecurityError("Home directory tilde expansion is forbidden")
-        if any(part == ".." for part in raw_parts):
+        if any(
+            part.strip(" \t") == ".."
+            or (len(part.strip(" \t")) >= 2 and set(part.strip(" \t")) == {"."})
+            for part in raw_parts
+        ):
             raise PathSecurityError("Parent directory traversal ('..') is forbidden")
 
         blocked = _has_blocked_segment(tuple(raw_parts))
         if blocked is not None:
             raise PathSecurityError(f"Access to sensitive path segment {blocked!r} is blocked")
 
-        # Verify each intermediate segment does not traverse through an escaping symlink.
+        # Verify intermediate segments do not traverse an escaping symlink or junction.
         current = root
         for part in raw_parts:
             current = current / part
-            if current.is_symlink():
+            if _is_symlink_or_junction(current):
                 target = current.resolve(strict=False)
                 if not target.is_relative_to(root):
-                    raise PathSecurityError("Symlink target escapes configured scope root")
+                    raise PathSecurityError(
+                        "Symlink or junction target escapes configured scope root"
+                    )
 
         resolved_candidate = (root / Path(*raw_parts)).resolve(strict=False)
         if not resolved_candidate.is_relative_to(root):
@@ -147,7 +173,7 @@ class PathGuard:
 
         if not resolved.is_relative_to(root):
             return False
-        if candidate_path.is_symlink():
+        if _is_symlink_or_junction(candidate_path):
             return False
         rel_parts = resolved.relative_to(root).parts
         return _has_blocked_segment(rel_parts) is None

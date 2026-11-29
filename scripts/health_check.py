@@ -64,8 +64,8 @@ async def _probe_windows_mcp_subprocess() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": type(exc).__name__}
 
-    assert proc.stdin is not None
-    assert proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        return {"ok": False, "error": "Windows MCP stdio pipes unavailable"}
     try:
         requests = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},

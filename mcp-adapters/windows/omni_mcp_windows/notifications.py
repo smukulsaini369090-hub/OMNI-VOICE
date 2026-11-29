@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import inspect
 import sys
 from collections.abc import Callable
 from typing import Any
 
+import psutil  # type: ignore[import-untyped]
 import structlog
+from security_policy import PrivacyFilter
 from shared_contracts.tool_schemas import (
     ListenerState,
     NotificationsReadInput,
@@ -74,13 +75,27 @@ def _default_winrt_probe() -> list[RawNotification]:
     if sys.platform != "win32":
         raise ImportError("WinRT UserNotificationListener is only available on Windows")
 
-    for prefix in ("winsdk", "winrt"):
-        try:
-            mgmt = importlib.import_module(f"{prefix}.windows.ui.notifications.management")
-            notif_ns = importlib.import_module(f"{prefix}.windows.ui.notifications")
-        except ImportError:
-            continue
+    mgmt: Any
+    notif_ns: Any
+    try:
+        import winsdk.windows.ui.notifications as winsdk_notif
+        import winsdk.windows.ui.notifications.management as winsdk_mgmt
 
+        notif_ns = winsdk_notif
+        mgmt = winsdk_mgmt
+    except ImportError:
+        try:
+            import winrt.windows.ui.notifications as winrt_notif
+            import winrt.windows.ui.notifications.management as winrt_mgmt
+
+            notif_ns = winrt_notif
+            mgmt = winrt_mgmt
+        except ImportError as exc:
+            raise ImportError(
+                "WinRT winsdk/winrt notification listener package is not installed"
+            ) from exc
+
+    with com_thread_scope():
         listener_cls = mgmt.UserNotificationListener
         listener = listener_cls.current
         status = _resolve_winrt_async(listener.request_access_async())
@@ -94,13 +109,26 @@ def _default_winrt_probe() -> list[RawNotification]:
         winrt_items = _resolve_winrt_async(listener.get_notifications_async(kinds)) or ()
         return [_extract_winrt_notification(item) for item in winrt_items]
 
-    raise ImportError("WinRT winsdk/winrt notification listener package is not installed")
+
+def _walk_toast_texts(node: Any, depth: int = 0, *, max_depth: int = 5) -> list[str]:
+    texts: list[str] = []
+    get_children = getattr(node, "GetChildren", None)
+    if not callable(get_children) or depth >= max_depth:
+        return texts
+    for child in get_children():
+        txt = str(getattr(child, "Name", "") or "").strip()
+        if txt:
+            texts.append(txt)
+        if depth + 1 < max_depth:
+            texts.extend(_walk_toast_texts(child, depth + 1, max_depth=max_depth))
+    return texts
 
 
 def _default_uia_toast_probe() -> list[RawNotification]:
     """Observe visible Windows Toast / Action Center UIA elements safely in a worker thread."""
     if sys.platform != "win32":
         return []
+    privacy_filter = PrivacyFilter()
     with com_thread_scope():
         import uiautomation as auto
 
@@ -115,27 +143,39 @@ def _default_uia_toast_probe() -> list[RawNotification]:
         for win in get_children():
             cls_name = str(getattr(win, "ClassName", "") or "")
             win_name = str(getattr(win, "Name", "") or "")
-            if (
-                "CoreWindow" not in cls_name
-                and "Toast" not in win_name
-                and "Notification" not in win_name
-            ):
+            pid = int(getattr(win, "ProcessId", 0) or 0)
+            proc_name = ""
+            if pid > 0:
+                try:
+                    proc_name = str(psutil.Process(pid).name())
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    proc_name = ""
+
+            proc_lower = proc_name.lower()
+            is_toast_host = (
+                "shellexperiencehost" in proc_lower
+                or cls_name in {"Windows.UI.Core.CoreWindow", "ToastWindow"}
+                or "toast" in cls_name.lower()
+            )
+            if not is_toast_host:
                 continue
-            texts: list[str] = []
-            sub_fn = getattr(win, "GetChildren", None)
-            if callable(sub_fn):
-                for child in sub_fn():
-                    txt = str(getattr(child, "Name", "") or "").strip()
-                    if txt:
-                        texts.append(txt)
-            if texts:
+            if proc_name and not privacy_filter.check_partial_metadata(proc_name, win_name).allowed:
+                continue
+
+            texts = _walk_toast_texts(win, depth=0, max_depth=5)
+            deduped: list[str] = []
+            for txt in texts:
+                if txt not in deduped:
+                    deduped.append(txt)
+            if deduped:
                 discovered.append(
                     RawNotification(
                         app_name=win_name or "WindowsToast",
-                        title=texts[0],
-                        body=" ".join(texts[1:]),
+                        title=deduped[0],
+                        body=" ".join(deduped[1:]),
                     )
                 )
+        del root
         return discovered
 
 
@@ -152,7 +192,7 @@ class WindowsNotificationObserver:
         self._triage_worker = triage_worker or NotificationTriageWorker()
         self._winrt_probe = winrt_probe or _default_winrt_probe
         self._uia_toast_probe = uia_toast_probe or _default_uia_toast_probe
-        self._listener_state: ListenerState = ListenerState.ACTIVE_WINRT
+        self._listener_state: ListenerState = ListenerState.DEGRADED
         self._fallback_reason: str | None = None
 
     @property
@@ -176,7 +216,7 @@ class WindowsNotificationObserver:
             self._listener_state = ListenerState.ACTIVE_WINRT
             self._fallback_reason = None
             return self._listener_state, items
-        except (ImportError, PermissionError, OSError) as exc:
+        except Exception as exc:
             self._fallback_reason = str(exc)
             _LOGGER.info("winrt_notification_fallback_to_uia", reason=self._fallback_reason)
             try:
@@ -187,17 +227,6 @@ class WindowsNotificationObserver:
                 self._fallback_reason = f"{exc}; uia_error={uia_exc}"
                 self._listener_state = ListenerState.DEGRADED
                 _LOGGER.warning("uia_notification_observer_degraded", error=str(uia_exc))
-                return self._listener_state, []
-        except Exception as exc:
-            self._fallback_reason = str(exc)
-            _LOGGER.info("winrt_probe_error_fallback", reason=self._fallback_reason)
-            try:
-                uia_items = self._uia_toast_probe()
-                self._listener_state = ListenerState.ACTIVE_UIA_FALLBACK
-                return self._listener_state, uia_items
-            except Exception as uia_exc:
-                self._fallback_reason = f"{exc}; uia_error={uia_exc}"
-                self._listener_state = ListenerState.DEGRADED
                 return self._listener_state, []
 
     async def poll(self) -> ListenerState:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -10,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from security_policy import quarantine_untrusted_text, redact_secrets
+from security_policy import quarantine_untrusted_text, redact_secrets, sanitize_plain_text
 from shared_contracts.tool_schemas import (
     FocusOverride,
     NotificationItem,
@@ -121,6 +122,12 @@ def _normalize_summary(sender: str, title: str, body: str) -> str:
     return collapsed
 
 
+def _sanitize_app_name(raw_app_name: str) -> str:
+    cleaned = sanitize_plain_text(raw_app_name, max_chars=128)
+    cleaned = cleaned.replace("<", "_").replace(">", "_").strip()
+    return cleaned or "unknown"
+
+
 def _format_quarantined_payload(
     raw: RawNotification, *, duplicate_count: int = 1
 ) -> str:
@@ -135,7 +142,7 @@ def _format_quarantined_payload(
     if duplicate_count > 1:
         raw_text = f"[{duplicate_count}x burst] {raw_text}"
     redacted = redact_secrets(raw_text)
-    return quarantine_untrusted_text(f"notification:{raw.app_name}", redacted)
+    return quarantine_untrusted_text(f"notification:{_sanitize_app_name(raw.app_name)}", redacted)
 
 
 class NotificationTriageWorker:
@@ -155,6 +162,7 @@ class NotificationTriageWorker:
         self._vip_senders = frozenset(s.strip().lower() for s in vip_senders if s.strip())
         self._clock = clock
         self._max_history = max(10, max_history)
+        self._lock = threading.Lock()
         self._entries: list[TriagedNotification] = []
 
     @property
@@ -166,23 +174,20 @@ class NotificationTriageWorker:
         if raw.is_vip_override:
             return True
         sender_norm = raw.sender.strip().lower()
-        title_norm = raw.title.strip().lower()
-        if sender_norm and sender_norm in self._vip_senders:
-            return True
-        return bool(title_norm and title_norm in self._vip_senders)
+        return bool(sender_norm and sender_norm in self._vip_senders)
 
     def _classify_base_urgency(self, raw: RawNotification, is_vip: bool) -> NotificationUrgency:
         app_norm = raw.app_name.strip().lower()
         combined = " ".join(part for part in (raw.sender, raw.title, raw.body) if part.strip())
-
-        if app_norm in _SILENT_APPS or _SILENT_KEYWORDS_RE.search(combined):
-            return NotificationUrgency.SILENT
 
         if _CRITICAL_KEYWORDS_RE.search(combined):
             return NotificationUrgency.CRITICAL
 
         if is_vip and _VIP_EMERGENCY_RE.search(combined):
             return NotificationUrgency.CRITICAL
+
+        if app_norm in _SILENT_APPS or _SILENT_KEYWORDS_RE.search(combined):
+            return NotificationUrgency.SILENT
 
         return NotificationUrgency.DIGEST
 
@@ -206,12 +211,34 @@ class NotificationTriageWorker:
 
         return NotificationUrgency.DIGEST, True
 
+    def _evict_if_full_locked(self) -> None:
+        while len(self._entries) > self._max_history:
+            drop_idx: int | None = None
+            for idx, entry in enumerate(self._entries):
+                if entry.acknowledged:
+                    drop_idx = idx
+                    break
+            if drop_idx is None:
+                for idx, entry in enumerate(self._entries):
+                    if entry.urgency == NotificationUrgency.SILENT:
+                        drop_idx = idx
+                        break
+            if drop_idx is None:
+                for idx, entry in enumerate(self._entries):
+                    if entry.urgency != NotificationUrgency.CRITICAL:
+                        drop_idx = idx
+                        break
+            if drop_idx is None:
+                drop_idx = 0
+            self._entries.pop(drop_idx)
+
     def ingest(self, raw: RawNotification) -> NotificationItem:
         """Ingest, deduplicate, classify, Focus-Guard filter, and quarantine a notification."""
         now_mono = self._clock()
         ts_utc = raw.timestamp_utc or _utc_now_iso()
+        safe_app_name = _sanitize_app_name(raw.app_name)
         summary_norm = _normalize_summary(raw.sender, raw.title, raw.body)
-        dedup_key = (raw.app_name.strip().lower(), summary_norm)
+        dedup_key = (safe_app_name.lower(), summary_norm)
 
         is_vip = self._is_vip(raw)
         focus_state = self._focus_guard.evaluate()
@@ -223,41 +250,42 @@ class NotificationTriageWorker:
             focus_state=focus_state,
         )
 
-        # Collapse identical burst notifications inside rolling window.
-        for existing in reversed(self._entries):
-            if (
-                existing.dedup_key == dedup_key
-                and (now_mono - existing.first_seen_monotonic) <= self._dedup_window_seconds
-            ):
-                existing.duplicate_count += 1
-                existing.last_seen_monotonic = now_mono
-                existing.timestamp_utc = ts_utc
-                existing.quarantined_payload = _format_quarantined_payload(
-                    raw, duplicate_count=existing.duplicate_count
-                )
-                return existing.to_contract_item()
+        with self._lock:
+            # Collapse unacknowledged burst notifications inside rolling window.
+            for existing in reversed(self._entries):
+                if (
+                    not existing.acknowledged
+                    and existing.dedup_key == dedup_key
+                    and (now_mono - existing.first_seen_monotonic) <= self._dedup_window_seconds
+                ):
+                    existing.duplicate_count += 1
+                    existing.last_seen_monotonic = now_mono
+                    existing.timestamp_utc = ts_utc
+                    existing.quarantined_payload = _format_quarantined_payload(
+                        raw, duplicate_count=existing.duplicate_count
+                    )
+                    return existing.to_contract_item()
 
-        entry_id = raw.notification_id or f"notif_{uuid.uuid4().hex[:12]}"
-        quarantined = _format_quarantined_payload(raw, duplicate_count=1)
-        record = TriagedNotification(
-            id=entry_id,
-            app_name=raw.app_name,
-            timestamp_utc=ts_utc,
-            urgency=effective_urgency,
-            original_urgency=base_urgency,
-            quarantined_payload=quarantined,
-            dedup_key=dedup_key,
-            first_seen_monotonic=now_mono,
-            last_seen_monotonic=now_mono,
-            duplicate_count=1,
-            acknowledged=False,
-            downgraded_by_focus=downgraded,
-            is_vip=is_vip,
-        )
-        self._entries.append(record)
-        if len(self._entries) > self._max_history:
-            self._entries = self._entries[-self._max_history :]
-        return record.to_contract_item()
+            entry_id = raw.notification_id or f"notif_{uuid.uuid4().hex[:12]}"
+            quarantined = _format_quarantined_payload(raw, duplicate_count=1)
+            record = TriagedNotification(
+                id=entry_id,
+                app_name=safe_app_name,
+                timestamp_utc=ts_utc,
+                urgency=effective_urgency,
+                original_urgency=base_urgency,
+                quarantined_payload=quarantined,
+                dedup_key=dedup_key,
+                first_seen_monotonic=now_mono,
+                last_seen_monotonic=now_mono,
+                duplicate_count=1,
+                acknowledged=False,
+                downgraded_by_focus=downgraded,
+                is_vip=is_vip,
+            )
+            self._entries.append(record)
+            self._evict_if_full_locked()
+            return record.to_contract_item()
 
     def ingest_many(self, items: Iterable[RawNotification]) -> list[NotificationItem]:
         """Ingest a batch of raw OS notifications."""
@@ -273,7 +301,9 @@ class NotificationTriageWorker:
         """Return newest quarantined notifications filtered by app and urgency."""
         app_needle = app_filter.strip().lower() if app_filter else None
         selected: list[NotificationItem] = []
-        for entry in reversed(self._entries):
+        with self._lock:
+            entries_snapshot = list(reversed(self._entries))
+        for entry in entries_snapshot:
             if not include_silent and entry.urgency == NotificationUrgency.SILENT:
                 continue
             if app_needle and app_needle not in entry.app_name.lower():
@@ -285,19 +315,21 @@ class NotificationTriageWorker:
 
     def _build_triage_output(self) -> NotificationsTriageOutput:
         focus_state = self._focus_guard.evaluate()
-        pending = [
-            e
-            for e in self._entries
-            if not e.acknowledged and e.urgency != NotificationUrgency.SILENT
-        ]
-        critical_count = sum(1 for e in pending if e.urgency == NotificationUrgency.CRITICAL)
-        digest_count = sum(1 for e in pending if e.urgency == NotificationUrgency.DIGEST)
+        with self._lock:
+            pending = [
+                e
+                for e in self._entries
+                if not e.acknowledged and e.urgency != NotificationUrgency.SILENT
+            ]
+            serialized = [e.to_triage_dict() for e in reversed(pending)]
+            critical_count = sum(1 for e in pending if e.urgency == NotificationUrgency.CRITICAL)
+            digest_count = sum(1 for e in pending if e.urgency == NotificationUrgency.DIGEST)
         return NotificationsTriageOutput(
             focus_mode_active=focus_state.active,
             focus_reason=focus_state.reason,
             critical_count=critical_count,
             digest_count=digest_count,
-            items=[e.to_triage_dict() for e in reversed(pending)],
+            items=serialized,
         )
 
     def get_digest(self) -> NotificationsTriageOutput:
@@ -308,9 +340,10 @@ class NotificationTriageWorker:
         """Acknowledge buffered notification IDs so they are cleared from pending counts."""
         id_set = set(ack_ids)
         if id_set:
-            for entry in self._entries:
-                if entry.id in id_set:
-                    entry.acknowledged = True
+            with self._lock:
+                for entry in self._entries:
+                    if entry.id in id_set:
+                        entry.acknowledged = True
         return self._build_triage_output()
 
     def set_focus_override(self, focus_override: FocusOverride | str) -> NotificationsTriageOutput:

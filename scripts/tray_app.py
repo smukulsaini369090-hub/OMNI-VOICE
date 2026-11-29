@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import ipaddress
 import os
+import secrets
+import ssl
 import subprocess
 import sys
 import threading
@@ -160,8 +163,22 @@ class TrayHubClient:
     ) -> None:
         self._hub_url = hub_url.rstrip("/")
         self._bearer_token = bearer_token
-        verify: bool | str = str(ca_cert_path) if ca_cert_path and ca_cert_path.is_file() else True
-        self._client = httpx.Client(timeout=timeout_s, verify=verify)
+        resolved_ca = ca_cert_path
+        if resolved_ca is None:
+            env_ca = os.environ.get("OMNI_CA_CERT_PATH", "").strip()
+            if env_ca:
+                resolved_ca = Path(env_ca)
+        if resolved_ca is not None:
+            if not resolved_ca.is_file():
+                raise FileNotFoundError(f"Configured CA certificate not found: {resolved_ca}")
+            verify_arg: bool | ssl.SSLContext = ssl.create_default_context(
+                cafile=str(resolved_ca)
+            )
+            self._verify_arg: bool | str = str(resolved_ca)
+        else:
+            verify_arg = True
+            self._verify_arg = True
+        self._client = httpx.Client(timeout=timeout_s, verify=verify_arg)
 
     def fetch_health(self) -> dict[str, Any] | None:
         """Fetch /health JSON or return None if Hub is unreachable."""
@@ -253,16 +270,26 @@ class OmniTrayApplication:
         """Toggle forced Offline Ollama stack vs Cloud Gemini Live."""
         self._client.send_control("set_local_only", value=not self._snapshot.local_only)
 
+    def _shutdown_child_hub(self) -> None:
+        """Request graceful Core Hub shutdown and terminate orphaned child process if needed."""
+        self._client.request_shutdown()
+        if self._child_process is None:
+            return
+        if self._child_process.poll() is None:
+            with contextlib.suppress(Exception):
+                self._child_process.wait(timeout=4.0)
+        if self._child_process.poll() is None:
+            with contextlib.suppress(Exception):
+                self._child_process.terminate()
+                self._child_process.wait(timeout=2.0)
+        if self._child_process.poll() is None:
+            with contextlib.suppress(Exception):
+                self._child_process.kill()
+
     def clean_shutdown(self) -> None:
         """Trigger graceful Core Hub shutdown and close the tray icon cleanly."""
         self._stop_event.set()
-        self._client.request_shutdown()
-        if self._child_process is not None and self._child_process.poll() is None:
-            with contextlib.suppress(Exception):
-                self._child_process.wait(timeout=4.0)
-            if self._child_process.poll() is None:
-                with contextlib.suppress(Exception):
-                    self._child_process.terminate()
+        self._shutdown_child_hub()
         if self._icon is not None:
             with contextlib.suppress(Exception):
                 self._icon.stop()
@@ -338,6 +365,7 @@ class OmniTrayApplication:
             icon.run()
         finally:
             self._stop_event.set()
+            self._shutdown_child_hub()
             self._client.close()
 
 
@@ -357,6 +385,30 @@ def _acquire_single_instance_lock() -> Any:
     return handle
 
 
+def _resolve_connect_host(bind_host: str) -> str:
+    """Resolve wildcard bind addresses to concrete local client loopback destinations."""
+    stripped = bind_host.strip().strip("[]")
+    if not stripped:
+        return "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(stripped)
+        if addr.is_unspecified:
+            return "::1" if addr.version == 6 else "127.0.0.1"
+    except ValueError:
+        pass
+    return bind_host
+
+
+def _resolve_or_generate_launch_token(cli_token: str, *, launch_hub: bool) -> str:
+    """Resolve configured bearer token or mint CSPRNG ephemeral token for managed launches."""
+    configured = (cli_token or os.environ.get("OMNI_MCP_BEARER_TOKEN", "")).strip()
+    if configured:
+        return configured
+    if launch_hub:
+        return secrets.token_urlsafe(32)
+    return ""
+
+
 def _spawn_hidden_hub(
     *,
     repo_root: Path,
@@ -364,6 +416,7 @@ def _spawn_hidden_hub(
     port: int,
     no_audio: bool,
     enable_tls: bool,
+    bearer_token: str = "",
 ) -> subprocess.Popen[bytes]:
     py_exe = repo_root / ".venv" / "Scripts" / "python.exe"
     if not py_exe.is_file():
@@ -382,6 +435,8 @@ def _spawn_hidden_hub(
         )
     ]
     env["PYTHONPATH"] = os.pathsep.join(members)
+    if bearer_token:
+        env["OMNI_MCP_BEARER_TOKEN"] = bearer_token
     env["OMNI_AUTO_REGISTER_HOST_SPOKE"] = "true"
     if not no_audio:
         env.setdefault("OMNI_ENABLE_DESKTOP_AUDIO", "true")
@@ -399,6 +454,7 @@ def _spawn_hidden_hub(
         "uvicorn",
         "core_hub.app:create_app",
         "--factory",
+        "--no-proxy-headers",
         "--host",
         bind_host,
         "--port",
@@ -412,7 +468,14 @@ def _spawn_hidden_hub(
     if enable_tls and cert_file.is_file() and key_file.is_file():
         cmd.extend(["--ssl-certfile", str(cert_file), "--ssl-keyfile", str(key_file)])
 
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    creation_flags = (
+        (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        if sys.platform == "win32"
+        else 0
+    )
     return subprocess.Popen(  # noqa: S603
         cmd,
         cwd=str(repo_root),
@@ -441,17 +504,16 @@ def main(argv: list[str] | None = None) -> int:
     if env_file.is_file():
         load_dotenv(env_file, override=False)
 
-    token = (args.bearer_token or os.environ.get("OMNI_MCP_BEARER_TOKEN", "")).strip()
+    token = _resolve_or_generate_launch_token(args.bearer_token, launch_hub=bool(args.launch_hub))
     scheme = "https" if args.enable_tls else "http"
-    connect_host = (
-        "127.0.0.1" if args.bind_host in {"::", "0.0.0.0"} else args.bind_host  # noqa: S104
-    )
+    connect_host = _resolve_connect_host(args.bind_host)
     hub_url = (args.hub_url or f"{scheme}://{connect_host}:{args.port}").rstrip("/")
     default_ca = repo_root / "certs" / "ca.crt"
+    env_ca = os.environ.get("OMNI_CA_CERT_PATH", "").strip()
     ca_path = (
         Path(args.ca_cert)
         if args.ca_cert
-        else (default_ca if default_ca.is_file() else None)
+        else (Path(env_ca) if env_ca else (default_ca if default_ca.is_file() else None))
     )
 
     lock = _acquire_single_instance_lock()
@@ -467,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             no_audio=args.no_audio,
             enable_tls=args.enable_tls,
+            bearer_token=token,
         )
         time.sleep(0.6)
 

@@ -6,6 +6,7 @@ import asyncio
 import re
 import shutil
 import sys
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,16 +55,31 @@ ClipboardWriter = Callable[[str | None], None]
 
 
 async def _exec_cmd(
-    cmd: list[str], *, stdin_bytes: bytes | None = None, timeout_s: float = 3.0
+    cmd: list[str],
+    *,
+    stdin_bytes: bytes | None = None,
+    timeout_s: float = 3.0,
+    discard_output: bool = False,
 ) -> tuple[int, str]:
+    out_target = asyncio.subprocess.DEVNULL if discard_output else asyncio.subprocess.PIPE
+    err_target = asyncio.subprocess.DEVNULL if discard_output else asyncio.subprocess.PIPE
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stdout=out_target,
+        stderr=err_target,
     )
-    out_b, _ = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
-    return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace").strip()
+    try:
+        out_b, _ = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_s)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise LinuxToolError(
+            ToolErrorCode.TIMEOUT,
+            f"Linux command timed out: {cmd[0]}",
+            retryable=True,
+        ) from exc
+    return int(proc.returncode or 0), (out_b or b"").decode("utf-8", errors="replace").strip()
 
 
 def _read_sysfs_backlight(display_index: int) -> int | None:
@@ -332,7 +348,12 @@ class LinuxSystemController:
             if (
                 target == VolumeBrightnessTarget.BRIGHTNESS
                 and bright_pct is None
-                and mode in (VolumeBrightnessMode.SET, VolumeBrightnessMode.DELTA)
+                and mode
+                in (
+                    VolumeBrightnessMode.GET,
+                    VolumeBrightnessMode.SET,
+                    VolumeBrightnessMode.DELTA,
+                )
             ):
                 raise LinuxToolError(
                     ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
@@ -374,15 +395,23 @@ class LinuxSystemController:
         if session == DisplaySessionType.WAYLAND:
             wl_copy = shutil.which("wl-copy")
             if wl_copy:
-                await _exec_cmd([wl_copy], stdin_bytes=payload)
+                await _exec_cmd([wl_copy], stdin_bytes=payload, discard_output=True)
                 return
         xclip = shutil.which("xclip")
         if xclip:
-            await _exec_cmd([xclip, "-i", "-selection", "clipboard"], stdin_bytes=payload)
+            await _exec_cmd(
+                [xclip, "-i", "-selection", "clipboard"],
+                stdin_bytes=payload,
+                discard_output=True,
+            )
             return
         xsel = shutil.which("xsel")
         if xsel:
-            await _exec_cmd([xsel, "--clipboard", "--input"], stdin_bytes=payload)
+            await _exec_cmd(
+                [xsel, "--clipboard", "--input"],
+                stdin_bytes=payload,
+                discard_output=True,
+            )
             return
         raise LinuxToolError(
             ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
@@ -462,42 +491,46 @@ class LinuxSystemController:
             needle = params.query.strip().lower()
             matches: list[FileMatch] = []
             stack: list[Path] = [scope_root]
-            while stack and len(matches) < params.max_results:
+            deadline = time.monotonic() + 3.5
+            while stack and len(matches) < params.max_results and time.monotonic() < deadline:
                 current_dir = stack.pop()
                 try:
                     entries = sorted(current_dir.iterdir(), key=lambda p: p.name.lower())
                 except OSError:
                     continue
                 for entry in entries:
-                    if len(matches) >= params.max_results:
+                    if len(matches) >= params.max_results or time.monotonic() >= deadline:
                         break
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir():
-                        if entry.name.lower() in _SKIP_SEARCH_DIRS:
+                    try:
+                        if entry.is_symlink():
                             continue
-                        if self._path_guard.is_safe_match(params.scope, entry):
-                            stack.append(entry)
-                        continue
-                    if not entry.is_file() or not self._path_guard.is_safe_match(
-                        params.scope, entry
-                    ):
-                        continue
-                    rel_str = entry.relative_to(scope_root).as_posix()
-                    if needle in entry.name.lower() or needle in rel_str.lower():
-                        stat = entry.stat()
-                        mod_iso = (
-                            datetime.fromtimestamp(stat.st_mtime, tz=UTC)
-                            .isoformat()
-                            .replace("+00:00", "Z")
-                        )
-                        matches.append(
-                            FileMatch(
-                                relative_path=rel_str,
-                                size_bytes=max(0, int(stat.st_size)),
-                                modified_utc=mod_iso,
+                        if entry.is_dir():
+                            if entry.name.lower() in _SKIP_SEARCH_DIRS:
+                                continue
+                            if self._path_guard.is_safe_match(params.scope, entry):
+                                stack.append(entry)
+                            continue
+                        if not entry.is_file() or not self._path_guard.is_safe_match(
+                            params.scope, entry
+                        ):
+                            continue
+                        rel_str = entry.relative_to(scope_root).as_posix()
+                        if needle in entry.name.lower() or needle in rel_str.lower():
+                            stat = entry.stat()
+                            mod_iso = (
+                                datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+                                .isoformat()
+                                .replace("+00:00", "Z")
                             )
-                        )
+                            matches.append(
+                                FileMatch(
+                                    relative_path=rel_str,
+                                    size_bytes=max(0, int(stat.st_size)),
+                                    modified_utc=mod_iso,
+                                )
+                            )
+                    except OSError:
+                        continue
             return matches
 
         matches = await asyncio.to_thread(_scan)
@@ -575,7 +608,16 @@ class LinuxSystemController:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            try:
+                raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            except TimeoutError as exc:
+                proc.kill()
+                await proc.wait()
+                raise LinuxToolError(
+                    ToolErrorCode.TIMEOUT,
+                    "Gateway ping timed out",
+                    retryable=True,
+                ) from exc
             exit_code = int(proc.returncode or 0)
             stdout_text = raw_out.decode("utf-8", errors="replace").strip()
         else:

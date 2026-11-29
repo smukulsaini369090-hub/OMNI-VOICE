@@ -97,6 +97,7 @@ class _KeyEntry:
     failure_count: int = 0
     cooldown_step: int = 0
     cooldown_until: float = 0.0
+    needs_recovery_probe: bool = False
     last_error: str | None = None
 
 
@@ -182,6 +183,16 @@ async def default_sdk_key_probe(api_key: str) -> KeyProbeOutcome:
         return KeyProbeOutcome(ok=True, status_code=200, message="OK")
     except Exception as exc:  # noqa: BLE001 - network & SDK raise heterogeneous errors
         return _classify_exception(exc)
+    finally:
+        aio_obj = getattr(client, "aio", None)
+        aclose_fn = getattr(aio_obj, "aclose", None) if aio_obj is not None else None
+        try:
+            if callable(aclose_fn):
+                await aclose_fn()
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def _is_permanent_failure(status_code: int | None, error_code: str, message: str) -> bool:
@@ -245,9 +256,21 @@ class ApiKeyManager:
 
     def _refresh_expired_locked(self, now: float) -> None:
         for entry in self._entries:
-            if entry.state == KeyHealthState.COOLDOWN and now >= entry.cooldown_until:
+            if (
+                entry.state == KeyHealthState.COOLDOWN
+                and not entry.needs_recovery_probe
+                and now >= entry.cooldown_until
+            ):
                 entry.state = KeyHealthState.HEALTHY
                 entry.last_error = None
+
+    def advance_active_key(self) -> str | None:
+        """Rotate to next healthy key without penalizing the current key (e.g. model 404)."""
+        with self._lock:
+            if len(self._entries) <= 1:
+                return self.get_active_key()
+            self._active_index = (self._active_index + 1) % len(self._entries)
+            return self.get_active_key()
 
     def has_any_keys(self) -> bool:
         """Return True if at least one candidate key was loaded (any health state)."""
@@ -294,11 +317,13 @@ class ApiKeyManager:
                     entry.state = KeyHealthState.HEALTHY
                     entry.cooldown_step = 0
                     entry.cooldown_until = 0.0
+                    entry.needs_recovery_probe = False
                     entry.last_error = None
                 elif outcome.permanent or _is_permanent_failure(
                     outcome.status_code, outcome.error_code, outcome.message
                 ):
                     entry.state = KeyHealthState.DISABLED
+                    entry.needs_recovery_probe = False
                     entry.failure_count += 1
                     entry.last_error = outcome.error_code or outcome.message or "DISABLED"
                 else:
@@ -311,6 +336,7 @@ class ApiKeyManager:
                         entry.cooldown_step + 1, len(self._cooldown_schedule_s) - 1
                     )
                     entry.cooldown_until = now + delay
+                    entry.needs_recovery_probe = True
                     entry.last_error = outcome.error_code or outcome.message or "COOLDOWN"
 
                 _LOGGER.info(
@@ -335,6 +361,7 @@ class ApiKeyManager:
                     entry.state = KeyHealthState.HEALTHY
                     entry.cooldown_step = 0
                     entry.cooldown_until = 0.0
+                    entry.needs_recovery_probe = False
                     entry.last_error = None
                     break
 
@@ -373,11 +400,13 @@ class ApiKeyManager:
                 is_perm = permanent or _is_permanent_failure(status_code, error_code, message)
                 if is_perm:
                     target.state = KeyHealthState.DISABLED
+                    target.needs_recovery_probe = False
                     target.last_error = error_code or message or "API_KEY_INVALID"
                 else:
                     step_idx = min(target.cooldown_step, len(self._cooldown_schedule_s) - 1)
                     applied_cooldown = self._cooldown_schedule_s[step_idx]
                     target.state = KeyHealthState.COOLDOWN
+                    target.needs_recovery_probe = True
                     target.cooldown_until = now + applied_cooldown
                     target.cooldown_step = min(
                         target.cooldown_step + 1, len(self._cooldown_schedule_s) - 1
@@ -417,7 +446,8 @@ class ApiKeyManager:
             candidates = [
                 entry
                 for entry in self._entries
-                if entry.state == KeyHealthState.COOLDOWN and now >= entry.cooldown_until
+                if (entry.state == KeyHealthState.COOLDOWN or entry.needs_recovery_probe)
+                and now >= entry.cooldown_until
             ]
         if not candidates:
             return self.has_healthy_key()
@@ -430,13 +460,19 @@ class ApiKeyManager:
                 if outcome.ok:
                     entry.state = KeyHealthState.HEALTHY
                     entry.cooldown_until = 0.0
+                    entry.needs_recovery_probe = False
                     entry.last_error = None
                     any_recovered = True
-                elif outcome.permanent:
+                elif outcome.permanent or _is_permanent_failure(
+                    outcome.status_code, outcome.error_code, outcome.message
+                ):
                     entry.state = KeyHealthState.DISABLED
+                    entry.needs_recovery_probe = False
                     entry.last_error = outcome.error_code or outcome.message or "DISABLED"
                 else:
                     step_idx = min(entry.cooldown_step, len(self._cooldown_schedule_s) - 1)
+                    entry.state = KeyHealthState.COOLDOWN
+                    entry.needs_recovery_probe = True
                     entry.cooldown_until = now + self._cooldown_schedule_s[step_idx]
                     entry.cooldown_step = min(
                         entry.cooldown_step + 1, len(self._cooldown_schedule_s) - 1
@@ -451,9 +487,17 @@ class ApiKeyManager:
         probe: bool = True,
     ) -> list[KeyHealthSnapshot]:
         """Hot-reload candidate keys from .env/environ cleanly and re-probe."""
+        from dotenv import dotenv_values
+
         from core_hub.config import load_clean_env
 
         target_env = dotenv_path or self._dotenv_path
+        if target_env is not None and target_env.is_file():
+            file_vals = dotenv_values(target_env)
+            if not (file_vals.get("GEMINI_API_KEYS") or "").strip():
+                os.environ.pop("GEMINI_API_KEYS", None)
+            if not (file_vals.get("GEMINI_API_KEY") or "").strip():
+                os.environ.pop("GEMINI_API_KEY", None)
         load_clean_env(target_env, override=True)
         self._load_entries(collect_candidate_keys())
         if probe:

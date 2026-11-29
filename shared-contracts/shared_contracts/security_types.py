@@ -139,7 +139,7 @@ class PolicyEvaluationRequest(StrictBaseModel):
     foreground_process: str | None = Field(alias="foregroundProcess", default=None)
     foreground_window_title: str | None = Field(alias="foregroundWindowTitle", default=None)
     resolved_target_label: str | None = Field(alias="resolvedTargetLabel", default=None)
-    target_app_allowlisted: bool = Field(alias="targetAppAllowlisted", default=True)
+    target_app_allowlisted: bool = Field(alias="targetAppAllowlisted", default=False)
     target_may_have_unsaved_state: bool = Field(
         alias="targetMayHaveUnsavedState", default=False
     )

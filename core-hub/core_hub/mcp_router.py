@@ -80,6 +80,18 @@ def _error_envelope(
     )
 
 
+_QUARANTINED_TOOLS: frozenset[str] = frozenset(
+    {
+        "ui.inspect",
+        "clipboard.manage",
+        "notifications.read",
+        "notifications.triage",
+        "news.briefing",
+        "shell.safe_run",
+    }
+)
+
+
 def _extract_envelope_from_mcp_result(
     result: mcp_types.CallToolResult,
     *,
@@ -91,30 +103,30 @@ def _extract_envelope_from_mcp_result(
     default_sched = spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
     default_tier = spec.security_tier if spec else SecurityTier.TIER_1
 
-    candidate: Any = None
+    structured_candidate: Any = None
     if result.structured_content is not None:
         sc = result.structured_content
-        candidate = sc.get("toolResult", sc) if isinstance(sc, dict) else sc
+        structured_candidate = sc.get("toolResult", sc) if isinstance(sc, dict) else sc
+        if isinstance(structured_candidate, dict):
+            try:
+                return ToolResultEnvelope.model_validate(structured_candidate)
+            except ValidationError as exc:
+                _LOGGER.debug("mcp_router.structured_envelope_fallback", error=str(exc))
 
-    if candidate is None:
-        for item in result.content:
-            if isinstance(item, mcp_types.TextContent):
+    for item in result.content:
+        if isinstance(item, mcp_types.TextContent):
+            try:
+                parsed = json.loads(item.text)
+            except json.JSONDecodeError:
+                continue
+            text_candidate = (
+                parsed.get("toolResult", parsed) if isinstance(parsed, dict) else parsed
+            )
+            if isinstance(text_candidate, dict):
                 try:
-                    parsed = json.loads(item.text)
-                    candidate = (
-                        parsed.get("toolResult", parsed)
-                        if isinstance(parsed, dict)
-                        else parsed
-                    )
-                    break
-                except json.JSONDecodeError:
-                    continue
-
-    if isinstance(candidate, dict):
-        try:
-            return ToolResultEnvelope.model_validate(candidate)
-        except ValidationError as exc:
-            _LOGGER.debug("mcp_router.envelope_validation_fallback", error=str(exc))
+                    return ToolResultEnvelope.model_validate(text_candidate)
+                except ValidationError as exc:
+                    _LOGGER.debug("mcp_router.text_envelope_fallback", error=str(exc))
 
     if result.is_error:
         text_msg = "; ".join(
@@ -131,7 +143,7 @@ def _extract_envelope_from_mcp_result(
             security_tier=default_tier,
         )
 
-    data_payload = candidate if isinstance(candidate, dict) else {}
+    data_payload = structured_candidate if isinstance(structured_candidate, dict) else {}
     return ToolResultEnvelope(
         ok=True,
         tool_name=tool_name,
@@ -139,7 +151,7 @@ def _extract_envelope_from_mcp_result(
         security_tier=default_tier,
         scheduling=default_sched,
         latency_ms=latency_ms,
-        quarantined=False,
+        quarantined=tool_name in _QUARANTINED_TOOLS,
         data=data_payload,
     )
 
@@ -240,14 +252,17 @@ class _ManagedMcpClientSessionBase:
         ready: asyncio.Event,
         stop: asyncio.Event,
     ) -> None:
-        async with (
-            self._stream_factory() as (read_stream, write_stream),
-            mcp.ClientSession(read_stream, write_stream) as session,
-        ):
-            await session.initialize()
-            self._session = session
-            ready.set()
-            await stop.wait()
+        try:
+            async with (
+                self._stream_factory() as (read_stream, write_stream),
+                mcp.ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                self._session = session
+                ready.set()
+                await stop.wait()
+        finally:
+            self._session = None
 
     async def connect(self) -> None:
         """Start the transport owner task and initialize the MCP ClientSession."""
@@ -272,7 +287,20 @@ class _ManagedMcpClientSessionBase:
                     ready.set()
 
             self._runner_task = asyncio.create_task(_owner())
-            await ready.wait()
+            try:
+                await ready.wait()
+            except BaseException:
+                stop.set()
+                task = self._runner_task
+                self._runner_task = None
+                self._session = None
+                self._stop_event = None
+                self._ready_event = None
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(task, timeout=2.0)
+                raise
             if self._startup_error is not None:
                 task = self._runner_task
                 self._runner_task = None
@@ -328,9 +356,18 @@ class _ManagedMcpClientSessionBase:
         async with self._connect_lock:
             if self._stop_event is not None:
                 self._stop_event.set()
-            if self._runner_task is not None:
-                with contextlib.suppress(BaseException):
-                    await self._runner_task
+            task = self._runner_task
+            if task is not None:
+                if not task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+                    except (TimeoutError, BaseException):
+                        task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await asyncio.wait_for(task, timeout=2.0)
+                else:
+                    with contextlib.suppress(BaseException):
+                        await task
             self._runner_task = None
             self._session = None
             self._ready_event = None
@@ -476,7 +513,7 @@ class McpRouter:
         self._max_idempotent_retries = max(0, max_idempotent_retries)
         self._retry_base_delay_s = max(0.001, retry_base_delay_s)
         self._in_flight_tasks: dict[str, asyncio.Task[ToolResultEnvelope]] = {}
-        self._cancelled_call_ids: set[str] = set()
+        self._cancelled_call_ids: dict[str, None] = {}
 
     def register_spoke(self, platform: OsPlatform, transport: McpSpokeTransport) -> None:
         """Register or replace an MCP spoke transport for a target platform."""
@@ -510,7 +547,9 @@ class McpRouter:
 
     def cancel_tool_call(self, call_id: str) -> bool:
         """Abort an in-flight tool call immediately upon cancellation signal."""
-        self._cancelled_call_ids.add(call_id)
+        self._cancelled_call_ids[call_id] = None
+        while len(self._cancelled_call_ids) > 1024:
+            self._cancelled_call_ids.pop(next(iter(self._cancelled_call_ids)))
         task = self._in_flight_tasks.get(call_id)
         if task is not None and not task.done():
             task.cancel()
@@ -588,7 +627,16 @@ class McpRouter:
             delay_s = self._retry_base_delay_s * float(2**attempt)
             await asyncio.sleep(delay_s)
 
-        assert last_result is not None
+        if last_result is None:
+            return _error_envelope(
+                tool_name=tool_name,
+                platform=platform,
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message="Tool dispatch exited without result",
+                retryable=False,
+                scheduling=scheduling,
+                security_tier=security_tier,
+            )
         return last_result
 
     async def dispatch(
@@ -657,5 +705,12 @@ class McpRouter:
             with contextlib.suppress(BaseException):
                 await task
         self._in_flight_tasks.clear()
-        for spoke in self._spokes.values():
-            await spoke.close()
+        for platform, spoke in list(self._spokes.items()):
+            try:
+                await spoke.close()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "mcp_router.spoke_close_failed",
+                    platform=platform.value,
+                    error=str(exc),
+                )

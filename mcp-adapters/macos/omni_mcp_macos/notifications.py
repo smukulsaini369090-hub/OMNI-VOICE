@@ -6,10 +6,12 @@ import asyncio
 import importlib
 import json
 import os
+import plistlib
 import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import structlog
 from shared_contracts.tool_schemas import (
@@ -89,6 +91,50 @@ def _probe_nc_banners_ax() -> list[RawNotification]:
     return discovered
 
 
+def _collect_plist_strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        cleaned = node.strip()
+        if cleaned and not cleaned.startswith("com.") and len(out) < 12:
+            out.append(cleaned)
+    elif isinstance(node, dict):
+        for key in ("titl", "subt", "body", "title", "subtitle", "message"):
+            val = node.get(key)
+            if isinstance(val, str) and val.strip():
+                out.append(val.strip())
+        for k, v in node.items():
+            if k not in {"titl", "subt", "body", "title", "subtitle", "message"}:
+                _collect_plist_strings(v, out)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_plist_strings(item, out)
+
+
+def _decode_nc_blob(raw_blob: Any) -> tuple[str, str]:
+    """Decode Apple Notification Center SQLite binary plist (`bplist00`) or text cleanly."""
+    if isinstance(raw_blob, bytes):
+        if raw_blob.startswith(b"bplist"):
+            try:
+                parsed = plistlib.loads(raw_blob)
+                if isinstance(parsed, dict):
+                    req = parsed.get("req")
+                    if isinstance(req, dict):
+                        title = str(req.get("titl") or req.get("title") or "").strip()
+                        body = str(req.get("body") or req.get("subt") or "").strip()
+                        if title or body:
+                            return title, body
+                    found: list[str] = []
+                    _collect_plist_strings(parsed, found)
+                    deduped = list(dict.fromkeys(found))
+                    if deduped:
+                        return deduped[0], " ".join(deduped[1:])
+            except Exception as exc:
+                _LOGGER.debug("macos_bplist_decode_failed", error=str(exc))
+        text = raw_blob.decode("utf-8", errors="ignore").strip()[:256]
+        return "", text
+    text = str(raw_blob or "").strip()[:256]
+    return "", text
+
+
 def _default_macos_notification_probe() -> tuple[ListenerState, list[RawNotification], str | None]:
     if sys.platform != "darwin":
         return (
@@ -110,14 +156,14 @@ def _default_macos_notification_probe() -> tuple[ListenerState, list[RawNotifica
                 items: list[RawNotification] = []
                 for app_id, raw_blob in cur.fetchall():
                     app_name = str(app_id or "macOS")
-                    body_txt = (
-                        raw_blob.decode("utf-8", errors="ignore")[:256]
-                        if isinstance(raw_blob, bytes)
-                        else str(raw_blob or "")
-                    )
-                    if body_txt.strip():
+                    parsed_title, parsed_body = _decode_nc_blob(raw_blob)
+                    if parsed_title or parsed_body:
                         items.append(
-                            RawNotification(app_name=app_name, title=app_name, body=body_txt)
+                            RawNotification(
+                                app_name=app_name,
+                                title=parsed_title or app_name,
+                                body=parsed_body,
+                            )
                         )
                 return ListenerState.ACTIVE_NATIVE, items, None
             finally:

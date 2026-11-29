@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from audio_pipeline.wire_spec import OUTPUT_SAMPLE_RATE
+from audio_pipeline.wire_spec import OUTPUT_FRAME_BYTES, OUTPUT_SAMPLE_RATE, PcmValidationError
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,14 +24,25 @@ class RingBufferPCM:
         self,
         capacity_bytes: int = 24000 * 2 * 4,
         sample_rate: int = OUTPUT_SAMPLE_RATE,
+        *,
+        pre_roll_bytes: int = 0,
+        pre_roll_timeout_ms: float = 60.0,
     ) -> None:
         if capacity_bytes <= 0:
             raise ValueError(f"capacity_bytes must be positive, got {capacity_bytes}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        if pre_roll_bytes < 0 or pre_roll_bytes > capacity_bytes:
+            raise ValueError(
+                f"pre_roll_bytes must be in [0, {capacity_bytes}], got {pre_roll_bytes}"
+            )
 
         self._capacity: int = capacity_bytes
         self._sample_rate: int = sample_rate
+        self._pre_roll_bytes: int = int(pre_roll_bytes)
+        self._pre_roll_timeout_s: float = max(0.01, float(pre_roll_timeout_ms) / 1000.0)
+        self._pre_roll_active: bool = self._pre_roll_bytes > 0
+        self._first_write_mono: float | None = None
         self._buf: bytearray = bytearray(capacity_bytes)
         self._zeros: bytes = bytes(capacity_bytes)
         self._head: int = 0
@@ -71,11 +82,19 @@ class RingBufferPCM:
             raise TypeError(f"Expected bytes payload, got {type(data).__name__}")
         if not data:
             return 0
+        if len(data) % 2 != 0:
+            raise PcmValidationError(
+                f"PCM ring write must be 2-byte aligned, got {len(data)} bytes"
+            )
 
         mv = memoryview(data)
         with self._lock:
+            if self._size == 0 and self._pre_roll_bytes > 0:
+                self._pre_roll_active = True
+                self._first_write_mono = time.monotonic()
             free = self._capacity - self._size
             to_write = min(len(mv), free)
+            to_write -= to_write % 2
             if to_write == 0:
                 return 0
 
@@ -87,9 +106,11 @@ class RingBufferPCM:
 
             self._tail = (self._tail + to_write) % self._capacity
             self._size += to_write
+            if self._pre_roll_active and self._size >= self._pre_roll_bytes:
+                self._pre_roll_active = False
             return to_write
 
-    def read(self, nbytes: int) -> bytes:
+    def read(self, nbytes: int = OUTPUT_FRAME_BYTES) -> bytes:
         """Read up to nbytes from the ring buffer without blocking."""
         if nbytes < 0:
             raise ValueError(f"nbytes must be non-negative, got {nbytes}")
@@ -97,6 +118,17 @@ class RingBufferPCM:
             return b""
 
         with self._lock:
+            if self._size == 0:
+                return b""
+            if self._pre_roll_active:
+                timed_out = (
+                    self._first_write_mono is not None
+                    and (time.monotonic() - self._first_write_mono) >= self._pre_roll_timeout_s
+                )
+                if self._size < self._pre_roll_bytes and not timed_out:
+                    return b""
+                self._pre_roll_active = False
+
             to_read = min(nbytes, self._size)
             if to_read == 0:
                 return b""
@@ -112,6 +144,9 @@ class RingBufferPCM:
 
             self._head = (self._head + to_read) % self._capacity
             self._size -= to_read
+            if self._size == 0 and self._pre_roll_bytes > 0:
+                self._pre_roll_active = True
+                self._first_write_mono = None
             return out
 
     def flush(self) -> FlushResult:
@@ -122,6 +157,8 @@ class RingBufferPCM:
             self._head = 0
             self._tail = 0
             self._size = 0
+            self._pre_roll_active = self._pre_roll_bytes > 0
+            self._first_write_mono = None
             if flushed > 0:
                 self._buf[:] = self._zeros
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

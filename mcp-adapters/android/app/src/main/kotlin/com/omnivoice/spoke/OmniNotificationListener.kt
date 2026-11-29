@@ -325,7 +325,7 @@ class OmniNotificationListener : NotificationListenerService() {
     }
 
     private fun buildNotificationId(sbn: StatusBarNotification): String {
-        return "${sbn.packageName}:${sbn.id}:${sbn.postTime}"
+        return sbn.key?.takeIf { it.isNotBlank() } ?: "${sbn.packageName}:${sbn.id}"
     }
 
     private fun classifyUrgency(notification: Notification): NotificationUrgency {

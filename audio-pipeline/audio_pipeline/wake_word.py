@@ -124,6 +124,8 @@ class OpenWakeWordOnnxBackend:
         self._last_error: str | None = None
         self._pcm_chunk_buffer = bytearray()
         self._last_scores: dict[str, float] = {p: 0.0 for p in self._wake_phrases}
+        self._degraded: bool = False
+        self._consecutive_errors: int = 0
 
         resolved_paths = [Path(p) for p in (model_paths or ()) if Path(p).is_file()]
         if not resolved_paths:
@@ -146,11 +148,22 @@ class OpenWakeWordOnnxBackend:
             else (model_dir / "embedding_model.onnx")
         )
 
-        model_kwargs: dict[str, Any] = {}
-        if mel_candidate.is_file():
-            model_kwargs["melspec_model_path"] = str(mel_candidate)
-        if emb_candidate.is_file():
-            model_kwargs["embedding_model_path"] = str(emb_candidate)
+        # Prevent openwakeword from attempting runtime network/external model resolution offline.
+        if not (mel_candidate.is_file() and emb_candidate.is_file()):
+            self._last_error = (
+                "Local openWakeWord preprocessor ONNX models missing in model directory; "
+                "using local fallback"
+            )
+            logger.warning(
+                "wake_word.preprocessors_missing",
+                model_dir=str(model_dir),
+            )
+            return
+
+        model_kwargs: dict[str, Any] = {
+            "melspec_model_path": str(mel_candidate),
+            "embedding_model_path": str(emb_candidate),
+        }
 
         try:
             oww_module = importlib.import_module("openwakeword.model")
@@ -169,7 +182,7 @@ class OpenWakeWordOnnxBackend:
     @property
     def available(self) -> bool:
         """Return True only when openWakeWord ONNX is loaded locally."""
-        return self._model is not None
+        return self._model is not None and not self._degraded
 
     @property
     def last_error(self) -> str | None:
@@ -177,15 +190,18 @@ class OpenWakeWordOnnxBackend:
         return self._last_error
 
     def reset(self) -> None:
-        """Reset buffered PCM frames and internal openWakeWord feature state."""
+        """Reset buffered PCM frames, cached wake scores, and openWakeWord state."""
         self._pcm_chunk_buffer.clear()
+        self._last_scores = {p: 0.0 for p in self._wake_phrases}
         if self._model is not None and hasattr(self._model, "reset"):
             self._model.reset()
+        if self._model is not None and self._consecutive_errors < 3:
+            self._degraded = False
 
     def score(self, pcm_window: bytes) -> dict[str, float]:
         """Predict local wake-word confidences without any network communication."""
         validate_pcm_bytes(pcm_window, allow_empty=False)
-        if self._model is None:
+        if self._model is None or self._degraded:
             return self._fallback.score(pcm_window)
 
         self._pcm_chunk_buffer.extend(pcm_window)
@@ -205,11 +221,17 @@ class OpenWakeWordOnnxBackend:
                     for label, val in prediction.items()
                 }
             self._last_scores = latest
+            self._consecutive_errors = 0
             return dict(latest)
         except Exception as exc:
             self._last_error = f"openWakeWord inference failed: {exc}"
+            self._consecutive_errors += 1
+            self._degraded = True
+            self._pcm_chunk_buffer.clear()
+            self._last_scores = {p: 0.0 for p in self._wake_phrases}
             logger.warning("wake_word.openwakeword_predict_failed", error=str(exc))
-            self._model = None
+            if self._consecutive_errors >= 3:
+                self._model = None
             return self._fallback.score(pcm_window)
 
 

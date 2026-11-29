@@ -24,7 +24,11 @@ from shared_contracts.mcp_types import (
     ToolErrorCode,
     ToolResultEnvelope,
 )
-from shared_contracts.parity import CONTRACT_VERSION, MCP_PROTOCOL_VERSION
+from shared_contracts.parity import (
+    CONTRACT_VERSION,
+    MCP_PROTOCOL_VERSION,
+    inline_schema_defs,
+)
 from shared_contracts.security_types import OsPlatform
 from shared_contracts.tool_schemas import (
     TOOL_REGISTRY,
@@ -82,24 +86,7 @@ def configure_stderr_logging() -> None:
     )
 
 
-def _dereference_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    defs = schema.get("$defs", {})
-
-    def _resolve(node: Any) -> Any:
-        if isinstance(node, dict):
-            if "$ref" in node and len(node) == 1:
-                ref_name = str(node["$ref"]).rsplit("/", 1)[-1]
-                return _resolve(dict(defs.get(ref_name, {})))
-            return {k: _resolve(v) for k, v in node.items() if k != "$defs"}
-        if isinstance(node, list):
-            return [_resolve(item) for item in node]
-        return node
-
-    resolved = _resolve(schema)
-    if isinstance(resolved, dict):
-        resolved.pop("$defs", None)
-        return resolved
-    return {}
+_dereference_json_schema = inline_schema_defs
 
 
 class WindowsMcpServer:
@@ -368,8 +355,8 @@ class WindowsMcpServer:
         """Process one JSON-RPC 2.0 request/notification dict or JSON line."""
         req_id: str | int | None = None
         try:
-            payload: dict[str, Any] = (
-                json.loads(raw_request) if isinstance(raw_request, str) else dict(raw_request)
+            raw_obj: Any = (
+                json.loads(raw_request) if isinstance(raw_request, str) else raw_request
             )
         except ValueError as exc:
             resp = JsonRpcResponse(
@@ -377,6 +364,17 @@ class WindowsMcpServer:
                 error=JsonRpcError(code=-32700, message=f"Parse error: {exc}"),
             )
             return resp.model_dump(exclude_none=True)
+
+        if not isinstance(raw_obj, dict):
+            resp = JsonRpcResponse(
+                id=None,
+                error=JsonRpcError(
+                    code=-32600,
+                    message="Invalid Request: JSON-RPC payload must be an object",
+                ),
+            )
+            return resp.model_dump(exclude_none=True)
+        payload: dict[str, Any] = dict(raw_obj)
 
         req_id_raw = payload.get("id")
         if isinstance(req_id_raw, (str, int)) and not isinstance(req_id_raw, bool):
@@ -522,9 +520,11 @@ async def handle_jsonrpc_request(request: dict[str, Any] | str) -> dict[str, Any
 
 def main() -> None:
     """Entrypoint for `python -m omni_mcp_windows.server` over MCP JSON-RPC 2.0 stdio."""
+    raw_stdout = sys.stdout.buffer
+    sys.stdout = sys.stderr
     configure_stderr_logging()
     server = create_server()
-    asyncio.run(server.serve_stdio())
+    asyncio.run(server.serve_stdio(stdout_stream=raw_stdout))
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ from audio_pipeline import (  # noqa: E402
     DeviceProbeResult,
     EnergyFallbackVadBackend,
     EnergyFeatureWakeBackend,
+    OpenWakeWordOnnxBackend,
     RingBufferPCM,
     SileroOnnxVadBackend,
     VadConfig,
@@ -259,7 +260,8 @@ async def _benchmark_windows_mcp_stdio(iterations: int) -> BenchmarkStageReport:
         cwd=str(REPO_ROOT),
         env=_subprocess_env(),
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("Windows MCP stdio pipes unavailable")
 
     async def _rpc(
         req_id: int, method: str, params: dict[str, Any]
@@ -645,8 +647,14 @@ async def run_benchmarks(*, iterations: int = 200, stdio_iterations: int = 40) -
 
     stages: list[BenchmarkStageReport] = []
 
-    # 1. Wake-word detection (640B frame pass)
-    wake = WakeWordEngine(config=WakeWordConfig(), backend=EnergyFeatureWakeBackend())
+    # 1. Wake-word detection (640B frame pass: OpenWakeWord ONNX if present, else energy fallback)
+    oww_model = REPO_ROOT / "models" / "openwakeword" / "hey_jarvis_v0.1.onnx"
+    oww_paths = [oww_model] if oww_model.is_file() else []
+    wake_backend = OpenWakeWordOnnxBackend(
+        model_paths=oww_paths,
+        fallback_backend=EnergyFeatureWakeBackend(),
+    )
+    wake = WakeWordEngine(config=WakeWordConfig(), backend=wake_backend)
     stages.append(
         _measure_sync_stage(
             stage="wake_word_frame_640b",
@@ -655,13 +663,18 @@ async def run_benchmarks(*, iterations: int = 200, stdio_iterations: int = 40) -
             budget_ms=20.0,
             sla_gate="p99",
             fn=lambda: wake.process_frame(frame_640b),
-            notes="80ms sliding window EnergyFeatureWakeBackend on 640B 16kHz PCM frame",
+            notes=(
+                "80ms sliding window OpenWakeWordOnnxBackend (active ONNX model) on 640B frame"
+                if wake_backend.available
+                else "80ms sliding window EnergyFeatureWakeBackend fallback on 640B 16kHz PCM frame"
+            ),
         )
     )
 
     # 2. Silero/Energy VAD + AcousticFrontend frame processing
+    silero_model = REPO_ROOT / "models" / "silero_vad.onnx"
     silero_wrapper = SileroOnnxVadBackend(
-        model_path=None,
+        model_path=silero_model if silero_model.is_file() else None,
         fallback_backend=EnergyFallbackVadBackend(),
     )
     vad = VadDetector(config=VadConfig(), backend=silero_wrapper)
@@ -684,7 +697,11 @@ async def run_benchmarks(*, iterations: int = 200, stdio_iterations: int = 40) -
             budget_ms=20.0,
             sla_gate="p99",
             fn=_run_stage2_frame,
-            notes="AEC + NS + AGC + SileroOnnxVadBackend/EnergyFallbackVadBackend on 640B frame",
+            notes=(
+                "AEC + NS + AGC + SileroOnnxVadBackend (silero_vad.onnx) on 640B frame"
+                if silero_wrapper.onnx_loaded
+                else "AEC + NS + AGC + EnergyFallbackVadBackend on 640B frame"
+            ),
         )
     )
 

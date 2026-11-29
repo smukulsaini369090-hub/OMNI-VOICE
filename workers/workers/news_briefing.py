@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import ipaddress
 import json
 import socket
@@ -10,21 +12,27 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
-from xml.etree.ElementTree import Element
 
 import aiosqlite
 import defusedxml.ElementTree as DefusedET  # type: ignore[import-untyped]
 import httpx
 import structlog
 from defusedxml.common import DefusedXmlException  # type: ignore[import-untyped]
-from security_policy import quarantine_untrusted_text
+from security_policy import quarantine_untrusted_text, sanitize_plain_text
 from shared_contracts.tool_schemas import NewsBriefingOutput, NewsCategory, NewsItem
+
+if TYPE_CHECKING:
+    from xml.etree.ElementTree import Element
 
 _LOGGER = structlog.get_logger(__name__)
 
 HttpFetcher = Callable[[str], Awaitable[str]]
+_MAX_FEED_RESPONSE_BYTES = 1_048_576
+_PER_REQUEST_TIMEOUT_S = 2.0
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 class SsrfBlockedError(ValueError):
@@ -92,16 +100,43 @@ _WEATHER_CODES: dict[int, str] = {
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return _is_forbidden_ip(ip_obj.ipv4_mapped)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_forbidden_ip(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None and _is_forbidden_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None and any(_is_forbidden_ip(ep) for ep in ip_obj.teredo):
+            return True
+        if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
+            embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            return _is_forbidden_ip(embedded)
     return (
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
     )
+
+
+def _try_parse_nonstandard_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    # Reject single/dotted decimal, octal, hex, and shorthand IPv4 (e.g. 2130706433, 127.1).
+    try:
+        packed = socket.inet_aton(host)
+        return ipaddress.IPv4Address(packed)
+    except OSError:
+        pass
+    if host.isdigit():
+        val = int(host)
+        if 0 <= val <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(val)
+    return None
 
 
 def validate_public_url(url: str) -> str:
@@ -118,53 +153,108 @@ def validate_public_url(url: str) -> str:
     if parsed.username or parsed.password:
         raise SsrfBlockedError("Embedded URL credentials are forbidden")
 
+    netloc = parsed.netloc
+    if "%" in netloc:
+        raise SsrfBlockedError("IPv6 zone identifiers are forbidden in URLs")
+
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise SsrfBlockedError("URL missing hostname")
+    if "%" in host:
+        raise SsrfBlockedError("IPv6 zone identifiers are forbidden in URLs")
 
     if host in _BLOCKED_HOSTNAMES or any(host.endswith(suffix) for suffix in _BLOCKED_SUFFIXES):
         raise SsrfBlockedError(f"Blocked internal/local hostname: {host!r}")
 
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-
+    ip_obj = _try_parse_nonstandard_ip(host)
     if ip_obj is not None and _is_forbidden_ip(ip_obj):
         raise SsrfBlockedError(f"Blocked non-public IP address: {host!r}")
 
     return cleaned
 
 
-def _verify_dns_public(hostname: str, port: int) -> None:
+async def _resolve_public_ips(hostname: str, port: int) -> list[str]:
+    loop = asyncio.get_running_loop()
     try:
-        addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return
+        addr_info = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise SsrfBlockedError(f"DNS resolution failed for {hostname!r}: {exc}") from exc
+
+    resolved_ips: list[str] = []
     for item in addr_info:
         sockaddr = item[4]
         if not sockaddr:
             continue
-        ip_str = str(sockaddr[0])
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise SsrfBlockedError(f"DNS returned invalid IP {ip_str!r} for {hostname!r}") from exc
         if _is_forbidden_ip(ip_obj):
             raise SsrfBlockedError(f"DNS resolved {hostname!r} to forbidden IP {ip_str!r}")
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
+
+    if not resolved_ips:
+        raise SsrfBlockedError(f"DNS returned no usable public IPs for {hostname!r}")
+    return resolved_ips
 
 
 async def _default_http_fetcher(url: str) -> str:
     validated = validate_public_url(url)
     parsed = urlparse(validated)
-    if parsed.hostname:
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-        _verify_dns_public(parsed.hostname, port)
+    hostname = parsed.hostname
+    if not hostname:
+        raise SsrfBlockedError("URL missing hostname")
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
 
-    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-        resp = await client.get(validated, headers={"User-Agent": "OMNI-VOICE/1.0"})
+    ip_literal = _try_parse_nonstandard_ip(hostname.strip().lower().rstrip("."))
+    if ip_literal is not None:
+        if _is_forbidden_ip(ip_literal):
+            raise SsrfBlockedError(f"Blocked non-public IP address: {hostname!r}")
+        pinned_ip = str(ip_literal)
+    else:
+        pinned_ips = await _resolve_public_ips(hostname, port)
+        pinned_ip = pinned_ips[0]
+
+    pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    default_port = 443 if parsed.scheme.lower() == "https" else 80
+    pinned_netloc = (
+        pinned_host if parsed.port is None and port == default_port else f"{pinned_host}:{port}"
+    )
+    pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+
+    headers = {
+        "User-Agent": "OMNI-VOICE/1.0",
+        "Host": parsed.netloc,
+    }
+    extensions = {"sni_hostname": hostname} if parsed.scheme.lower() == "https" else {}
+
+    async with (
+        httpx.AsyncClient(
+            timeout=_PER_REQUEST_TIMEOUT_S,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client,
+        client.stream(
+            "GET",
+            pinned_url,
+            headers=headers,
+            extensions=extensions,
+        ) as resp,
+    ):
         resp.raise_for_status()
-        return resp.text
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > _MAX_FEED_RESPONSE_BYTES:
+                raise ValueError(
+                    f"Response from {hostname!r} exceeded {_MAX_FEED_RESPONSE_BYTES} bytes"
+                )
+            chunks.append(chunk)
+        encoding = resp.charset_encoding or "utf-8"
+        return b"".join(chunks).decode(encoding, errors="replace")
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -203,7 +293,8 @@ def _parse_feed_xml(xml_text: str, source: str, category: NewsCategory) -> list[
         title = _child_text(node, ("title",))
         if not title:
             continue
-        published = _child_text(node, ("pubdate", "published", "updated")) or _utc_iso()
+        raw_published = _child_text(node, ("pubdate", "published", "updated")) or _utc_iso()
+        published = sanitize_plain_text(raw_published, max_chars=128).strip() or _utc_iso()
         items.append(
             NewsItem(
                 source=source,
@@ -229,11 +320,12 @@ def _parse_weather_json(json_text: str) -> str | None:
     temp = current.get("temperature", current.get("temperature_2m"))
     wind = current.get("windspeed", current.get("wind_speed_10m"))
     code_raw = current.get("weathercode", current.get("weather_code"))
-    condition = (
-        _WEATHER_CODES.get(int(code_raw), "Current conditions")
-        if code_raw is not None
-        else "Current conditions"
-    )
+    condition = "Current conditions"
+    if code_raw is not None:
+        try:
+            condition = _WEATHER_CODES.get(int(code_raw), "Current conditions")
+        except (TypeError, ValueError):
+            condition = "Current conditions"
     summary = f"{condition}: {temp} C, wind {wind} km/h"
     return quarantine_untrusted_text("weather:open-meteo", summary)
 
@@ -274,31 +366,45 @@ class NewsBriefingWorker:
         self._http_fetcher = http_fetcher or _default_http_fetcher
         self._clock = clock
         self._conn: aiosqlite.Connection | None = None
+        self._conn_lock = asyncio.Lock()
+        key_material = json.dumps(
+            {
+                "feeds": [(f.source, f.category.value, f.url) for f in self._feeds],
+                "weather": self._weather_url,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        self._cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
 
     async def initialize(self) -> None:
         """Open SQLite WAL connection and ensure briefing_cache table exists."""
-        if self._conn is not None:
-            return
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(self._db_path)
-        await self._conn.execute("PRAGMA journal_mode=WAL;")
-        await self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS briefing_cache (
-                cache_key TEXT PRIMARY KEY,
-                payload_json TEXT NOT NULL,
-                fetched_epoch_s REAL NOT NULL,
-                generated_at_utc TEXT NOT NULL
+        async with self._conn_lock:
+            if self._conn is not None:
+                return
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = await aiosqlite.connect(self._db_path)
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS briefing_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    fetched_epoch_s REAL NOT NULL,
+                    generated_at_utc TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        await self._conn.commit()
+            await conn.commit()
+            self._conn = conn
 
     async def close(self) -> None:
         """Close the underlying SQLite connection."""
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+        async with self._conn_lock:
+            if self._conn is not None:
+                await self._conn.close()
+                self._conn = None
 
     async def _validate_all_urls(self) -> None:
         for feed in self._feeds:
@@ -307,13 +413,16 @@ class NewsBriefingWorker:
             validate_public_url(self._weather_url)
 
     async def _load_cached(self) -> tuple[str, str | None, list[NewsItem]] | None:
-        assert self._conn is not None
-        async with self._conn.execute(
-            "SELECT payload_json, fetched_epoch_s, generated_at_utc "
-            "FROM briefing_cache WHERE cache_key = ?",
-            ("global",),
-        ) as cursor:
-            row = await cursor.fetchone()
+        async with self._conn_lock:
+            conn = self._conn
+            if conn is None:
+                raise RuntimeError("NewsBriefingWorker database connection is not initialized")
+            async with conn.execute(
+                "SELECT payload_json, fetched_epoch_s, generated_at_utc "
+                "FROM briefing_cache WHERE cache_key = ?",
+                (self._cache_key,),
+            ) as cursor:
+                row = await cursor.fetchone()
         if row is None:
             return None
         payload_json, fetched_epoch_s, generated_at_utc = row
@@ -328,46 +437,63 @@ class NewsBriefingWorker:
     async def _save_cached(
         self, generated_at_utc: str, weather_summary: str | None, items: list[NewsItem]
     ) -> None:
-        assert self._conn is not None
         payload = {
             "weatherSummary": weather_summary,
             "items": [item.model_dump(by_alias=True) for item in items],
         }
-        await self._conn.execute(
-            """
-            INSERT INTO briefing_cache (cache_key, payload_json, fetched_epoch_s, generated_at_utc)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                payload_json = excluded.payload_json,
-                fetched_epoch_s = excluded.fetched_epoch_s,
-                generated_at_utc = excluded.generated_at_utc
-            """,
-            ("global", json.dumps(payload), float(self._clock()), generated_at_utc),
-        )
-        await self._conn.commit()
+        async with self._conn_lock:
+            conn = self._conn
+            if conn is None:
+                raise RuntimeError("NewsBriefingWorker database connection is not initialized")
+            await conn.execute(
+                """
+                INSERT INTO briefing_cache
+                    (cache_key, payload_json, fetched_epoch_s, generated_at_utc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_epoch_s = excluded.fetched_epoch_s,
+                    generated_at_utc = excluded.generated_at_utc
+                """,
+                (self._cache_key, json.dumps(payload), float(self._clock()), generated_at_utc),
+            )
+            await conn.commit()
 
     async def _fetch_fresh(self) -> tuple[str, str | None, list[NewsItem]]:
         await self._validate_all_urls()
         all_items: list[NewsItem] = []
         weather_summary: str | None = None
 
-        for feed in self._feeds:
-            try:
-                raw_xml = await self._http_fetcher(feed.url)
-                all_items.extend(_parse_feed_xml(raw_xml, feed.source, feed.category))
-            except SsrfBlockedError:
-                raise
-            except Exception as exc:
-                _LOGGER.warning("news_briefing_feed_error", source=feed.source, error=str(exc))
+        async def _fetch_feed(feed: FeedConfig) -> list[NewsItem]:
+            raw_xml = await self._http_fetcher(feed.url)
+            return _parse_feed_xml(raw_xml, feed.source, feed.category)
+
+        feed_tasks = [_fetch_feed(feed) for feed in self._feeds]
+        if self._weather_url is not None:
+            combined_results = await asyncio.gather(
+                *feed_tasks, self._http_fetcher(self._weather_url), return_exceptions=True
+            )
+            feed_results = combined_results[:-1]
+            weather_result: Any = combined_results[-1]
+        else:
+            feed_results = list(await asyncio.gather(*feed_tasks, return_exceptions=True))
+            weather_result = None
+
+        for feed, res in zip(self._feeds, feed_results, strict=True):
+            if isinstance(res, SsrfBlockedError):
+                raise res
+            if isinstance(res, BaseException):
+                _LOGGER.warning("news_briefing_feed_error", source=feed.source, error=str(res))
+            elif isinstance(res, list):
+                all_items.extend(res)
 
         if self._weather_url is not None:
-            try:
-                raw_weather = await self._http_fetcher(self._weather_url)
-                weather_summary = _parse_weather_json(raw_weather)
-            except SsrfBlockedError:
-                raise
-            except Exception as exc:
-                _LOGGER.warning("news_briefing_weather_error", error=str(exc))
+            if isinstance(weather_result, SsrfBlockedError):
+                raise weather_result
+            if isinstance(weather_result, BaseException):
+                _LOGGER.warning("news_briefing_weather_error", error=str(weather_result))
+            elif isinstance(weather_result, str):
+                weather_summary = _parse_weather_json(weather_result)
 
         generated_at_utc = _utc_iso(self._clock())
         await self._save_cached(generated_at_utc, weather_summary, all_items)

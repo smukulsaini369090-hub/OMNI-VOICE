@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, field_validator
 
 from shared_contracts.security_types import (
     SchedulingPolicy,
@@ -123,7 +123,9 @@ class AllowedShellCommandId(StrEnum):
 
 class AppLaunchInput(StrictBaseModel):
     app_identifier: str = Field(alias="appIdentifier", min_length=1, max_length=128)
-    launch_args: list[str] = Field(alias="launchArgs", max_length=8, default_factory=list)
+    launch_args: list[Annotated[str, Field(max_length=256)]] = Field(
+        alias="launchArgs", max_length=8, default_factory=list
+    )
     focus_after_launch: bool = Field(alias="focusAfterLaunch", default=True)
     confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
 
@@ -213,7 +215,9 @@ class UiInspectOutput(StrictBaseModel):
 class UiClickInput(StrictBaseModel):
     node_id: str | None = Field(alias="nodeId", default=None, max_length=128)
     label_query: str | None = Field(alias="labelQuery", default=None, max_length=128)
-    coordinates: list[int] | None = Field(default=None, min_length=2, max_length=2)
+    coordinates: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
     click_type: Annotated[ClickType, BeforeValidator(strict_enum_validator(ClickType))] = Field(
         alias="clickType",
         default=ClickType.SINGLE,
@@ -271,6 +275,14 @@ class NotificationsTriageInput(StrictBaseModel):
         Annotated[FocusOverride, BeforeValidator(strict_enum_validator(FocusOverride))] | None
     ) = Field(alias="focusOverride", default=None)
     ack_ids: list[str] = Field(alias="ackIds", default_factory=list, max_length=50)
+
+    @field_validator("ack_ids")
+    @classmethod
+    def _validate_ack_ids_items(cls, items: list[str]) -> list[str]:
+        for item in items:
+            if not item or len(item) > 128:
+                raise ValueError("Each ackIds entry must be 1..128 characters")
+        return items
 
 
 class NotificationsTriageOutput(StrictBaseModel):

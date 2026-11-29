@@ -154,10 +154,16 @@ class MacosScreenCaptureService:
                 remediation_hint="Close or switch away from sensitive windows before capture.",
             )
 
-        if bbox is None or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+        if (
+            bbox is None
+            or bbox[2] <= bbox[0]
+            or bbox[3] <= bbox[1]
+            or bbox[0] <= -30000
+            or bbox[1] <= -30000
+        ):
             raise MacosToolError(
                 ToolErrorCode.PRIVACY_REDACTED,
-                "Active window bounding box unavailable; fail-closed privacy block applied",
+                "Active window bounding box unavailable or minimized; fail-closed privacy block",
                 retryable=False,
             )
 
@@ -174,7 +180,7 @@ class MacosScreenCaptureService:
             )
 
         if self._screen_recording_probe is not None:
-            allowed, hint = self._screen_recording_probe()
+            allowed, hint = await asyncio.to_thread(self._screen_recording_probe)
             if not allowed:
                 raise MacosToolError(
                     ToolErrorCode.PERMISSION_REQUIRED,
@@ -188,7 +194,7 @@ class MacosScreenCaptureService:
                     ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
                     "macOS CGWindowListCreateImage capture requires a darwin host",
                 )
-            allowed, hint = probe_screen_recording_permission()
+            allowed, hint = await asyncio.to_thread(probe_screen_recording_permission)
             if not allowed:
                 raise MacosToolError(
                     ToolErrorCode.PERMISSION_REQUIRED,
@@ -209,6 +215,16 @@ class MacosScreenCaptureService:
                 retryable=False,
                 remediation_hint="Verify macOS Screen Recording consent in System Settings.",
             ) from exc
+
+        # Post-capture TOCTOU guard: re-verify foreground app did not change to private context
+        post_proc, post_title, _ = await asyncio.to_thread(self._foreground_provider)
+        post_privacy = self._privacy_filter.check_window(post_proc, post_title)
+        if not post_privacy.allowed:
+            raise MacosToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                f"Foreground switched to sensitive window during capture: {post_privacy.reason}",
+                retryable=False,
+            )
 
         width, height, image_b64 = await asyncio.to_thread(
             _encode_scaled_jpeg,

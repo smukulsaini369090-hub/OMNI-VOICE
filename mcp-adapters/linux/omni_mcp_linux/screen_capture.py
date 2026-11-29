@@ -149,10 +149,16 @@ class LinuxScreenCaptureService:
                 remediation_hint="Close or switch away from sensitive windows before capture.",
             )
 
-        if bbox is None or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+        if (
+            bbox is None
+            or bbox[2] <= bbox[0]
+            or bbox[3] <= bbox[1]
+            or bbox[0] <= -30000
+            or bbox[1] <= -30000
+        ):
             raise LinuxToolError(
                 ToolErrorCode.PRIVACY_REDACTED,
-                "Active window bounding box unavailable; fail-closed privacy block applied",
+                "Active window bounding box unavailable or minimized; fail-closed privacy block",
                 retryable=False,
             )
 
@@ -180,6 +186,16 @@ class LinuxScreenCaptureService:
                 retryable=False,
                 remediation_hint="Verify Wayland grim/Portal or X11 display access.",
             ) from exc
+
+        # Post-capture TOCTOU guard: re-verify foreground window did not become sensitive
+        post_proc, post_title, _ = await asyncio.to_thread(self._foreground_provider)
+        post_privacy = self._privacy_filter.check_window(post_proc, post_title)
+        if not post_privacy.allowed:
+            raise LinuxToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                f"Foreground switched to sensitive window during capture: {post_privacy.reason}",
+                retryable=False,
+            )
 
         width, height, image_b64 = await asyncio.to_thread(
             _encode_scaled_jpeg,

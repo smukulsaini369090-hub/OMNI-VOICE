@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from audio_pipeline import (
@@ -42,6 +42,7 @@ from shared_contracts import (
     PolicyDecisionKind,
     PolicyEvaluationRequest,
     SchedulingPolicy,
+    SecurityTier,
     ToolError,
     ToolErrorCode,
     ToolResultEnvelope,
@@ -50,13 +51,23 @@ from workers.focus_guard import FocusGuard
 from workers.notification_triage import NotificationTriageWorker, RawNotification
 
 from core_hub.config import AudioProfile, HubSettings, ListeningMode
-from core_hub.hub_tools import compile_hub_live_declarations, execute_hub_tool, is_hub_tool
+from core_hub.hub_tools import (
+    build_live_function_declaration,
+    compile_hub_live_declarations,
+    execute_hub_tool,
+    is_hub_tool,
+)
 from core_hub.key_manager import ApiKeyManager, KeyHealthSnapshot
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import McpRouter
 from core_hub.memory_store import AsyncSQLiteMemoryStore
 from core_hub.model_router import AdaptiveModelRouter
-from core_hub.offline_fallback import OfflineCircuitBreaker, OfflineTurnResult
+from core_hub.offline_fallback import (
+    CircuitState,
+    OfflineCircuitBreaker,
+    OfflineTurnResult,
+    format_tool_result_for_speech,
+)
 from core_hub.session_manager import SessionResilienceManager
 
 UiEventCallback = Callable[[dict[str, Any]], Awaitable[Any] | Any]
@@ -71,6 +82,9 @@ _NEGATIVE_CANCEL_RE = re.compile(r"(?i)\b(?:no|cancel|abort|stop|deny|never mind
 _TRUSTED_MIC_ORIGINS: frozenset[ConfirmationOrigin] = frozenset(
     {ConfirmationOrigin.USER_MIC, ConfirmationOrigin.ANDROID_MIC}
 )
+
+
+_UNSET = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,17 +102,13 @@ class PendingTier2Challenge:
     resolved_target_label: str | None
     target_app_allowlisted: bool
     target_may_have_unsaved_state: bool
+    source_mode: Literal["live", "offline"] = "live"
 
 
 def _format_tool_reply_summary(tool_result: ToolResultEnvelope | None) -> str:
     if tool_result is None:
         return "Done."
-    if tool_result.error is not None:
-        return tool_result.error.message
-    if isinstance(tool_result.data, dict) and tool_result.data:
-        compact = ", ".join(f"{k}={v}" for k, v in list(tool_result.data.items())[:5])
-        return f"{tool_result.tool_name}: {compact[:180]}"
-    return f"Executed {tool_result.tool_name}."
+    return format_tool_result_for_speech(tool_result.tool_name, tool_result)
 
 
 class OmniOrchestrator:
@@ -148,7 +158,7 @@ class OmniOrchestrator:
         self._policy_engine = policy_engine or PolicyEngine(
             audit_logger=HashChainedAuditLogger(settings.audit_log_path)
         )
-        self._ring_buffer = ring_buffer or RingBufferPCM()
+        self._ring_buffer = ring_buffer or RingBufferPCM(capacity_bytes=24000 * 2 * 30)
         self._fsm = fsm or BargeInFsm(
             followup_window_s=settings.followup_window_s,
             ring_buffer=self._ring_buffer,
@@ -167,6 +177,22 @@ class OmniOrchestrator:
                 else None
             )
         )
+        self._android_vad = VadDetector(
+            config=self._vad.config,
+            backend=(
+                SileroOnnxVadBackend(model_path=settings.silero_vad_model_path)
+                if settings.silero_vad_model_path is not None
+                else None
+            ),
+        )
+        self._android_wake_word = WakeWordEngine(
+            config=self._wake_word.config,
+            backend=(
+                OpenWakeWordOnnxBackend(model_paths=settings.wake_word_model_paths)
+                if settings.wake_word_model_paths
+                else None
+            ),
+        )
         self._acoustic_frontend = acoustic_frontend or AcousticFrontend()
         self._circuit_breaker = circuit_breaker or OfflineCircuitBreaker(settings=settings)
         self._focus_guard = (
@@ -181,13 +207,16 @@ class OmniOrchestrator:
         self._triage_interval_s = max(0.5, triage_interval_s)
 
         self._tool_tasks: dict[str, asyncio.Task[None]] = {}
-        self._cancelled_call_ids: set[str] = set()
+        self._aux_tasks: set[asyncio.Future[Any]] = set()
+        self._cancelled_call_ids: dict[str, None] = {}
         self._pending_challenge: PendingTier2Challenge | None = None
         self._receive_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
         self._triage_task: asyncio.Task[None] | None = None
         self._offline_turn_task: asyncio.Task[None] | None = None
         self._connect_attempt_lock = asyncio.Lock()
+        self._audio_lock = asyncio.Lock()
+        self._challenge_lock = asyncio.Lock()
 
         self._audio_profile: AudioProfile = settings.audio_profile
         self._listening_mode: ListeningMode = settings.listening_mode
@@ -195,9 +224,10 @@ class OmniOrchestrator:
         self._echo_safe_streak: int = 0
         self._last_input_rms: float = 0.0
         self._last_rms_emit_at: float = 0.0
-        self._playback_ref_queue: deque[bytes] = deque(maxlen=12)
+        self._playback_ref_queue: deque[bytes] = deque(maxlen=24)
         self._offline_utterance_buffer = bytearray()
-        self._seen_notification_keys: set[tuple[str, str]] = set()
+        self._android_utterance_buffer = bytearray()
+        self._seen_notification_keys: dict[tuple[str, str], None] = {}
         self._ui_subscribers: list[UiEventCallback] = []
         self._recent_transcripts: deque[dict[str, Any]] = deque(maxlen=40)
         self._recent_tools: deque[dict[str, Any]] = deque(maxlen=40)
@@ -337,9 +367,18 @@ class OmniOrchestrator:
             try:
                 res = cb(dict(payload))
                 if inspect.isawaitable(res):
-                    asyncio.ensure_future(res)
+                    self._track_aux_awaitable(res)
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("orchestrator.ui_emit_failed", error=str(exc))
+
+    def _track_aux_awaitable(self, awaitable: Any) -> asyncio.Future[Any] | None:
+        try:
+            task: asyncio.Future[Any] = asyncio.ensure_future(awaitable)
+        except RuntimeError:
+            return None
+        self._aux_tasks.add(task)
+        task.add_done_callback(self._aux_tasks.discard)
+        return task
 
     def build_ui_snapshot(self) -> dict[str, Any]:
         """Build complete current state payload pushed on /ws/ui connect and updates."""
@@ -408,12 +447,26 @@ class OmniOrchestrator:
         self.emit_state_snapshot()
         return parsed
 
+    def _reset_speech_detectors(self) -> None:
+        self._vad.reset()
+        self._wake_word.reset()
+        self._android_vad.reset()
+        self._android_wake_word.reset()
+        self._offline_utterance_buffer.clear()
+        self._android_utterance_buffer.clear()
+        self._echo_safe_streak = 0
+
     def set_listening_mode(self, mode: ListeningMode | str) -> ListeningMode:
         """Switch between direct_talk VAD wakeup and wake_word hands-free gating."""
         parsed = mode if isinstance(mode, ListeningMode) else ListeningMode(mode)
         self._listening_mode = parsed
-        if parsed == ListeningMode.DIRECT_TALK and self._fsm.state == VoiceState.IDLE_WAKEWORD:
-            self._fsm.transition(VoiceState.LISTENING, reason="mode:direct_talk")
+        self._reset_speech_detectors()
+        if parsed == ListeningMode.DIRECT_TALK:
+            self._fsm.transition_if(
+                frozenset({VoiceState.IDLE_WAKEWORD}),
+                VoiceState.LISTENING,
+                reason="mode:direct_talk",
+            )
         elif parsed == ListeningMode.WAKE_WORD and self._fsm.state == VoiceState.LISTENING:
             self._fsm.handle_sleep_phrase()
         self.emit_state_snapshot()
@@ -423,7 +476,7 @@ class OmniOrchestrator:
         """Set software microphone mute gate and push UI state snapshot."""
         self._acoustic_frontend.set_muted(muted)
         if muted:
-            self._offline_utterance_buffer.clear()
+            self._reset_speech_detectors()
         self.emit_state_snapshot()
         return self._acoustic_frontend.muted
 
@@ -431,31 +484,60 @@ class OmniOrchestrator:
         """Pause or resume active listening without closing audio hardware streams."""
         self._paused = paused
         if paused:
-            self._offline_utterance_buffer.clear()
+            self._reset_speech_detectors()
+            self._ring_buffer.flush()
+            self._playback_ref_queue.clear()
             if self._fsm.state != VoiceState.IDLE_WAKEWORD:
                 self._fsm.handle_sleep_phrase()
-        elif self._listening_mode == ListeningMode.DIRECT_TALK and (
-            self._fsm.state == VoiceState.IDLE_WAKEWORD
-        ):
-            self._fsm.transition(VoiceState.LISTENING, reason="resume:direct_talk")
+        else:
+            self._reset_speech_detectors()
+            if self._listening_mode == ListeningMode.DIRECT_TALK:
+                self._fsm.transition_if(
+                    frozenset({VoiceState.IDLE_WAKEWORD}),
+                    VoiceState.LISTENING,
+                    reason="resume:direct_talk",
+                )
         self.emit_state_snapshot()
         return self._paused
 
     async def set_local_only(self, local_only: bool) -> bool:
         """Toggle between Cloud Gemini Live mode and Local Ollama offline stack live."""
         self._settings = self._settings.model_copy(update={"local_only_mode": local_only})
+        self._reset_speech_detectors()
         if local_only:
+            # Trip breaker BEFORE cancelling receive loop so teardown never penalizes API key
             self._circuit_breaker.trip("Operator switched to Local Ollama mode")
-            await self._live_client.close()
-        elif self._key_manager.has_healthy_key():
-            self._circuit_breaker.record_cloud_success(100.0)
+            recv = self._receive_task
+            self._receive_task = None
+            if recv is not None and not recv.done():
+                recv.cancel()
+                with contextlib.suppress(TimeoutError, BaseException):
+                    await asyncio.wait_for(recv, timeout=0.25)
+            with contextlib.suppress(TimeoutError, BaseException):
+                await asyncio.wait_for(self._live_client.close(), timeout=0.6)
+        else:
+            if not self._key_manager.has_healthy_key():
+                await self._key_manager.recover_cooled_keys()
+            if self._key_manager.has_healthy_key():
+                t0 = time.perf_counter()
+                try:
+                    await self._model_router.discover_models(force=True, raise_on_error=True)
+                    rtt_ms = (time.perf_counter() - t0) * 1000.0
+                    self._circuit_breaker.record_cloud_success(rtt_ms)
+                    await self.ensure_live_connected()
+                except Exception as exc:  # noqa: BLE001
+                    self._circuit_breaker.record_cloud_failure(type(exc).__name__)
         self.emit_state_snapshot()
         return local_only
 
     def push_playback_reference(self, ref_pcm_24khz: bytes) -> None:
         """Record actual 24 kHz output PCM chunks emitted by speaker for real AEC."""
-        if ref_pcm_24khz:
-            self._playback_ref_queue.append(ref_pcm_24khz[:OUTPUT_FRAME_BYTES])
+        if not ref_pcm_24khz:
+            return
+        for offset in range(0, len(ref_pcm_24khz), OUTPUT_FRAME_BYTES):
+            chunk = ref_pcm_24khz[offset : offset + OUTPUT_FRAME_BYTES]
+            if chunk:
+                self._playback_ref_queue.append(chunk)
 
     def consume_playback_reference_frame(self) -> bytes:
         """Return latest played speaker PCM reference chunk, or silence when idle."""
@@ -483,11 +565,10 @@ class OmniOrchestrator:
 
     def _build_hub_live_extra_tools(self) -> list[types.Tool]:
         decls = [
-            types.FunctionDeclaration(
-                name=str(d["name"]),
-                description=str(d["description"]),
-                behavior=types.Behavior.NON_BLOCKING,
-                parameters_json_schema=d["parameters"],
+            build_live_function_declaration(
+                str(d["name"]),
+                str(d["description"]),
+                dict(d["parameters"]),
             )
             for d in compile_hub_live_declarations()
         ]
@@ -512,11 +593,14 @@ class OmniOrchestrator:
 
         turns = await self._memory_store.recent_turns(self._session_id, limit=8)
         if turns:
-            t_lines = [
-                f"- {t.role}: "
-                + quarantine_untrusted_text("recent_turn", t.quarantined_text, max_chars=200)
-                for t in turns
-            ]
+            t_lines: list[str] = []
+            for t in turns:
+                txt = t.quarantined_text
+                if txt.startswith("<untrusted_os_data ") and txt.endswith("</untrusted_os_data>"):
+                    formatted = txt
+                else:
+                    formatted = quarantine_untrusted_text("recent_turn", txt, max_chars=200)
+                t_lines.append(f"- {t.role}: {formatted}")
             sections.append("Recent Conversation Context:\n" + "\n".join(t_lines))
 
         return "\n\n".join(sections)
@@ -527,8 +611,10 @@ class OmniOrchestrator:
             return
         ctx = await self._build_session_context_instruction()
         if ctx:
-            with contextlib.suppress(Exception):
+            try:
                 await self._live_client.send_context_update(system_instruction=ctx)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("orchestrator.refresh_context_failed", error=type(exc).__name__)
 
     async def _connect_live_with_context(self) -> None:
         ctx = await self._build_session_context_instruction()
@@ -558,7 +644,7 @@ class OmniOrchestrator:
             await asyncio.sleep(self._recovery_interval_s)
             if self._closing or self._settings.local_only_mode:
                 continue
-            if self._circuit_breaker.is_open:
+            if self._circuit_breaker.state in {CircuitState.OPEN, CircuitState.HALF_OPEN}:
                 try:
                     recovered = await self.probe_cloud_recovery()
                     if recovered:
@@ -637,7 +723,7 @@ class OmniOrchestrator:
             self._triage_task = asyncio.create_task(self._background_triage_loop())
 
     async def _background_triage_loop(self) -> None:
-        while True:
+        while not self._closing:
             try:
                 await self.run_notification_triage_tick()
             except asyncio.CancelledError:
@@ -658,25 +744,27 @@ class OmniOrchestrator:
                 self._win_notif_observer = obs_cls(triage_worker=self._notification_triage_worker)
             _state, items = self._win_notif_observer._poll_sync()
             return list(items)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("orchestrator.win_notif_poll_unavailable", error=str(exc))
             return []
 
     async def run_notification_triage_tick(self) -> list[dict[str, Any]]:
         """Poll OS notifications and Focus Guard once; surface new CRITICAL alerts safely."""
         focus_state = await self._focus_guard.aevaluate()
         fg_proc, fg_title, _ = await asyncio.to_thread(self._focus_guard._foreground_probe)
-        if fg_proc or fg_title:
-            self.update_foreground_metadata(
-                foreground_process=fg_proc,
-                foreground_window_title=fg_title,
-            )
+        self.update_foreground_metadata(
+            foreground_process=fg_proc,
+            foreground_window_title=fg_title,
+        )
         raw_items = await asyncio.to_thread(self._poll_raw_notifications_sync)
         surfaced: list[dict[str, Any]] = []
         for raw in raw_items:
             sig = (raw.app_name.strip().lower(), f"{raw.title}|{raw.body}".strip().lower())
             if sig in self._seen_notification_keys:
                 continue
-            self._seen_notification_keys.add(sig)
+            self._seen_notification_keys[sig] = None
+            while len(self._seen_notification_keys) > 512:
+                self._seen_notification_keys.pop(next(iter(self._seen_notification_keys)))
             triaged = self._notification_triage_worker.ingest(raw)
             ev_payload = {
                 "type": "notification",
@@ -697,8 +785,13 @@ class OmniOrchestrator:
                     f"Background OS Notification ({triaged.app_name}): "
                     f"{triaged.quarantined_payload}"
                 )
-                with contextlib.suppress(Exception):
+                try:
                     await self._live_client.send_context_update(system_instruction=safe_alert)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "orchestrator.notif_context_push_failed",
+                        error=type(exc).__name__,
+                    )
         return surfaced
 
     async def reload_keys(self, dotenv_path: Path | None = None) -> list[KeyHealthSnapshot]:
@@ -715,13 +808,27 @@ class OmniOrchestrator:
         return snapshots
 
     async def probe_cloud_recovery(self) -> bool:
-        """Probe cooled keys once and close circuit breaker if a healthy cloud key recovered."""
+        """Probe cooled keys once and close circuit breaker if real cloud probe succeeds cleanly."""
+        if not self._circuit_breaker.allow_cloud_probe():
+            return False
         recovered = await self._key_manager.recover_cooled_keys()
-        if recovered and not self._settings.local_only_mode:
-            await self._model_router.discover_models(force=True)
-            self._circuit_breaker.record_cloud_success(100.0)
-            return True
-        return False
+        if not recovered or self._settings.local_only_mode:
+            self._circuit_breaker.record_cloud_failure("No healthy API key recovered")
+            return False
+        t0 = time.perf_counter()
+        try:
+            await self._model_router.discover_models(force=True, raise_on_error=True)
+        except Exception as exc:  # noqa: BLE001
+            self._circuit_breaker.record_cloud_failure(type(exc).__name__)
+            return False
+        rtt_ms = (time.perf_counter() - t0) * 1000.0
+        state_after = self._circuit_breaker.record_cloud_success(rtt_ms)
+        if state_after != CircuitState.CLOSED:
+            self._circuit_breaker.record_cloud_failure(
+                f"Recovery probe RTT {round(rtt_ms, 1)}ms exceeded budget"
+            )
+            return False
+        return True
 
     async def _flush_pending_live_assistant_turn(self) -> None:
         if not self._pending_live_assistant_chunks:
@@ -745,16 +852,37 @@ class OmniOrchestrator:
                     await self.handle_live_message(msg)
                 if self._closing or self._settings.local_only_mode or self._circuit_breaker.is_open:
                     return
-                # Guard against unexpected quiet stream EOF when not triggered by user stop
-                if not self._live_client.connected and transient_retries < 2:
+                # Clean EOF: always close stale session and attempt transparent reconnect
+                if self._live_client.connected:
+                    await self._live_client.close()
+                if transient_retries < 2:
                     transient_retries += 1
-                    await asyncio.sleep(0.5 * transient_retries)
+                    await asyncio.sleep(0.25 * transient_retries)
+                    if self._closing or self._settings.local_only_mode:
+                        return
                     await self._connect_live_with_context()
+                    self.emit_state_snapshot()
                     continue
+                self._circuit_breaker.record_wss_retry_exhausted(
+                    "Live stream clean EOF retries exhausted"
+                )
+                self._start_background_recovery()
+                self.emit_state_snapshot()
                 return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self._closing or self._settings.local_only_mode:
+                    return
+                if self._live_client.is_session_expired_error(exc):
+                    await self._session_manager.clear_resumption_handle(self._session_id)
+                    if transient_retries < 2:
+                        transient_retries += 1
+                        try:
+                            await self._connect_live_with_context()
+                            continue
+                        except Exception as reconnect_exc:  # noqa: BLE001
+                            exc = reconnect_exc
                 if (
                     self._live_client.is_grounding_quota_error(exc)
                     and self._live_client.downgrade_google_search()
@@ -777,7 +905,9 @@ class OmniOrchestrator:
                         error=type(exc).__name__,
                     )
                     try:
-                        await asyncio.sleep(0.6)
+                        await asyncio.sleep(0.4)
+                        if self._closing or self._settings.local_only_mode:
+                            return
                         await self._connect_live_with_context()
                         self.emit_state_snapshot()
                         continue
@@ -785,17 +915,19 @@ class OmniOrchestrator:
                         exc = reconnect_exc
 
                 _LOGGER.warning("orchestrator.live_loop_failed", error=type(exc).__name__)
-                active_key = self._key_manager.get_active_key()
-                if active_key is not None:
-                    self._key_manager.report_failure(active_key, exc=exc)
-                self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
-                self._start_background_recovery()
+                if not self._closing and not self._settings.local_only_mode:
+                    active_key = self._key_manager.get_active_key()
+                    if active_key is not None:
+                        self._key_manager.report_failure(active_key, exc=exc)
+                    self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
+                    self._start_background_recovery()
                 self.emit_state_snapshot()
                 return
 
     async def close(self) -> None:
         """Cancel background tasks and close Live client, MCP router, and SQLite store."""
         self._closing = True
+        self._pending_challenge = None
         with contextlib.suppress(Exception):
             await self._flush_pending_live_assistant_turn()
         for attr in ("_triage_task", "_offline_turn_task", "_recovery_task", "_receive_task"):
@@ -806,8 +938,15 @@ class OmniOrchestrator:
                     await task
                 setattr(self, attr, None)
 
+        for aux in list(self._aux_tasks):
+            if not aux.done():
+                aux.cancel()
+            with contextlib.suppress(BaseException):
+                await aux
+        self._aux_tasks.clear()
+
         for cid in list(self._tool_tasks.keys()):
-            self._cancelled_call_ids.add(cid)
+            self._mark_call_cancelled(cid)
             self._mcp_router.cancel_tool_call(cid)
             task = self._tool_tasks.pop(cid, None)
             if task is not None and not task.done():
@@ -815,26 +954,55 @@ class OmniOrchestrator:
                 with contextlib.suppress(BaseException):
                     await task
 
-        await self._live_client.close()
-        await self._mcp_router.close()
-        await self._memory_store.close()
+        for label, closer in (
+            ("live_client", self._live_client.close),
+            ("mcp_router", self._mcp_router.close),
+            ("memory_store", self._memory_store.close),
+        ):
+            try:
+                await closer()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "orchestrator.close_resource_failed",
+                    resource=label,
+                    error=str(exc),
+                )
         self._started = False
+
+    def _mark_call_cancelled(self, call_id: str) -> None:
+        self._cancelled_call_ids[call_id] = None
+        while len(self._cancelled_call_ids) > 1024:
+            self._cancelled_call_ids.pop(next(iter(self._cancelled_call_ids)))
 
     def update_foreground_metadata(
         self,
         *,
         foreground_process: str | None = None,
         foreground_window_title: str | None = None,
-        resolved_target_label: str | None = None,
-        target_app_allowlisted: bool = True,
-        target_may_have_unsaved_state: bool = False,
+        resolved_target_label: Any = _UNSET,
+        target_app_allowlisted: bool | None = None,
+        target_may_have_unsaved_state: bool | None = None,
     ) -> None:
-        """Update cached foreground OS context used by PolicyEngine evaluations."""
+        """Update cached foreground OS context while preserving omitted flags for same process."""
+        proc_changed = (
+            foreground_process is not None
+            and foreground_process.strip().lower()
+            != (self._foreground_process or "").strip().lower()
+        )
         self._foreground_process = foreground_process
         self._foreground_window_title = foreground_window_title
-        self._resolved_target_label = resolved_target_label
-        self._target_app_allowlisted = target_app_allowlisted
-        self._target_may_have_unsaved_state = target_may_have_unsaved_state
+        if resolved_target_label is not _UNSET:
+            self._resolved_target_label = resolved_target_label
+        elif proc_changed:
+            self._resolved_target_label = None
+        if target_app_allowlisted is not None:
+            self._target_app_allowlisted = target_app_allowlisted
+        elif proc_changed:
+            self._target_app_allowlisted = True
+        if target_may_have_unsaved_state is not None:
+            self._target_may_have_unsaved_state = target_may_have_unsaved_state
+        elif proc_changed:
+            self._target_may_have_unsaved_state = False
 
     async def push_context_update(
         self,
@@ -874,12 +1042,16 @@ class OmniOrchestrator:
     async def trigger_manual_barge_in(self) -> bool:
         """Immediately halt playback and notify Gemini Live when active speech/tools exist."""
         self._echo_safe_streak = 0
+        self._playback_ref_queue.clear()
+        barge_metrics = self._fsm.trigger_barge_in_if_active(reason="explicit_barge_in")
         with contextlib.suppress(Exception):
             await self._flush_pending_live_assistant_turn()
-        if self._fsm.state in {VoiceState.MODEL_SPEAKING, VoiceState.ASYNC_TOOL_RUNNING}:
-            self._fsm.trigger_barge_in(reason="explicit_barge_in")
+        if barge_metrics is not None:
             if self._live_client.connected and not self._circuit_breaker.is_open:
-                await self._live_client.send_barge_in_signal()
+                try:
+                    await self._live_client.send_barge_in_signal()
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("orchestrator.barge_in_signal_failed", error=type(exc).__name__)
             self.emit_state_snapshot()
             return True
         self._ring_buffer.flush()
@@ -906,6 +1078,23 @@ class OmniOrchestrator:
             self._echo_safe_streak = 0
         return False
 
+    def _utterance_buf_for(self, origin: ConfirmationOrigin) -> bytearray:
+        return (
+            self._android_utterance_buffer
+            if origin == ConfirmationOrigin.ANDROID_MIC
+            else self._offline_utterance_buffer
+        )
+
+    def _vad_for(self, origin: ConfirmationOrigin) -> VadDetector:
+        return self._android_vad if origin == ConfirmationOrigin.ANDROID_MIC else self._vad
+
+    def _wake_for(self, origin: ConfirmationOrigin) -> WakeWordEngine:
+        return (
+            self._android_wake_word
+            if origin == ConfirmationOrigin.ANDROID_MIC
+            else self._wake_word
+        )
+
     async def _stream_or_buffer_frame(
         self,
         conditioned: bytes,
@@ -913,8 +1102,9 @@ class OmniOrchestrator:
         vad_ended: bool,
         origin: ConfirmationOrigin,
     ) -> None:
-        if len(self._offline_utterance_buffer) < 640_000:
-            self._offline_utterance_buffer.extend(conditioned)
+        buf = self._utterance_buf_for(origin)
+        if len(buf) < 640_000:
+            buf.extend(conditioned)
 
         if not self.is_offline_active():
             connected = self._live_client.connected or await self.ensure_live_connected()
@@ -924,17 +1114,14 @@ class OmniOrchestrator:
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.warning("orchestrator.stream_frame_failed", error=type(exc).__name__)
                     self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
+                    self._start_background_recovery()
 
         if vad_ended and origin in _TRUSTED_MIC_ORIGINS:
-            utterance_pcm = bytes(self._offline_utterance_buffer)
-            self._offline_utterance_buffer.clear()
-            self._fsm.transition(VoiceState.FOLLOWUP_WINDOW, reason="vad_endpoint_reached")
-            self.emit_state_snapshot()
-            if (
-                self.is_offline_active()
-                and len(utterance_pcm) >= INPUT_FRAME_BYTES * 5
-                and (self._offline_turn_task is None or self._offline_turn_task.done())
-            ):
+            utterance_pcm = bytes(buf)
+            buf.clear()
+            if self.is_offline_active() and len(utterance_pcm) >= INPUT_FRAME_BYTES * 5:
+                if self._offline_turn_task is not None and not self._offline_turn_task.done():
+                    self._offline_turn_task.cancel()
                 self._offline_turn_task = asyncio.create_task(
                     self._run_offline_utterance_task(utterance_pcm, origin=origin)
                 )
@@ -988,68 +1175,102 @@ class OmniOrchestrator:
         if self._paused or self._acoustic_frontend.muted:
             return conditioned
 
-        if self._fsm.state == VoiceState.LISTENING:
-            if self._fsm.check_prespeech_timeout() is not None:
-                self.emit_state_snapshot()
-        elif self._fsm.state == VoiceState.FOLLOWUP_WINDOW and (
-            self._fsm.check_followup_timeout() is not None
-        ):
-            self.emit_state_snapshot()
+        async with self._audio_lock:
+            vad_inst = self._vad_for(origin)
+            wake_inst = self._wake_for(origin)
+            buf = self._utterance_buf_for(origin)
 
-        if self._fsm.state == VoiceState.IDLE_WAKEWORD:
-            if self._listening_mode == ListeningMode.WAKE_WORD:
-                det = self._wake_word.process_frame(conditioned)
-                if det.detected:
-                    self._fsm.transition(
-                        VoiceState.LISTENING,
-                        reason=f"wake:{det.phrase or 'omni'}",
-                    )
+            if self._fsm.state == VoiceState.LISTENING:
+                if self._fsm.check_prespeech_timeout() is not None:
                     self.emit_state_snapshot()
-                return conditioned
-            # DIRECT_TALK: inspect VAD directly to avoid wake-word stall
-            vad_event = self._vad.process_frame(conditioned)
-            if not (vad_event.just_started or vad_event.speech_active):
-                return conditioned
-            self._fsm.transition(VoiceState.LISTENING, reason="direct_talk_vad")
-            self._fsm.transition(VoiceState.STREAMING_AUDIO, reason="vad_speech_onset")
-            self._offline_utterance_buffer.clear()
-            self.emit_state_snapshot()
-            await self._stream_or_buffer_frame(
-                conditioned, vad_ended=vad_event.just_ended, origin=origin
-            )
-            return conditioned
-
-        vad_event = self._vad.process_frame(conditioned)
-
-        if self._fsm.state in {VoiceState.MODEL_SPEAKING, VoiceState.ASYNC_TOOL_RUNNING}:
-            vad_active = vad_event.just_started or vad_event.speech_active
-            if self._should_trigger_speaker_barge_in(
-                vad_active=vad_active,
-                conditioned_rms=self._last_input_rms,
+            elif self._fsm.state == VoiceState.FOLLOWUP_WINDOW and (
+                self._fsm.check_followup_timeout() is not None
             ):
-                self._fsm.trigger_barge_in(reason="vad_barge_in")
-                self._offline_utterance_buffer.clear()
                 self.emit_state_snapshot()
-                if self._live_client.connected and not self._circuit_breaker.is_open:
-                    await self._live_client.send_barge_in_signal()
-                await self._stream_or_buffer_frame(
-                    conditioned, vad_ended=False, origin=origin
+
+            if self._fsm.state == VoiceState.IDLE_WAKEWORD:
+                if self._listening_mode == ListeningMode.WAKE_WORD:
+                    det = wake_inst.process_frame(conditioned)
+                    if det.detected:
+                        self._fsm.transition_if(
+                            frozenset({VoiceState.IDLE_WAKEWORD}),
+                            VoiceState.LISTENING,
+                            reason=f"wake:{det.phrase or 'omni'}",
+                        )
+                        self.emit_state_snapshot()
+                    return conditioned
+                vad_event = vad_inst.process_frame(conditioned)
+                if not (vad_event.just_started or vad_event.speech_active):
+                    return conditioned
+                self._fsm.transition_if(
+                    frozenset({VoiceState.IDLE_WAKEWORD}),
+                    VoiceState.LISTENING,
+                    reason="direct_talk_vad",
                 )
+                self._fsm.transition_if(
+                    frozenset({VoiceState.LISTENING}),
+                    VoiceState.STREAMING_AUDIO,
+                    reason="vad_speech_onset",
+                )
+                buf.clear()
+                self.emit_state_snapshot()
+                await self._stream_or_buffer_frame(
+                    conditioned, vad_ended=vad_event.just_ended, origin=origin
+                )
+                return conditioned
+
+            vad_event = vad_inst.process_frame(conditioned)
+
+            if self._fsm.state in {VoiceState.MODEL_SPEAKING, VoiceState.ASYNC_TOOL_RUNNING}:
+                vad_active = vad_event.just_started or vad_event.speech_active
+                if self._should_trigger_speaker_barge_in(
+                    vad_active=vad_active,
+                    conditioned_rms=self._last_input_rms,
+                ):
+                    self._playback_ref_queue.clear()
+                    barge = self._fsm.trigger_barge_in_if_active(reason="vad_barge_in")
+                    if barge is not None:
+                        buf.clear()
+                        self.emit_state_snapshot()
+                        if self._live_client.connected and not self._circuit_breaker.is_open:
+                            try:
+                                await self._live_client.send_barge_in_signal()
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug(
+                                    "orchestrator.barge_in_signal_failed",
+                                    error=type(exc).__name__,
+                                )
+                        await self._stream_or_buffer_frame(
+                            conditioned, vad_ended=False, origin=origin
+                        )
+                return conditioned
+
+            if self._fsm.state in {VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW} and (
+                vad_event.just_started or vad_event.speech_active
+            ):
+                if self._ring_buffer.available_bytes() > 0:
+                    self._playback_ref_queue.clear()
+                    self._ring_buffer.flush()
+                buf.clear()
+                self._fsm.transition_if(
+                    frozenset({VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW}),
+                    VoiceState.STREAMING_AUDIO,
+                    reason="vad_speech_onset",
+                )
+                self.emit_state_snapshot()
+
+            if self._fsm.state == VoiceState.STREAMING_AUDIO:
+                await self._stream_or_buffer_frame(
+                    conditioned, vad_ended=vad_event.just_ended, origin=origin
+                )
+
             return conditioned
 
-        if self._fsm.state in {VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW} and (
-            vad_event.just_started or vad_event.speech_active
-        ):
-            self._offline_utterance_buffer.clear()
-            self._fsm.transition(VoiceState.STREAMING_AUDIO, reason="vad_speech_onset")
-            self.emit_state_snapshot()
-
-        if self._fsm.state == VoiceState.STREAMING_AUDIO:
-            await self._stream_or_buffer_frame(
-                conditioned, vad_ended=vad_event.just_ended, origin=origin
-            )
-
-        return conditioned
+    def _wall_clock_ms(self) -> int:
+        wall_fn = getattr(self._policy_engine.nonce_manager, "_wall_clock", None)
+        if callable(wall_fn):
+            return int(float(wall_fn()) * 1000.0)
+        return int(time.time() * 1000)
 
     async def handle_user_transcript(
         self,
@@ -1066,41 +1287,75 @@ class OmniOrchestrator:
                 quarantine=origin not in _TRUSTED_MIC_ORIGINS,
             )
 
-        if origin in _TRUSTED_MIC_ORIGINS and self._wake_word.matches_sleep_phrase(transcript):
-            self._pending_challenge = None
-            self._fsm.handle_sleep_phrase()
-            return True
+        async with self._challenge_lock:
+            if origin in _TRUSTED_MIC_ORIGINS and self._wake_word.matches_sleep_phrase(transcript):
+                self._pending_challenge = None
+                self._fsm.handle_sleep_phrase()
+                self.emit_state_snapshot()
+                return True
 
-        pending = self._pending_challenge
-        if pending is None:
-            return False
-        if pending.call_id in self._cancelled_call_ids:
-            self._pending_challenge = None
-            return False
+            pending = self._pending_challenge
+            if pending is None:
+                return False
+            now_ms = self._wall_clock_ms()
+            if (
+                pending.call_id in self._cancelled_call_ids
+                or now_ms > pending.challenge.expires_at_epoch_ms
+            ):
+                self._pending_challenge = None
+                self._emit_ui_event(
+                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
+                )
+                self.emit_state_snapshot()
+                return False
 
-        if _NEGATIVE_CANCEL_RE.search(transcript) and origin in _TRUSTED_MIC_ORIGINS:
-            self._pending_challenge = None
-            self._emit_ui_event(
-                {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-            )
-            self.emit_state_snapshot()
-            return False
+            if _NEGATIVE_CANCEL_RE.search(transcript) and origin in _TRUSTED_MIC_ORIGINS:
+                self._pending_challenge = None
+                self._emit_ui_event(
+                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
+                )
+                self.emit_state_snapshot()
+                return False
 
-        if not _AFFIRMATIVE_CONFIRM_RE.search(transcript):
-            return False
+            if not _AFFIRMATIVE_CONFIRM_RE.search(transcript):
+                return False
 
-        # CRITICAL SECURITY BOUNDARY: UNTRUSTED_TEXT or notifications NEVER authorize Tier-2!
-        if origin not in _TRUSTED_MIC_ORIGINS:
-            _LOGGER.warning(
-                "orchestrator.blocked_tier2_untrusted_origin",
-                origin=origin.value,
-                tool_name=pending.tool_name,
-            )
-            # Evaluate with untrusted origin so PolicyEngine burns the nonce & audits injection!
-            self._policy_engine.evaluate(
+            # CRITICAL SECURITY BOUNDARY: UNTRUSTED_TEXT or notifications NEVER authorize Tier-2!
+            if origin not in _TRUSTED_MIC_ORIGINS:
+                _LOGGER.warning(
+                    "orchestrator.blocked_tier2_untrusted_origin",
+                    origin=origin.value,
+                    tool_name=pending.tool_name,
+                )
+                self._policy_engine.evaluate(
+                    PolicyEvaluationRequest(
+                        tool_name=pending.tool_name,
+                        args=pending.args,
+                        platform=pending.platform,
+                        session_id=self._session_id,
+                        actor=pending.actor,
+                        confirmation_nonce=pending.challenge.nonce,
+                        confirmation_origin=origin,
+                        foreground_process=pending.foreground_process,
+                        foreground_window_title=pending.foreground_window_title,
+                        resolved_target_label=pending.resolved_target_label,
+                        target_app_allowlisted=pending.target_app_allowlisted,
+                        target_may_have_unsaved_state=pending.target_may_have_unsaved_state,
+                    )
+                )
+                self._pending_challenge = None
+                self._emit_ui_event(
+                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
+                )
+                self.emit_state_snapshot()
+                return False
+
+            approved_args = dict(pending.args)
+            approved_args["confirmationNonce"] = pending.challenge.nonce
+            decision = self._policy_engine.evaluate(
                 PolicyEvaluationRequest(
                     tool_name=pending.tool_name,
-                    args=pending.args,
+                    args=approved_args,
                     platform=pending.platform,
                     session_id=self._session_id,
                     actor=pending.actor,
@@ -1114,37 +1369,12 @@ class OmniOrchestrator:
                 )
             )
             self._pending_challenge = None
-            self._emit_ui_event(
-                {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-            )
-            self.emit_state_snapshot()
-            return False
-
-        approved_args = dict(pending.args)
-        approved_args["confirmationNonce"] = pending.challenge.nonce
-        decision = self._policy_engine.evaluate(
-            PolicyEvaluationRequest(
-                tool_name=pending.tool_name,
-                args=approved_args,
-                platform=pending.platform,
-                session_id=self._session_id,
-                actor=pending.actor,
-                confirmation_nonce=pending.challenge.nonce,
-                confirmation_origin=origin,
-                foreground_process=pending.foreground_process,
-                foreground_window_title=pending.foreground_window_title,
-                resolved_target_label=pending.resolved_target_label,
-                target_app_allowlisted=pending.target_app_allowlisted,
-                target_may_have_unsaved_state=pending.target_may_have_unsaved_state,
-            )
-        )
-        self._pending_challenge = None
-        if not decision.allowed or pending.call_id in self._cancelled_call_ids:
-            self._emit_ui_event(
-                {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-            )
-            self.emit_state_snapshot()
-            return False
+            if not decision.allowed or pending.call_id in self._cancelled_call_ids:
+                self._emit_ui_event(
+                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
+                )
+                self.emit_state_snapshot()
+                return False
 
         envelope = await self._mcp_router.dispatch(
             call_id=f"{pending.call_id}_confirmed",
@@ -1178,7 +1408,11 @@ class OmniOrchestrator:
                 tool_name=pending.tool_name,
             )
             return False
-        if self._live_client.connected and not self._circuit_breaker.is_open:
+        if (
+            pending.source_mode == "live"
+            and self._live_client.connected
+            and not self._circuit_breaker.is_open
+        ):
             await self._live_client.send_tool_response(
                 call_id=pending.call_id,
                 name=pending.tool_name,
@@ -1206,13 +1440,30 @@ class OmniOrchestrator:
                 "source": "console",
             }
         )
-        if self._pending_challenge is not None or self._wake_word.matches_sleep_phrase(cleaned):
+        is_sleep = self._wake_word.matches_sleep_phrase(cleaned)
+        pending = self._pending_challenge
+        now_ms = self._wall_clock_ms()
+        if pending is not None and now_ms > pending.challenge.expires_at_epoch_ms:
+            self._pending_challenge = None
+            self._emit_ui_event(
+                {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
+            )
+            self.emit_state_snapshot()
+            pending = None
+
+        if is_sleep or (
+            pending is not None
+            and len(cleaned.split()) <= 4
+            and (
+                _AFFIRMATIVE_CONFIRM_RE.search(cleaned) is not None
+                or _NEGATIVE_CANCEL_RE.search(cleaned) is not None
+            )
+        ):
             resolved = await self.handle_user_transcript(
                 cleaned,
                 origin=ConfirmationOrigin.USER_MIC,
             )
-            if resolved or self._pending_challenge is None:
-                return {"ok": True, "mode": "control", "resolved": resolved}
+            return {"ok": True, "mode": "control", "resolved": resolved}
 
         if not self.is_offline_active():
             connected = self._live_client.connected or await self.ensure_live_connected()
@@ -1222,7 +1473,9 @@ class OmniOrchestrator:
                     return {"ok": True, "mode": "cloud_live"}
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.warning("orchestrator.text_turn_live_failed", error=type(exc).__name__)
+                    await self._live_client.close()
                     self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
+                    self._start_background_recovery()
 
         offline_res = await self.handle_offline_voice_turn(
             transcript=cleaned,
@@ -1292,7 +1545,7 @@ class OmniOrchestrator:
             if hub_env.ok and tool_name == "memory.remember":
                 self._emit_ui_event({"type": "memories_updated"})
                 with contextlib.suppress(RuntimeError):
-                    asyncio.create_task(self.refresh_system_context())
+                    self._track_aux_awaitable(self.refresh_system_context())
             return hub_env
 
         req = PolicyEvaluationRequest(
@@ -1386,6 +1639,55 @@ class OmniOrchestrator:
             arguments=args,
             scheduling=spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE,
         )
+        if (
+            not envelope.ok
+            and envelope.error is not None
+            and envelope.error.code == ToolErrorCode.POLICY_TIER_2_REQUIRED
+            and effective_call_id not in self._cancelled_call_ids
+        ):
+            err_summary = envelope.error.message
+            challenge = envelope.confirmation_challenge
+            if challenge is None:
+                challenge = self._policy_engine.nonce_manager.issue(
+                    tool_name, args, err_summary
+                )
+                envelope = envelope.model_copy(
+                    update={
+                        "security_tier": SecurityTier.TIER_2,
+                        "confirmation_challenge": challenge,
+                    }
+                )
+            self._pending_challenge = PendingTier2Challenge(
+                challenge=challenge,
+                tool_name=tool_name,
+                args=dict(args),
+                platform=target_platform,
+                call_id=effective_call_id,
+                actor=effective_actor,
+                foreground_process=fg_proc,
+                foreground_window_title=fg_title,
+                resolved_target_label=(
+                    err_summary if tool_name == "ui.click" else target_label
+                ),
+                target_app_allowlisted=(
+                    False if tool_name == "app.launch" else self._target_app_allowlisted
+                ),
+                target_may_have_unsaved_state=(
+                    True if tool_name == "app.focus" else self._target_may_have_unsaved_state
+                ),
+                source_mode="live",
+            )
+            self._emit_ui_event(
+                {
+                    "type": "tier2_challenge",
+                    "nonce": challenge.nonce,
+                    "toolName": tool_name,
+                    "summary": challenge.summary,
+                    "expiresAtEpochMs": challenge.expires_at_epoch_ms,
+                    "ttlSeconds": challenge.ttl_seconds,
+                }
+            )
+            self.emit_state_snapshot()
         self._emit_ui_event(
             {
                 "type": "tool_event",
@@ -1431,11 +1733,13 @@ class OmniOrchestrator:
             _LOGGER.info("orchestrator.tool_task_cancelled", call_id=call_id, tool_name=tool_name)
             return
         finally:
-            self._tool_tasks.pop(call_id, None)
+            current = asyncio.current_task()
+            if current is None or self._tool_tasks.get(call_id) is current:
+                self._tool_tasks.pop(call_id, None)
 
     def _cancel_tool_calls(self, call_ids: list[str]) -> None:
         for cid in call_ids:
-            self._cancelled_call_ids.add(cid)
+            self._mark_call_cancelled(cid)
             self._mcp_router.cancel_tool_call(cid)
             self._mcp_router.cancel_tool_call(f"{cid}_confirmed")
             if (
@@ -1458,12 +1762,20 @@ class OmniOrchestrator:
 
         if msg.tool_call_cancellation is not None and msg.tool_call_cancellation.ids:
             self._cancel_tool_calls(list(msg.tool_call_cancellation.ids))
-            if self._fsm.state == VoiceState.ASYNC_TOOL_RUNNING:
-                self._fsm.trigger_barge_in(reason="tool_call_cancellation")
+            self._fsm.trigger_barge_in_if_active(reason="tool_call_cancellation")
 
         if msg.tool_call is not None and msg.tool_call.function_calls:
-            if self._fsm.state in {VoiceState.STREAMING_AUDIO, VoiceState.MODEL_SPEAKING}:
-                self._fsm.transition(VoiceState.ASYNC_TOOL_RUNNING, reason="non_blocking_tool_call")
+            self._fsm.transition_if(
+                frozenset(
+                    {
+                        VoiceState.LISTENING,
+                        VoiceState.STREAMING_AUDIO,
+                        VoiceState.MODEL_SPEAKING,
+                    }
+                ),
+                VoiceState.ASYNC_TOOL_RUNNING,
+                reason="non_blocking_tool_call",
+            )
             for fn_call in msg.tool_call.function_calls:
                 fn_name = fn_call.name or ""
                 if not fn_name:
@@ -1522,19 +1834,36 @@ class OmniOrchestrator:
                     if part.inline_data is not None and part.inline_data.data:
                         self._ring_buffer.write(bytes(part.inline_data.data))
                         wrote_audio = True
-                if wrote_audio and self._fsm.state in {
-                    VoiceState.STREAMING_AUDIO,
-                    VoiceState.ASYNC_TOOL_RUNNING,
-                }:
-                    self._fsm.transition(VoiceState.MODEL_SPEAKING, reason="server_audio_chunk")
+                if wrote_audio:
+                    self._fsm.transition_if(
+                        frozenset(
+                            {
+                                VoiceState.LISTENING,
+                                VoiceState.STREAMING_AUDIO,
+                                VoiceState.ASYNC_TOOL_RUNNING,
+                                VoiceState.FOLLOWUP_WINDOW,
+                            }
+                        ),
+                        VoiceState.MODEL_SPEAKING,
+                        reason="server_audio_chunk",
+                    )
                     self.emit_state_snapshot()
             if sc.turn_complete:
                 await self._flush_pending_live_assistant_turn()
-                if self._fsm.state in {
-                    VoiceState.MODEL_SPEAKING,
-                    VoiceState.STREAMING_AUDIO,
-                }:
-                    self._fsm.transition(VoiceState.FOLLOWUP_WINDOW, reason="turn_complete")
+                if (
+                    self._fsm.transition_if(
+                        frozenset(
+                            {
+                                VoiceState.MODEL_SPEAKING,
+                                VoiceState.STREAMING_AUDIO,
+                                VoiceState.ASYNC_TOOL_RUNNING,
+                            }
+                        ),
+                        VoiceState.FOLLOWUP_WINDOW,
+                        reason="turn_complete",
+                    )
+                    is not None
+                ):
                     self.emit_state_snapshot()
 
     async def handle_offline_voice_turn(
@@ -1609,19 +1938,21 @@ class OmniOrchestrator:
             if tr.ok and tr.tool_name == "memory.remember":
                 self._emit_ui_event({"type": "memories_updated"})
             if tr.confirmation_challenge is not None:
-                self._pending_challenge = PendingTier2Challenge(
-                    challenge=tr.confirmation_challenge,
-                    tool_name=tr.tool_name,
-                    args=dict(result.decision.arguments),
-                    platform=tr.platform,
-                    call_id=f"offline_t2_{int(time.time() * 1000)}",
-                    actor=f"ollama:{self._model_router.select_ollama_model()}",
-                    foreground_process=self._foreground_process,
-                    foreground_window_title=self._foreground_window_title,
-                    resolved_target_label=self._resolved_target_label,
-                    target_app_allowlisted=self._target_app_allowlisted,
-                    target_may_have_unsaved_state=self._target_may_have_unsaved_state,
-                )
+                async with self._challenge_lock:
+                    self._pending_challenge = PendingTier2Challenge(
+                        challenge=tr.confirmation_challenge,
+                        tool_name=tr.tool_name,
+                        args=dict(result.decision.arguments),
+                        platform=tr.platform,
+                        call_id=f"offline_t2_{int(time.time() * 1000)}",
+                        actor=f"ollama:{self._model_router.select_ollama_model()}",
+                        foreground_process=self._foreground_process,
+                        foreground_window_title=self._foreground_window_title,
+                        resolved_target_label=self._resolved_target_label,
+                        target_app_allowlisted=self._target_app_allowlisted,
+                        target_may_have_unsaved_state=self._target_may_have_unsaved_state,
+                        source_mode="offline",
+                    )
                 self._emit_ui_event(
                     {
                         "type": "tier2_challenge",
@@ -1662,5 +1993,17 @@ class OmniOrchestrator:
         )
         if result.tts_pcm_24khz:
             self._ring_buffer.write(result.tts_pcm_24khz)
+            self._fsm.transition_if(
+                frozenset(
+                    {
+                        VoiceState.LISTENING,
+                        VoiceState.STREAMING_AUDIO,
+                        VoiceState.FOLLOWUP_WINDOW,
+                        VoiceState.ASYNC_TOOL_RUNNING,
+                    }
+                ),
+                VoiceState.MODEL_SPEAKING,
+                reason="offline_tts",
+            )
         self.emit_state_snapshot()
         return result

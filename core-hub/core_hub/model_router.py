@@ -137,11 +137,22 @@ def _live_version_sort_key(model_id: str) -> tuple[int, int, int, str]:
 async def default_list_gemini_models(api_key: str) -> list[Any]:
     """Query google-genai models.list() on v1beta using explicit api_key authentication."""
     client = build_genai_client(api_key)
-    pager = await client.aio.models.list()
-    items: list[Any] = []
-    async for model in pager:
-        items.append(model)
-    return items
+    try:
+        pager = await client.aio.models.list()
+        items: list[Any] = []
+        async for model in pager:
+            items.append(model)
+        return items
+    finally:
+        aio_obj = getattr(client, "aio", None)
+        aclose_fn = getattr(aio_obj, "aclose", None) if aio_obj is not None else None
+        try:
+            if callable(aclose_fn):
+                await aclose_fn()
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 async def default_fetch_ollama_tags(base_url: str) -> list[str]:
@@ -281,16 +292,35 @@ class AdaptiveModelRouter:
                 and not rec.capability.is_offline_ollama
             )
 
-    async def discover_models(self, *, force: bool = False) -> list[ModelCapability]:
+    def supports_thinking(self, model_id: str) -> bool:
+        """Return True when model_id natively supports ThinkingConfig."""
+        cleaned = _strip_model_prefix(model_id)
+        with self._lock:
+            rec = self._records.get(cleaned)
+            if rec is not None:
+                return rec.capability.supports_thinking
+        return "thinking" in cleaned.lower()
+
+    async def discover_models(
+        self,
+        *,
+        force: bool = False,
+        raise_on_error: bool = False,
+    ) -> list[ModelCapability]:
         """Query Gemini models.list() and local Ollama /api/tags with 30m caching."""
         now = self._clock()
+        api_key = (
+            self._key_manager.get_active_key()
+            if self._key_manager is not None
+            else self._settings.gemini_api_key
+        )
         with self._lock:
             cache_valid = (
                 not force
                 and self._last_discovery_at is not None
                 and (now - self._last_discovery_at) < self._discovery_ttl_s
             )
-            if cache_valid:
+            if cache_valid and not self._settings.local_only_mode and api_key:
                 return [
                     r.capability
                     for r in self._records.values()
@@ -301,14 +331,8 @@ class AdaptiveModelRouter:
         with self._lock:
             self._discovered_ollama_models = list(ollama_tags)
 
-        api_key = (
-            self._key_manager.get_active_key()
-            if self._key_manager is not None
-            else self._settings.gemini_api_key
-        )
         if not api_key or self._settings.local_only_mode:
             with self._lock:
-                self._last_discovery_at = now
                 return [
                     r.capability
                     for r in self._records.values()
@@ -319,6 +343,8 @@ class AdaptiveModelRouter:
             raw_models = await self._list_models_fn(api_key)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("model_router.discovery_failed", error=type(exc).__name__)
+            if raise_on_error:
+                raise
             return [
                 r.capability
                 for r in self._records.values()
@@ -336,9 +362,17 @@ class AdaptiveModelRouter:
             model_id = _strip_model_prefix(str(raw_name))
             if not model_id or model_id in BANNED_LIVE_MODELS:
                 continue
-            # Count name-pattern fallbacks for diagnostic logging
-            actions = getattr(raw_model, "supported_actions", None) or getattr(
-                raw_model, "supported_generation_methods", None
+            actions = (
+                (
+                    raw_model.get("supported_actions")
+                    or raw_model.get("supportedActions")
+                    or raw_model.get("supported_generation_methods")
+                )
+                if isinstance(raw_model, dict)
+                else (
+                    getattr(raw_model, "supported_actions", None)
+                    or getattr(raw_model, "supported_generation_methods", None)
+                )
             )
             action_str = str(actions).lower() if actions else ""
             used_name_pattern = "bidigeneratecontent" not in action_str
@@ -410,7 +444,7 @@ class AdaptiveModelRouter:
 
         def _sort_key(
             rec: _ModelHealthRecord,
-        ) -> tuple[int, int, int, tuple[int, int, int, str], float]:
+        ) -> tuple[int, int, int, float, str]:
             tier = rec.capability.priority_tier
             if complex_workflow and tier == 2:
                 desired_bucket = 0
@@ -420,16 +454,15 @@ class AdaptiveModelRouter:
                 desired_bucket = 2
             else:
                 desired_bucket = tier
-            # Prefer configured primary / general conversational Live before specialized Live models
             penalty = _specialty_penalty(rec.capability.model_id)
             ver_maj, ver_min, stable, name = _live_version_sort_key(rec.capability.model_id)
-            ttfb = rec.ema_ttfb_ms if rec.ema_ttfb_ms is not None else 400.0
+            ttfb = round(rec.ema_ttfb_ms, 1) if rec.ema_ttfb_ms is not None else 400.0
             return (
                 desired_bucket,
                 penalty,
                 -ver_maj * 100 - ver_min * 10 - stable,
-                (0, 0, 0, name),
                 ttfb,
+                name,
             )
 
         healthy.sort(key=_sort_key)
@@ -535,6 +568,12 @@ class AdaptiveModelRouter:
                     delay_s=delay,
                     error=rec.last_error,
                 )
+                return
+
+            if (status_code is not None and status_code >= 400) or (error and error.strip()):
+                rec.failures += 1
+                rec.consecutive_errors += 1
+                rec.last_error = error or f"HTTP_{status_code}"
                 return
 
             if ttfb_ms is not None:

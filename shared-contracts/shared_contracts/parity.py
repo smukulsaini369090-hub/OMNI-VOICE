@@ -86,6 +86,26 @@ def export_json_schemas() -> dict[str, Any]:
         "title": "OMNI-VOICE Universal MCP Tool & Protocol Contracts",
         "version": CONTRACT_VERSION,
         "mcpProtocolVersion": MCP_PROTOCOL_VERSION,
+        "transports": {
+            "local": {
+                "type": "stdio",
+                "framing": "newline-delimited-json-rpc-2.0",
+                "stderrForLogs": True,
+            },
+            "remote": {
+                "type": "streamable_http",
+                "endpoint": "/mcp",
+                "requiredHeaders": [
+                    "Content-Type",
+                    "Accept",
+                    "Authorization",
+                    "MCP-Protocol-Version",
+                ],
+                "sessionHeader": "Mcp-Session-Id",
+                "tlsMinVersion": "1.3",
+                "legacySseBanned": True,
+            },
+        },
         "geminiLiveIntegration": {
             "defaultFunctionBehavior": "NON_BLOCKING",
             "schedulingPolicies": [p.value for p in SchedulingPolicy],
@@ -129,6 +149,56 @@ def load_canonical_schemas_json(schemas_path: Path | None = None) -> dict[str, A
     target = schemas_path or (Path(__file__).resolve().parents[2] / "SCHEMAS.json")
     loaded: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
     return loaded
+
+
+_CONSTRAINT_KEYS: tuple[str, ...] = (
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "enum",
+    "const",
+)
+
+
+def _compare_schema_node(
+    c_node: Any,
+    e_node: Any,
+    path: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(c_node, dict) or not isinstance(e_node, dict):
+        return
+
+    for key in _CONSTRAINT_KEYS:
+        if key in c_node:
+            # Handle integer|null enums exported via anyOf vs direct property
+            e_val = e_node.get(key)
+            if e_val is None and "anyOf" in e_node:
+                for branch in e_node["anyOf"]:
+                    if isinstance(branch, dict) and key in branch:
+                        e_val = branch[key]
+                        break
+            if key == "enum":
+                c_vals = [v for v in c_node[key] if v is not None]
+                if e_val != c_vals and e_val != c_node[key]:
+                    errors.append(f"{path}.{key} mismatch: {c_node[key]} != {e_val}")
+            elif e_val != c_node[key]:
+                errors.append(f"{path}.{key} mismatch: {c_node[key]} != {e_val}")
+
+    if "items" in c_node:
+        e_items = e_node.get("items")
+        if e_items is None and "anyOf" in e_node:
+            for branch in e_node["anyOf"]:
+                if isinstance(branch, dict) and "items" in branch:
+                    e_items = branch["items"]
+                    break
+        if isinstance(c_node["items"], dict) and isinstance(e_items, dict):
+            _compare_schema_node(c_node["items"], e_items, f"{path}.items", errors)
+        elif c_node["items"] != e_items:
+            errors.append(f"{path}.items mismatch: {c_node['items']} != {e_items}")
 
 
 def verify_registry_against_canonical_json(schemas_path: Path | None = None) -> list[str]:
@@ -182,9 +252,18 @@ def verify_registry_against_canonical_json(schemas_path: Path | None = None) -> 
             e_req = set(e_io.get("required", []))
             if c_req != e_req:
                 errors.append(f"{name}.{io_key}.required mismatch: {c_req} vs {e_req}")
-            c_props = set(c_io.get("properties", {}).keys())
-            e_props = set(e_io.get("properties", {}).keys())
+            c_props_dict = c_io.get("properties", {})
+            e_props_dict = e_io.get("properties", {})
+            c_props = set(c_props_dict.keys())
+            e_props = set(e_props_dict.keys())
             if c_props != e_props:
                 errors.append(f"{name}.{io_key}.properties mismatch: {c_props} vs {e_props}")
+            for prop_name in sorted(c_props & e_props):
+                _compare_schema_node(
+                    c_props_dict[prop_name],
+                    e_props_dict[prop_name],
+                    f"{name}.{io_key}.properties.{prop_name}",
+                    errors,
+                )
 
     return errors

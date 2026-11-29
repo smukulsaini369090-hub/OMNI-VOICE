@@ -136,3 +136,66 @@ def test_live_function_declarations_and_exported_schemas() -> None:
     assert exported["geminiLiveIntegration"]["allowedModels"] == list(ALLOWED_LIVE_MODELS)
     for banned in BANNED_LIVE_MODELS:
         assert banned not in exported["geminiLiveIntegration"]["allowedModels"]
+    assert "transports" in exported
+
+
+def test_schema_item_constraints_and_tool_result_and_headers_parity(tmp_path: Path) -> None:
+    from shared_contracts import UiClickInput
+
+    # MED-01: element-level constraints matching SCHEMAS.json
+    with pytest.raises(ValidationError):
+        UiClickInput.model_validate({"coordinates": [-1, 50]})
+
+    with pytest.raises(ValidationError):
+        AppLaunchInput.model_validate({"appIdentifier": "notepad", "launchArgs": ["x" * 257]})
+
+    # MED-03: ToolResult enforces ok vs error mutual consistency
+    with pytest.raises(ValidationError):
+        ToolResult[dict[str, Any]](
+            ok=False,
+            tool_name="system.media",
+            platform=OsPlatform.WINDOWS,
+            security_tier=SecurityTier.TIER_1,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latency_ms=1.0,
+            quarantined=False,
+            error=None,
+        )
+
+    with pytest.raises(ValidationError):
+        ToolResult[dict[str, Any]](
+            ok=True,
+            tool_name="system.media",
+            platform=OsPlatform.WINDOWS,
+            security_tier=SecurityTier.TIER_1,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latency_ms=1.0,
+            quarantined=False,
+            error=ToolError(
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message="Should not coexist with ok=True",
+                retryable=False,
+            ),
+        )
+
+    # MED-05: charset and reversed Accept orderings accepted
+    hdr = McpStreamableHttpHeaders.model_validate(
+        {
+            "Authorization": "Bearer test-token-value",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "text/event-stream, application/json",
+            "MCP-Protocol-Version": "2025-03-26",
+        }
+    )
+    assert "application/json" in hdr.content_type
+
+    # MED-02: parity validator detects constraint drift in SCHEMAS.json
+    raw = json.loads(SCHEMAS_PATH.read_text(encoding="utf-8"))
+    for tool in raw["tools"]:
+        if tool["name"] == "ui.click":
+            tool["inputSchema"]["properties"]["coordinates"]["items"]["minimum"] = 5
+    mutated = tmp_path / "mutated_SCHEMAS.json"
+    mutated.write_text(json.dumps(raw), encoding="utf-8")
+    drifted = verify_registry_against_canonical_json(mutated)
+    assert any("ui.click" in msg and "minimum" in msg for msg in drifted)
+

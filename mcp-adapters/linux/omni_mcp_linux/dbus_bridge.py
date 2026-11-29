@@ -99,7 +99,16 @@ async def _exec_linux_cmd(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise LinuxToolError(
+            ToolErrorCode.TIMEOUT,
+            f"Linux command timed out: {cmd[0]}",
+            retryable=True,
+        ) from exc
     return (
         int(proc.returncode or 0),
         out_b.decode("utf-8", errors="replace").strip(),
@@ -316,14 +325,56 @@ def _default_linux_dbus_probe() -> tuple[ListenerState, list[RawNotification], s
             [],
             "Session D-Bus unavailable (DBUS_SESSION_BUS_ADDRESS not set).",
         )
+    dunstctl = shutil.which("dunstctl")
+    if dunstctl:
+        try:
+            res = subprocess.run(  # noqa: S603
+                [dunstctl, "history"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                import json
+
+                payload = json.loads(res.stdout)
+                entries = payload.get("data", [[]])
+                notifs: list[RawNotification] = []
+                for group in entries:
+                    if not isinstance(group, list):
+                        continue
+                    for entry in group[:20]:
+                        if not isinstance(entry, dict):
+                            continue
+                        app = str((entry.get("appname") or {}).get("data") or "LinuxNotification")
+                        summary = str((entry.get("summary") or {}).get("data") or "")
+                        body = str((entry.get("body") or {}).get("data") or "")
+                        raw_id = entry.get("id", {}).get("data")
+                        notifs.append(
+                            RawNotification(
+                                app_name=app,
+                                title=summary,
+                                body=body,
+                                notification_id=str(raw_id) if raw_id is not None else None,
+                            )
+                        )
+                return ListenerState.ACTIVE_NATIVE, notifs, None
+        except Exception as exc:
+            _LOGGER.debug("linux_dunstctl_history_failed", error=str(exc))
+
     dbus_next, dbus_aio = _import_dbus_next()
     if dbus_next is None or dbus_aio is None:
         return (
             ListenerState.DEGRADED,
             [],
-            "dbus-next package is not installed on this Linux host.",
+            "dbus-next package and dunstctl history unavailable on this Linux host.",
         )
-    return ListenerState.ACTIVE_NATIVE, [], None
+    return (
+        ListenerState.DEGRADED,
+        [],
+        "No live notification history cache available (use dbus monitor or dunstctl).",
+    )
 
 
 class LinuxNotificationObserver:
