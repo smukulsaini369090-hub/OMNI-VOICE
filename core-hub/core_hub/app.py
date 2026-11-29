@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import secrets
+import signal
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from audio_pipeline.acoustic_frontend import DeviceProbeResult, probe_audio_devi
 from audio_pipeline.wire_spec import INPUT_FRAME_BYTES, OUTPUT_FRAME_BYTES, slice_pcm_frames
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 from shared_contracts import (
     MCP_PROTOCOL_VERSION,
     TOOL_REGISTRY,
@@ -31,6 +34,26 @@ from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.mcp_router import build_host_stdio_spoke_client
 from core_hub.orchestrator import OmniOrchestrator
+from core_hub.pairing import PairingWindowManager, build_pairing_qr_bundle
+
+
+class _AdminControlRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    action: str = Field(min_length=1, max_length=64)
+    value: Any = None
+
+
+class _MemoryUpsertRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    key: str = Field(min_length=1, max_length=80)
+    value: str = Field(min_length=1, max_length=500)
+    category: str = Field(default="preference", min_length=1, max_length=40)
+
+
+def _default_process_shutdown() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
 
 _LOGGER = structlog.get_logger(__name__)
 _inline_schema_defs = inline_schema_defs
@@ -150,6 +173,7 @@ def create_app(
     orchestrator: OmniOrchestrator | None = None,
     dotenv_path: Path | None = None,
     probe_keys_on_start: bool | None = None,
+    shutdown_handler: Callable[[], Any] | None = None,
 ) -> FastAPI:
     """Create the FastAPI Core Hub exposing /, /health, /mcp, /admin/reload-keys, /ws/audio."""
     cfg = settings if settings is not None else HubSettings.from_env(dotenv_path=dotenv_path)
@@ -169,6 +193,17 @@ def create_app(
         "input": cfg.input_device,
         "output": cfg.output_device,
     }
+    pairing_manager = PairingWindowManager()
+    shutdown_fn = shutdown_handler or _default_process_shutdown
+
+    def _resolve_ca_cert_path() -> Path | None:
+        if cfg.ca_cert_path is not None:
+            return cfg.ca_cert_path
+        fallback = Path("certs/ca.crt")
+        return fallback if fallback.is_file() else None
+
+    def _is_tls_ready() -> bool:
+        return _resolve_ca_cert_path() is not None and os.path.isfile("certs/server.crt")
 
     def _is_loopback_client(request: Request) -> bool:
         client = request.client
@@ -214,6 +249,10 @@ def create_app(
         snap["activeOutputDevice"] = selected_devices["output"] or (
             probe.default_output if probe else None
         )
+        p_stat = pairing_manager.status()
+        snap["pairingActive"] = p_stat["pairingActive"]
+        snap["pairingRemainingS"] = p_stat["pairingRemainingS"]
+        snap["tlsEnabled"] = _is_tls_ready()
         return snap
 
     @contextlib.asynccontextmanager
@@ -245,12 +284,34 @@ def create_app(
         if cfg.enable_background_triage:
             active_orchestrator.start_background_triage()
         if cfg.enable_desktop_audio:
+            def _on_audio_recovery(message: str, recovered: bool) -> None:
+                desktop_audio_error[0] = None if recovered else message
+                active_orchestrator._emit_ui_event(
+                    {
+                        "type": "notification",
+                        "id": f"audio_{int(time.time() * 1000)}",
+                        "appName": "OMNI Audio Engine",
+                        "urgency": "INFO" if recovered else "IMPORTANT",
+                        "payload": message,
+                    }
+                )
+                if recovered:
+                    async def _refresh_probe() -> None:
+                        cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
+                        active_orchestrator.emit_state_snapshot()
+
+                    with contextlib.suppress(RuntimeError):
+                        asyncio.create_task(_refresh_probe())
+                else:
+                    active_orchestrator.emit_state_snapshot()
+
             engine = DesktopAudioEngine(
                 ring_buffer=active_orchestrator.ring_buffer,
                 on_capture_frame=lambda frame: active_orchestrator.handle_user_audio_frame(
                     frame, origin=ConfirmationOrigin.USER_MIC
                 ),
                 on_playback_ref=active_orchestrator.push_playback_reference,
+                on_recovery_event=_on_audio_recovery,
                 config=DesktopAudioConfig(
                     input_device=cfg.input_device,
                     output_device=cfg.output_device,
@@ -408,6 +469,9 @@ def create_app(
             "muted": active_orchestrator.muted,
             "paused": active_orchestrator.paused,
             "liveConnected": active_orchestrator.live_client.connected,
+            "pairingActive": pairing_manager.is_active(),
+            "pairingRemainingS": pairing_manager.remaining_seconds(),
+            "tlsEnabled": _is_tls_ready(),
             "audio": {
                 "audioAvailable": audio_probe.audio_available,
                 "inputCount": len(audio_probe.input_devices),
@@ -419,13 +483,12 @@ def create_app(
             },
         }
 
-    @app.post("/admin/reload-keys")
-    async def admin_reload_keys(request: Request) -> JSONResponse:
+    async def _require_loopback_bearer(request: Request, endpoint: str) -> JSONResponse | None:
         await _ensure_store_ready()
         if not _is_loopback_client(request):
             return JSONResponse(
                 status_code=403,
-                content={"detail": "/admin/reload-keys is restricted to localhost clients"},
+                content={"detail": f"{endpoint} is restricted to localhost clients"},
             )
         token = _extract_bearer_token(request.headers)
         if not await _is_authorized_token(token, cfg, active_orchestrator):
@@ -434,6 +497,28 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
                 content={"detail": "Missing or invalid Bearer token"},
             )
+        return None
+
+    async def _serialize_memories() -> list[dict[str, str]]:
+        store = active_orchestrator.memory_store
+        if not store.is_initialized:
+            await store.initialize()
+        items = await store.list_memories(limit=100)
+        return [
+            {
+                "key": m.memory_key,
+                "category": m.category,
+                "value": m.value_text,
+                "updatedUtc": m.updated_utc,
+            }
+            for m in items
+        ]
+
+    @app.post("/admin/reload-keys")
+    async def admin_reload_keys(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/reload-keys")
+        if denied is not None:
+            return denied
         snapshots = await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
         return JSONResponse(
             status_code=200,
@@ -450,6 +535,194 @@ def create_app(
                     }
                     for s in snapshots
                 ],
+            },
+        )
+
+    @app.post("/admin/control")
+    async def admin_control(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/control")
+        if denied is not None:
+            return denied
+        try:
+            body = _AdminControlRequest.model_validate(await request.json())
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        act = body.action
+        if act == "toggle_listen":
+            next_paused = (
+                bool(body.value) if body.value is not None else not active_orchestrator.paused
+            )
+            active_orchestrator.set_paused(next_paused)
+        elif act == "toggle_mute":
+            next_muted = (
+                bool(body.value) if body.value is not None else not active_orchestrator.muted
+            )
+            active_orchestrator.set_muted(next_muted)
+        elif act == "set_listening_mode":
+            active_orchestrator.set_listening_mode(str(body.value or "direct_talk"))
+        elif act == "set_audio_profile":
+            active_orchestrator.set_audio_profile(str(body.value or "laptop_echo_safe"))
+        elif act == "set_local_only":
+            await active_orchestrator.set_local_only(bool(body.value))
+        elif act == "barge_in":
+            await active_orchestrator.trigger_manual_barge_in()
+        elif act == "enable_pairing":
+            ttl = int(body.value) if isinstance(body.value, (int, float)) else 300
+            pairing_manager.enable(ttl_seconds=ttl)
+            active_orchestrator.emit_state_snapshot()
+        elif act == "disable_pairing":
+            pairing_manager.disable()
+            active_orchestrator.emit_state_snapshot()
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"Unknown control action: {act}"},
+            )
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "action": act,
+                "paused": active_orchestrator.paused,
+                "muted": active_orchestrator.muted,
+                "audioProfile": active_orchestrator.audio_profile.value,
+                "listeningMode": active_orchestrator.listening_mode.value,
+                "circuitState": active_orchestrator.circuit_breaker.state.value,
+                **pairing_manager.status(),
+            },
+        )
+
+    @app.post("/admin/shutdown")
+    async def admin_shutdown(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/shutdown")
+        if denied is not None:
+            return denied
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.15, shutdown_fn)
+        return JSONResponse(status_code=200, content={"shuttingDown": True})
+
+    @app.get("/admin/memories")
+    async def admin_list_memories(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/memories")
+        if denied is not None:
+            return denied
+        memories = await _serialize_memories()
+        return JSONResponse(status_code=200, content={"memories": memories})
+
+    @app.post("/admin/memories")
+    async def admin_upsert_memory(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/memories")
+        if denied is not None:
+            return denied
+        try:
+            body = _MemoryUpsertRequest.model_validate(await request.json())
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        rec = await active_orchestrator.memory_store.upsert_memory(
+            body.key,
+            body.value,
+            category=body.category,
+        )
+        await active_orchestrator.refresh_system_context()
+        memories = await _serialize_memories()
+        active_orchestrator._emit_ui_event({"type": "memories_list", "memories": memories})
+        return JSONResponse(
+            status_code=200,
+            content={
+                "saved": True,
+                "memory": {
+                    "key": rec.memory_key,
+                    "category": rec.category,
+                    "value": rec.value_text,
+                    "updatedUtc": rec.updated_utc,
+                },
+            },
+        )
+
+    @app.delete("/admin/memories/{memory_key}")
+    async def admin_delete_memory(memory_key: str, request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/memories/{key}")
+        if denied is not None:
+            return denied
+        deleted = await active_orchestrator.memory_store.delete_memory(memory_key)
+        await active_orchestrator.refresh_system_context()
+        memories = await _serialize_memories()
+        active_orchestrator._emit_ui_event({"type": "memories_list", "memories": memories})
+        return JSONResponse(status_code=200, content={"deleted": deleted, "key": memory_key})
+
+    @app.delete("/admin/memories")
+    async def admin_clear_memories(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/memories")
+        if denied is not None:
+            return denied
+        removed = await active_orchestrator.memory_store.clear_memories()
+        await active_orchestrator.refresh_system_context()
+        active_orchestrator._emit_ui_event({"type": "memories_list", "memories": []})
+        return JSONResponse(status_code=200, content={"clearedCount": removed})
+
+    @app.post("/admin/pairing/enable")
+    async def admin_pairing_enable(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/pairing/enable")
+        if denied is not None:
+            return denied
+        pairing_manager.enable(ttl_seconds=300)
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(status_code=200, content=pairing_manager.status())
+
+    @app.post("/admin/pairing/disable")
+    async def admin_pairing_disable(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/admin/pairing/disable")
+        if denied is not None:
+            return denied
+        pairing_manager.disable()
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(status_code=200, content=pairing_manager.status())
+
+    @app.get("/pairing/payload")
+    async def pairing_payload(request: Request) -> JSONResponse:
+        denied = await _require_loopback_bearer(request, "/pairing/payload")
+        if denied is not None:
+            return denied
+        host_override = request.query_params.get("host")
+        port_override = request.url.port or 8765
+        bundle = build_pairing_qr_bundle(
+            port=port_override,
+            bearer_token=cfg.streamable_http_bearer_token,
+            ca_cert_path=_resolve_ca_cert_path(),
+            selected_ip=host_override,
+            tls_enabled=_is_tls_ready(),
+        )
+        return JSONResponse(
+            status_code=200,
+            content={**pairing_manager.status(), **bundle},
+        )
+
+    @app.get("/pairing/ca.crt")
+    async def pairing_ca_cert() -> Response:
+        if not pairing_manager.is_active():
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": (
+                        "Android pairing mode is disabled or expired. "
+                        "Enable the 5-minute pairing window in Operator Console first."
+                    )
+                },
+            )
+        ca_path = _resolve_ca_cert_path()
+        if ca_path is None or not ca_path.is_file():
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "CA certificate not found on Core Hub"},
+            )
+        return Response(
+            content=ca_path.read_bytes(),
+            media_type="application/x-x509-ca-cert",
+            headers={
+                "Content-Disposition": 'attachment; filename="omni-voice-ca.crt"',
+                "Cache-Control": "no-store",
             },
         )
 
@@ -868,7 +1141,9 @@ def create_app(
 
         sender_task = asyncio.create_task(_sender_loop())
         try:
-            await websocket.send_text(json.dumps(_build_enriched_ui_snapshot()))
+            initial_snap = _build_enriched_ui_snapshot()
+            initial_snap["memories"] = await _serialize_memories()
+            await websocket.send_text(json.dumps(initial_snap))
             while True:
                 raw_text = await websocket.receive_text()
                 try:
@@ -881,7 +1156,8 @@ def create_app(
                 if not isinstance(event, dict):
                     continue
                 ev_type = event.get("type")
-                if ev_type == "get_snapshot":
+                if ev_type in {"get_snapshot", "refresh_devices"}:
+                    cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
                     _enqueue_event({"type": "state_snapshot"})
                 elif ev_type == "toggle_listen":
                     next_paused = (
@@ -939,6 +1215,56 @@ def create_app(
                 elif ev_type == "reload_keys":
                     await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
                     _enqueue_event({"type": "state_snapshot"})
+                elif ev_type == "list_memories":
+                    mem_items = await _serialize_memories()
+                    await websocket.send_text(
+                        json.dumps({"type": "memories_list", "memories": mem_items})
+                    )
+                elif ev_type == "remember_memory":
+                    m_key = str(event.get("key") or "").strip()
+                    m_val = str(event.get("value") or "").strip()
+                    m_cat = str(event.get("category") or "preference").strip() or "preference"
+                    if m_key and m_val:
+                        await active_orchestrator.memory_store.upsert_memory(
+                            m_key, m_val, category=m_cat
+                        )
+                        await active_orchestrator.refresh_system_context()
+                        active_orchestrator._emit_ui_event(
+                            {"type": "memories_list", "memories": await _serialize_memories()}
+                        )
+                elif ev_type == "delete_memory":
+                    m_key = str(event.get("key") or "").strip()
+                    if m_key:
+                        await active_orchestrator.memory_store.delete_memory(m_key)
+                        await active_orchestrator.refresh_system_context()
+                        active_orchestrator._emit_ui_event(
+                            {"type": "memories_list", "memories": await _serialize_memories()}
+                        )
+                elif ev_type == "clear_memories":
+                    await active_orchestrator.memory_store.clear_memories()
+                    await active_orchestrator.refresh_system_context()
+                    active_orchestrator._emit_ui_event({"type": "memories_list", "memories": []})
+                elif ev_type in {"enable_pairing", "disable_pairing", "get_pairing_payload"}:
+                    if ev_type == "enable_pairing":
+                        pairing_manager.enable(ttl_seconds=int(event.get("ttlSeconds") or 300))
+                        active_orchestrator.emit_state_snapshot()
+                    elif ev_type == "disable_pairing":
+                        pairing_manager.disable()
+                        active_orchestrator.emit_state_snapshot()
+                    req_port = int(websocket.url.port or 8765)
+                    host_ip = str(event.get("hostIp") or "").strip() or None
+                    bundle = build_pairing_qr_bundle(
+                        port=req_port,
+                        bearer_token=cfg.streamable_http_bearer_token,
+                        ca_cert_path=_resolve_ca_cert_path(),
+                        selected_ip=host_ip,
+                        tls_enabled=_is_tls_ready(),
+                    )
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "pairing_bundle", **pairing_manager.status(), **bundle}
+                        )
+                    )
                 elif ev_type == "ping":
                     await websocket.send_text(json.dumps({"type": "pong", "ts": time.time()}))
         except WebSocketDisconnect:

@@ -52,6 +52,26 @@ class EphemeralTokenRecord:
     revoked: bool
 
 
+@dataclass(frozen=True, slots=True)
+class UserMemoryRecord:
+    """Persistent user preference or remembered fact stored in SQLite."""
+
+    memory_key: str
+    category: str
+    value_text: str
+    updated_utc: str
+
+
+def _sanitize_clean_memory_text(raw: str, *, source: str, max_chars: int = 500) -> str:
+    """Strip ANSI, control chars, bidi overrides, and breakout tags via security quarantine."""
+    wrapped = quarantine_untrusted_text(source, raw, max_chars=max_chars)
+    start = wrapped.find(">")
+    end = wrapped.rfind("</untrusted_os_data>")
+    if start != -1 and end > start:
+        return wrapped[start + 1 : end].strip()
+    return wrapped.strip()
+
+
 class AsyncSQLiteMemoryStore:
     """Async WAL-backed SQLite store for session state, quarantined turns, and auth tokens."""
 
@@ -141,6 +161,22 @@ class AsyncSQLiteMemoryStore:
                 );
                 """
             )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_memories (
+                    memory_key TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    value_text TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_user_memories_category
+                ON user_memories (category, updated_utc DESC);
+                """
+            )
             await conn.commit()
             self._conn = conn
 
@@ -175,6 +211,16 @@ class AsyncSQLiteMemoryStore:
                     updated_utc = excluded.updated_utc;
                 """,
                 (session_id, handle, model_name, now_utc),
+            )
+            await conn.commit()
+
+    async def clear_resumption_handle(self, session_id: str) -> None:
+        """Delete a stored resumption handle after server-side session expiry."""
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                "DELETE FROM session_resumption WHERE session_id = ?;",
+                (session_id,),
             )
             await conn.commit()
 
@@ -327,6 +373,151 @@ class AsyncSQLiteMemoryStore:
                 (token_id,),
             )
             await conn.commit()
+
+    async def upsert_memory(
+        self,
+        key: str,
+        value: str,
+        *,
+        category: str = "preference",
+        quarantine: bool = True,
+    ) -> UserMemoryRecord:
+        """Create or update a persistent user memory entry in SQLite."""
+        clean_key = _sanitize_clean_memory_text(key, source="memory_key", max_chars=80).strip()
+        if not clean_key:
+            raise ValueError("Memory key must not be blank")
+        clean_cat = (
+            _sanitize_clean_memory_text(category, source="memory_category", max_chars=40).strip()
+            or "preference"
+        )
+        clean_val = (
+            _sanitize_clean_memory_text(value, source=f"memory:{clean_key}", max_chars=500)
+            if quarantine
+            else value.strip()[:500]
+        )
+        if not clean_val:
+            raise ValueError("Memory value must not be blank")
+
+        conn = self._require_conn()
+        updated_utc = _utc_iso_now()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO user_memories (memory_key, category, value_text, updated_utc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(memory_key) DO UPDATE SET
+                    category = excluded.category,
+                    value_text = excluded.value_text,
+                    updated_utc = excluded.updated_utc;
+                """,
+                (clean_key, clean_cat, clean_val, updated_utc),
+            )
+            await conn.commit()
+        return UserMemoryRecord(
+            memory_key=clean_key,
+            category=clean_cat,
+            value_text=clean_val,
+            updated_utc=updated_utc,
+        )
+
+    async def recall_memories(
+        self,
+        query: str = "",
+        *,
+        category: str | None = None,
+        limit: int = 20,
+    ) -> list[UserMemoryRecord]:
+        """Search user_memories by substring match on key or value (and optional category)."""
+        if limit <= 0:
+            return []
+        conn = self._require_conn()
+        clean_query = query.strip()
+        clean_cat = category.strip() if category else ""
+        if clean_query and clean_cat:
+            like = f"%{clean_query}%"
+            async with conn.execute(
+                """
+                SELECT memory_key, category, value_text, updated_utc
+                FROM user_memories
+                WHERE (LOWER(memory_key) LIKE LOWER(?) OR LOWER(value_text) LIKE LOWER(?))
+                  AND LOWER(category) = LOWER(?)
+                ORDER BY updated_utc DESC
+                LIMIT ?;
+                """,
+                (like, like, clean_cat, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        elif clean_query:
+            like = f"%{clean_query}%"
+            async with conn.execute(
+                """
+                SELECT memory_key, category, value_text, updated_utc
+                FROM user_memories
+                WHERE LOWER(memory_key) LIKE LOWER(?) OR LOWER(value_text) LIKE LOWER(?)
+                ORDER BY updated_utc DESC
+                LIMIT ?;
+                """,
+                (like, like, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        elif clean_cat:
+            async with conn.execute(
+                """
+                SELECT memory_key, category, value_text, updated_utc
+                FROM user_memories
+                WHERE LOWER(category) = LOWER(?)
+                ORDER BY updated_utc DESC
+                LIMIT ?;
+                """,
+                (clean_cat, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        else:
+            async with conn.execute(
+                """
+                SELECT memory_key, category, value_text, updated_utc
+                FROM user_memories
+                ORDER BY updated_utc DESC
+                LIMIT ?;
+                """,
+                (limit,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [
+            UserMemoryRecord(
+                memory_key=str(row["memory_key"]),
+                category=str(row["category"]),
+                value_text=str(row["value_text"]),
+                updated_utc=str(row["updated_utc"]),
+            )
+            for row in rows
+        ]
+
+    async def list_memories(self, *, limit: int = 100) -> list[UserMemoryRecord]:
+        """Return all stored user_memories ordered by most recently updated."""
+        return await self.recall_memories("", category=None, limit=limit)
+
+    async def delete_memory(self, key: str) -> bool:
+        """Delete a single user memory by key; return True if a row was removed."""
+        clean_key = key.strip()
+        if not clean_key:
+            return False
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                "DELETE FROM user_memories WHERE memory_key = ?;",
+                (clean_key,),
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    async def clear_memories(self) -> int:
+        """Delete all stored user_memories; return number of deleted entries."""
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute("DELETE FROM user_memories;")
+            await conn.commit()
+            return int(cursor.rowcount)
 
     async def close(self) -> None:
         """Close the SQLite connection cleanly."""

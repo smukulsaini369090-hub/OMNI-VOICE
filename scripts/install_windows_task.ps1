@@ -17,7 +17,8 @@ param(
     [int]$Port = 8443,
     [string]$SslCertFile = "",
     [string]$SslKeyFile = "",
-    [string]$EnvFile = ""
+    [string]$EnvFile = "",
+    [switch]$Tray
 )
 
 Set-StrictMode -Version Latest
@@ -69,7 +70,11 @@ if (-not [string]::IsNullOrWhiteSpace($PythonExe)) {
         $runnerExe = (Get-Command -Name $PythonExe -ErrorAction Stop).Source
     }
 
-    if ($runnerExe -match 'uvicorn(?:\.exe)?$') {
+    if ($Tray) {
+        $trayScript = Join-Path $resolvedRepoRoot "scripts\tray_app.py"
+        $runnerArgs.AddRange([string[]]@($trayScript, "--launch-hub", "--bind-host", $BindHost, "--port", "$Port"))
+    }
+    elseif ($runnerExe -match 'uvicorn(?:\.exe)?$') {
         $runnerArgs.AddRange([string[]]@("core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
     }
     else {
@@ -77,9 +82,15 @@ if (-not [string]::IsNullOrWhiteSpace($PythonExe)) {
     }
 }
 else {
+    $venvPythonw = Join-Path $resolvedRepoRoot ".venv\Scripts\pythonw.exe"
     $venvUvicorn = Join-Path $resolvedRepoRoot ".venv\Scripts\uvicorn.exe"
     $venvPython = Join-Path $resolvedRepoRoot ".venv\Scripts\python.exe"
-    if (Test-Path -LiteralPath $venvUvicorn -PathType Leaf) {
+    if ($Tray -and ((Test-Path -LiteralPath $venvPythonw -PathType Leaf) -or (Test-Path -LiteralPath $venvPython -PathType Leaf))) {
+        $runnerExe = if (Test-Path -LiteralPath $venvPythonw -PathType Leaf) { $venvPythonw } else { $venvPython }
+        $trayScript = Join-Path $resolvedRepoRoot "scripts\tray_app.py"
+        $runnerArgs.AddRange([string[]]@($trayScript, "--launch-hub", "--bind-host", $BindHost, "--port", "$Port"))
+    }
+    elseif (Test-Path -LiteralPath $venvUvicorn -PathType Leaf) {
         $runnerExe = $venvUvicorn
         $runnerArgs.AddRange([string[]]@("core_hub.app:create_app", "--factory", "--host", $BindHost, "--port", "$Port"))
     }
@@ -105,11 +116,6 @@ else {
     }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($resolvedEnvFile)) {
-    $runnerArgs.Add("--env-file")
-    $runnerArgs.Add($resolvedEnvFile)
-}
-
 $hasCert = -not [string]::IsNullOrWhiteSpace($SslCertFile)
 $hasKey = -not [string]::IsNullOrWhiteSpace($SslKeyFile)
 if ($hasCert -xor $hasKey) {
@@ -131,11 +137,21 @@ else {
     }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($resolvedCertFile) -and -not [string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
-    $runnerArgs.Add("--ssl-certfile")
-    $runnerArgs.Add($resolvedCertFile)
-    $runnerArgs.Add("--ssl-keyfile")
-    $runnerArgs.Add($resolvedKeyFile)
+if (-not $Tray) {
+    if (-not [string]::IsNullOrWhiteSpace($resolvedEnvFile)) {
+        $runnerArgs.Add("--env-file")
+        $runnerArgs.Add($resolvedEnvFile)
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($resolvedCertFile) -and -not [string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
+        $runnerArgs.Add("--ssl-certfile")
+        $runnerArgs.Add($resolvedCertFile)
+        $runnerArgs.Add("--ssl-keyfile")
+        $runnerArgs.Add($resolvedKeyFile)
+    }
+}
+elseif (-not [string]::IsNullOrWhiteSpace($resolvedCertFile) -and -not [string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
+    $runnerArgs.Add("--enable-tls")
 }
 
 $workspaceMemberPaths = @(

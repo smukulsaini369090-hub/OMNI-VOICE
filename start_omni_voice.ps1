@@ -6,7 +6,9 @@ param(
     [switch]$SmokeOnly,
     [switch]$NoBrowser,
     [switch]$NoAudio,
-    [switch]$EnableTls
+    [switch]$EnableTls,
+    [switch]$Tray,
+    [switch]$Background
 )
 
 Set-StrictMode -Version Latest
@@ -110,6 +112,28 @@ $consoleUrl = if ($useTls) {
     "https://${BindHost}:${Port}/"
 } else {
     "http://${BindHost}:${Port}/"
+}
+
+if ($Tray) {
+    $venvPythonw = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
+    $trayPy = if (Test-Path -LiteralPath $venvPythonw) { $venvPythonw } else { $venvPython }
+    $trayArgs = @(
+        (Join-Path $RepoRoot "scripts/tray_app.py"),
+        "--launch-hub",
+        "--bind-host", $BindHost,
+        "--port", "$Port"
+    )
+    if ($NoAudio) { $trayArgs += "--no-audio" }
+    if ($useTls) { $trayArgs += "--enable-tls" }
+    Write-Host "Starting OMNI-VOICE in Windows System Tray mode ($consoleUrl)..."
+    Start-Process -FilePath $trayPy -ArgumentList $trayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -ErrorAction Stop
+    exit 0
+}
+
+if ($Background) {
+    Write-Host "Starting OMNI-VOICE Core Hub cleanly in background at $consoleUrl..."
+    Start-Process -FilePath $venvPython -ArgumentList $uvicornArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -ErrorAction Stop
+    exit 0
 }
 
 Write-Host "Starting OMNI-VOICE Core Hub at $consoleUrl"

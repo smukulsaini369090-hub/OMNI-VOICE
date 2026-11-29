@@ -156,6 +156,17 @@ class LiveSessionClient:
         _LOGGER.warning("live_client.grounding_downgraded_for_quota")
         return True
 
+    @staticmethod
+    def is_session_expired_error(exc: BaseException) -> bool:
+        """Return True if Gemini Live rejected an expired/unknown session resumption handle."""
+        upper = str(exc).upper()
+        code = getattr(exc, "code", None)
+        if code == 1008 and "SESSION" in upper:
+            return True
+        return "SESSION NOT FOUND OR EXPIRED" in upper or (
+            "1008" in upper and "BIDIGENERATECONTENT SESSION NOT FOUND" in upper
+        )
+
     def _validate_runtime_model(self, model: str) -> str:
         cleaned = model.strip()
         if cleaned in BANNED_LIVE_MODELS:
@@ -188,12 +199,14 @@ class LiveSessionClient:
         session_id: str = "default",
         extended_thinking: bool = False,
         system_instruction: str | None = None,
+        extra_tools: list[types.Tool] | None = None,
     ) -> None:
         """Open stateful WSS Live session with adaptive model routing & multi-key failover."""
         async with self._connect_lock:
             await self._close_locked()
-            max_attempts = 4 if (self._key_manager or self._model_router) else 1
+            max_attempts = 5 if (self._key_manager or self._model_router) else 2
             last_exc: Exception | None = None
+            cleared_resumption = False
 
             for _attempt in range(max_attempts):
                 if self._model_router is not None:
@@ -218,6 +231,7 @@ class LiveSessionClient:
                     system_instruction=system_instruction,
                     extended_thinking=extended_thinking,
                     include_google_search=self._google_search_enabled,
+                    extra_tools=extra_tools,
                 )
 
                 async def _attempt_connect(
@@ -239,10 +253,18 @@ class LiveSessionClient:
                 try:
                     session = await self._session_manager.execute_with_reconnect(
                         _attempt_connect,
-                        should_retry=lambda err: not self.is_grounding_quota_error(err),
+                        should_retry=lambda err: (
+                            not self.is_grounding_quota_error(err)
+                            and not self.is_session_expired_error(err)
+                        ),
                     )
                 except Exception as exc:
                     last_exc = exc
+                    if not cleared_resumption and self.is_session_expired_error(exc):
+                        cleared_resumption = True
+                        _LOGGER.warning("live_client.clearing_expired_resumption_handle")
+                        await self._session_manager.clear_resumption_handle(session_id)
+                        continue
                     if (
                         self.is_grounding_quota_error(exc)
                         and self.downgrade_google_search()

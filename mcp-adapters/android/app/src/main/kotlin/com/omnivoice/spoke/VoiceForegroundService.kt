@@ -80,8 +80,15 @@ class VoiceForegroundService : Service() {
 
         val hubEndpoint = intent?.getStringExtra(EXTRA_HUB_MCP_URL)
         val bearerToken = intent?.getStringExtra(EXTRA_BEARER_TOKEN)
+        val pairedCaPem = intent?.getStringExtra(EXTRA_PAIRED_CA_PEM)
+        val caSha256 = intent?.getStringExtra(EXTRA_CA_SHA256)
         if (!hubEndpoint.isNullOrBlank() && !bearerToken.isNullOrBlank()) {
-            configureHubConnection(hubEndpoint, bearerToken)
+            configureHubConnection(
+                hubEndpoint,
+                bearerToken,
+                pairedCaPem = pairedCaPem,
+                caSha256Fingerprint = caSha256,
+            )
         }
 
         if (running.compareAndSet(false, true)) {
@@ -94,17 +101,37 @@ class VoiceForegroundService : Service() {
         return START_STICKY
     }
 
-    fun configureMcpEndpoint(endpointUrl: String, bearerToken: String) {
-        configureHubConnection(endpointUrl, bearerToken)
+    fun configureMcpEndpoint(
+        endpointUrl: String,
+        bearerToken: String,
+        pairedCaPem: String? = null,
+        caSha256Fingerprint: String? = null,
+    ) {
+        configureHubConnection(
+            endpointUrl,
+            bearerToken,
+            pairedCaPem = pairedCaPem,
+            caSha256Fingerprint = caSha256Fingerprint,
+        )
     }
 
-    fun configureHubConnection(endpointUrl: String, bearerToken: String) {
+    fun configureHubConnection(
+        endpointUrl: String,
+        bearerToken: String,
+        pairedCaPem: String? = null,
+        caSha256Fingerprint: String? = null,
+    ) {
         val mcpUrl = deriveMcpEndpointUrl(endpointUrl)
+        val sharedTlsClient = McpStreamableHttpClient.buildDefaultTls13Client(
+            pairedCaPem = pairedCaPem,
+            expectedSha256Fingerprint = caSha256Fingerprint,
+        )
         serviceScope.launch {
             mcpClient?.close()
             val client = McpStreamableHttpClient(
                 endpointUrl = mcpUrl,
                 bearerToken = bearerToken,
+                httpClient = sharedTlsClient,
             )
             mcpClient = client
             runCatching { client.initialize() }
@@ -120,6 +147,7 @@ class VoiceForegroundService : Service() {
                     wsStatusState.value = state
                     refreshForegroundNotification()
                 },
+                httpClient = sharedTlsClient,
             )
             audioWsClient = wsClient
             wsClient.connect()
@@ -217,6 +245,8 @@ class VoiceForegroundService : Service() {
         const val ACTION_STOP_SPOKE: String = "com.omnivoice.spoke.ACTION_STOP_SPOKE"
         const val EXTRA_HUB_MCP_URL: String = "extra_hub_mcp_url"
         const val EXTRA_BEARER_TOKEN: String = "extra_bearer_token"
+        const val EXTRA_PAIRED_CA_PEM: String = "extra_paired_ca_pem"
+        const val EXTRA_CA_SHA256: String = "extra_ca_sha256"
 
         private val serviceRunningState = MutableStateFlow(false)
         private val wsStatusState = MutableStateFlow(WsConnectionState.DISCONNECTED)

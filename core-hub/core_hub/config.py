@@ -161,6 +161,7 @@ class HubSettings(BaseModel):
     piper_model_path: Path | None = Field(default=None)
     silero_vad_model_path: Path | None = Field(default=None)
     wake_word_model_paths: tuple[Path, ...] = Field(default=())
+    ca_cert_path: Path | None = Field(default=None)
     host_platform: OsPlatform = Field(default_factory=detect_host_platform)
     auto_register_host_spoke: bool = Field(default=True)
     enable_desktop_audio: bool = Field(default=False)
@@ -221,6 +222,8 @@ class HubSettings(BaseModel):
                 Path("models/openwakeword/hey_jarvis_v0.1.onnx")
             )
             wake_raw = (default_wake,) if default_wake is not None else ()
+        ca_raw = (os.environ.get("OMNI_CA_CERT_PATH") or "").strip()
+        ca_path = Path(ca_raw) if ca_raw else _discover_default_model_file(Path("certs/ca.crt"))
 
         auto_spoke = _parse_bool_env(os.environ.get("OMNI_AUTO_REGISTER_HOST_SPOKE"), True)
         desktop_audio = _parse_bool_env(os.environ.get("OMNI_ENABLE_DESKTOP_AUDIO"), False)
@@ -254,6 +257,7 @@ class HubSettings(BaseModel):
             piper_model_path=piper_path,
             silero_vad_model_path=silero_path,
             wake_word_model_paths=wake_raw,
+            ca_cert_path=ca_path,
             auto_register_host_spoke=auto_spoke,
             enable_desktop_audio=desktop_audio,
             auto_connect_live=auto_live,

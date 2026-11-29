@@ -500,7 +500,15 @@ class AdaptiveModelRouter:
                 rec = _ModelHealthRecord(capability=cap)
                 self._records[cleaned] = rec
 
-            if status_code == 404 or "MODEL_NOT_FOUND" in err_upper or "NOT FOUND" in err_upper:
+            if (
+                status_code == 404
+                or "MODEL_NOT_FOUND" in err_upper
+                or (
+                    "NOT FOUND" in err_upper
+                    and "SESSION NOT FOUND" not in err_upper
+                    and status_code != 1008
+                )
+            ):
                 rec.failures += 1
                 rec.disabled_404 = True
                 rec.last_error = error or "HTTP_404_MODEL_NOT_FOUND"

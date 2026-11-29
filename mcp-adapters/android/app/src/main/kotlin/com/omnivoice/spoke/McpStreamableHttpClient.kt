@@ -19,11 +19,19 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.TlsVersion
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.URI
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 class McpTransportException(
     val statusCode: Int?,
@@ -323,17 +331,166 @@ class McpStreamableHttpClient(
             }
         }
 
-        fun buildDefaultTls13Client(): OkHttpClient {
+        fun buildDefaultTls13Client(
+            pairedCaPem: String? = null,
+            expectedSha256Fingerprint: String? = null,
+        ): OkHttpClient {
             val tls13Spec = ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS)
                 .tlsVersions(TlsVersion.TLS_1_3)
                 .build()
-            return OkHttpClient.Builder()
+            val builder = OkHttpClient.Builder()
                 .connectionSpecs(listOf(tls13Spec))
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false)
+
+            val trimmedPem = pairedCaPem?.trim().orEmpty()
+            if (trimmedPem.isNotEmpty()) {
+                val certFactory = CertificateFactory.getInstance("X.509")
+                val caCerts = certFactory.generateCertificates(
+                    ByteArrayInputStream(trimmedPem.toByteArray(Charsets.UTF_8))
+                ).filterIsInstance<X509Certificate>()
+                require(caCerts.isNotEmpty()) { "Paired CA PEM contains no X.509 certificate" }
+                val normalizedExpected = normalizeSha256Fingerprint(expectedSha256Fingerprint.orEmpty())
+                if (normalizedExpected.isNotEmpty()) {
+                    require(
+                        caCerts.any { certSha256Hex(it) == normalizedExpected }
+                    ) { "Paired CA SHA-256 fingerprint mismatch" }
+                }
+
+                val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                    load(null, null)
+                    caCerts.forEachIndexed { idx, cert ->
+                        setCertificateEntry("omni_paired_ca_$idx", cert)
+                    }
+                }
+                val customTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(keyStore)
+                }
+                val customTm = customTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+                val systemTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(null as KeyStore?)
+                }
+                val systemTm = systemTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+
+                val combinedTm = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {
+                        systemTm.checkClientTrusted(chain, authType)
+                    }
+
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
+                        runCatching { customTm.checkServerTrusted(chain, authType) }
+                            .onFailure { systemTm.checkServerTrusted(chain, authType) }
+                    }
+
+                    override fun getAcceptedIssuers(): Array<X509Certificate> {
+                        return customTm.acceptedIssuers + systemTm.acceptedIssuers
+                    }
+                }
+                val sslContext = SSLContext.getInstance("TLSv1.3").apply {
+                    init(null, arrayOf(combinedTm), null)
+                }
+                builder.sslSocketFactory(sslContext.socketFactory, combinedTm)
+            }
+            return builder.build()
+        }
+
+        fun normalizeSha256Fingerprint(raw: String): String {
+            return raw.trim().uppercase().replace(":", "").replace(" ", "")
+        }
+
+        fun certSha256Hex(cert: X509Certificate): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+            return digest.joinToString("") { "%02X".format(it) }
+        }
+
+        suspend fun fetchAndVerifyDevCaPem(
+            hubHttpsUrl: String,
+            expectedSha256Fingerprint: String,
+        ): String = withContext(Dispatchers.IO) {
+            val base = hubHttpsUrl.trim().trimEnd('/')
+            val parsed = URI.create(base)
+            require(parsed.scheme.equals("https", ignoreCase = true)) {
+                "Only HTTPS pairing endpoints are permitted"
+            }
+            val expectedHex = normalizeSha256Fingerprint(expectedSha256Fingerprint)
+            require(expectedHex.length == 64) {
+                "Valid 64-hex SHA-256 CA fingerprint is required to fetch dev CA safely"
+            }
+            val bootstrapTm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
+                    val matched = chain.any { certSha256Hex(it) == expectedHex }
+                    if (!matched) {
+                        throw IOException("Server certificate chain did not match expected CA fingerprint")
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val tls13Spec = ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS)
+                .tlsVersions(TlsVersion.TLS_1_3)
                 .build()
+            val sslCtx = SSLContext.getInstance("TLSv1.3").apply {
+                init(null, arrayOf(bootstrapTm), null)
+            }
+            val client = OkHttpClient.Builder()
+                .connectionSpecs(listOf(tls13Spec))
+                .sslSocketFactory(sslCtx.socketFactory, bootstrapTm)
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
+            try {
+                val request = Request.Builder().url("$base/pairing/ca.crt").get().build()
+                client.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw McpTransportException(resp.code, "CA fetch failed: HTTP ${resp.code}")
+                    }
+                    val pem = resp.body?.string().orEmpty()
+                    val factory = CertificateFactory.getInstance("X.509")
+                    val certs = factory.generateCertificates(
+                        ByteArrayInputStream(pem.toByteArray(Charsets.UTF_8))
+                    ).filterIsInstance<X509Certificate>()
+                    require(certs.any { certSha256Hex(it) == expectedHex }) {
+                        "Downloaded ca.crt does not match scanned SHA-256 fingerprint"
+                    }
+                    pem
+                }
+            } finally {
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
+            }
+        }
+
+        suspend fun pingHealth(
+            hubHttpsUrl: String,
+            pairedCaPem: String? = null,
+            expectedSha256Fingerprint: String? = null,
+        ): String = withContext(Dispatchers.IO) {
+            val base = hubHttpsUrl.trim().trimEnd('/')
+            val parsed = URI.create(base)
+            require(parsed.scheme.equals("https", ignoreCase = true)) {
+                "Only TLS 1.3 HTTPS /health endpoints are permitted"
+            }
+            val client = buildDefaultTls13Client(pairedCaPem, expectedSha256Fingerprint)
+            val startNs = System.nanoTime()
+            try {
+                val req = Request.Builder().url("$base/health").get().build()
+                client.newCall(req).execute().use { resp ->
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw McpTransportException(resp.code, "Health HTTP ${resp.code}")
+                    }
+                    val obj = Json.parseToJsonElement(body).jsonObject
+                    val model = obj["activeModel"]?.jsonPrimitive?.content ?: "-"
+                    val fsm = obj["fsmState"]?.jsonPrimitive?.content ?: "-"
+                    "OK (${elapsedMs} ms) | Model: $model | FSM: $fsm"
+                }
+            } finally {
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
+            }
         }
     }
 }

@@ -1,0 +1,239 @@
+"""LAN/Tailscale IPv4 discovery, SHA-256 CA fingerprinting, QR SVG geometry & pairing TTL."""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import json
+import socket
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import psutil  # type: ignore[import-untyped]
+import segno
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+
+_VIRTUAL_ADAPTER_HINTS: tuple[str, ...] = (
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "docker",
+    "vbox",
+    "loopback",
+)
+
+
+def _score_ipv4_candidate(if_name: str, addr: str, default_route_ip: str | None) -> tuple[int, str]:
+    """Rank active non-loopback IPv4 candidates: physical LAN & Tailscale first."""
+    ip_obj = ipaddress.IPv4Address(addr)
+    lower_if = if_name.lower()
+    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast:
+        return (99, addr)
+    if default_route_ip and addr == default_route_ip:
+        return (0, addr)
+    # Tailscale CGNAT range 100.64.0.0/10
+    if ip_obj in ipaddress.IPv4Network("100.64.0.0/10"):
+        return (1, addr)
+    is_virtual = any(hint in lower_if for hint in _VIRTUAL_ADAPTER_HINTS)
+    if not is_virtual and ip_obj.is_private:
+        if "wi-fi" in lower_if or "wifi" in lower_if or "wlan" in lower_if:
+            return (2, addr)
+        return (3, addr)
+    if not is_virtual:
+        return (4, addr)
+    return (10, addr)
+
+
+def detect_lan_ipv4_candidates() -> list[str]:
+    """Return ordered list of active LAN / Tailscale IPv4 addresses on this host."""
+    default_ip: str | None = None
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("192.0.2.1", 80))
+        cand = sock.getsockname()[0]
+        if cand and not cand.startswith("127."):
+            default_ip = cand
+
+    scored: dict[str, tuple[int, str]] = {}
+    with contextlib.suppress(Exception):
+        for if_name, addrs in psutil.net_if_addrs().items():
+            for snic in addrs:
+                if snic.family != socket.AF_INET or not snic.address:
+                    continue
+                try:
+                    ip_obj = ipaddress.IPv4Address(snic.address)
+                except ValueError:
+                    continue
+                if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+                    continue
+                rank = _score_ipv4_candidate(if_name, snic.address, default_ip)
+                prev = scored.get(snic.address)
+                if prev is None or rank < prev:
+                    scored[snic.address] = rank
+
+    if default_ip and default_ip not in scored:
+        scored[default_ip] = (0, default_ip)
+
+    ordered = sorted(scored.items(), key=lambda kv: kv[1])
+    return [ip for ip, _ in ordered]
+
+
+def compute_ca_sha256_fingerprint(ca_cert_path: Path) -> str:
+    """Compute colon-separated uppercase SHA-256 fingerprint of a PEM CA certificate."""
+    pem_bytes = ca_cert_path.read_bytes()
+    cert = x509.load_pem_x509_certificate(pem_bytes)
+    digest = cert.fingerprint(hashes.SHA256()).hex().upper()
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def inspect_server_cert_sans(server_cert_path: Path) -> tuple[str, ...]:
+    """Return SubjectAlternativeName IP/DNS entries baked into server.crt, if readable."""
+    if not server_cert_path.is_file():
+        return ()
+    try:
+        cert = x509.load_pem_x509_certificate(server_cert_path.read_bytes())
+        ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        sans: list[str] = [str(ip) for ip in ext.value.get_values_for_type(x509.IPAddress)]
+        sans.extend(str(dns) for dns in ext.value.get_values_for_type(x509.DNSName))
+        return tuple(sans)
+    except Exception:
+        return ()
+
+
+def build_pairing_payload(
+    *,
+    host_ip: str,
+    port: int,
+    bearer_token: str,
+    ca_cert_path: Path | None = None,
+) -> dict[str, Any]:
+    """Construct strict Android pairing JSON payload for 1-scan / 1-paste onboarding."""
+    clean_ip = host_ip.strip() or "127.0.0.1"
+    if ":" in clean_ip and not clean_ip.startswith("["):
+        clean_ip = f"[{clean_ip}]"
+    fingerprint = ""
+    if ca_cert_path is not None and ca_cert_path.is_file():
+        with contextlib.suppress(Exception):
+            fingerprint = compute_ca_sha256_fingerprint(ca_cert_path)
+    return {
+        "hubUrl": f"https://{clean_ip}:{int(port)}",
+        "bearerToken": bearer_token,
+        "caSha256Fingerprint": fingerprint,
+        "caCertPath": "/pairing/ca.crt",
+    }
+
+
+def generate_qr_svg_geometry(payload_json: str, *, border: int = 2) -> dict[str, Any]:
+    """Encode payload string into pure SVG QR path geometry for zero-innerHTML DOM rendering."""
+    qr = segno.make_qr(payload_json, error="M")
+    width, height = qr.symbol_size(scale=1, border=border)
+    commands: list[str] = []
+    for r_idx, row in enumerate(qr.matrix):
+        y = r_idx + border
+        c_idx = 0
+        row_len = len(row)
+        while c_idx < row_len:
+            if row[c_idx]:
+                start_x = c_idx + border
+                run = 1
+                while c_idx + run < row_len and row[c_idx + run]:
+                    run += 1
+                commands.append(f"M{start_x} {y}h{run}v1h-{run}z")
+                c_idx += run
+            else:
+                c_idx += 1
+    return {
+        "viewBox": f"0 0 {width} {height}",
+        "matrixSize": width,
+        "pathData": "".join(commands),
+        "rawSvg": qr.svg_inline(scale=6, border=border, dark="#0d0f12", light="#f3f4f6"),
+    }
+
+
+class PairingWindowManager:
+    """Explicit opt-in short-lived window guarding LAN dev-CA download endpoints."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._expires_at: float | None = None
+        self._ttl_seconds: int = 300
+
+    def enable(self, *, ttl_seconds: int = 300) -> float:
+        """Open pairing window for `ttl_seconds` (capped cleanly between 30s and 900s)."""
+        bounded = max(30, min(900, int(ttl_seconds)))
+        self._ttl_seconds = bounded
+        self._expires_at = self._clock() + float(bounded)
+        return float(bounded)
+
+    def disable(self) -> None:
+        """Immediately close the pairing window."""
+        self._expires_at = None
+
+    def is_active(self) -> bool:
+        """Return True only while pairing window is open and unexpired."""
+        if self._expires_at is None:
+            return False
+        if self._clock() >= self._expires_at:
+            self._expires_at = None
+            return False
+        return True
+
+    def remaining_seconds(self) -> float:
+        """Return remaining seconds on the active pairing window (0.0 when closed)."""
+        if not self.is_active() or self._expires_at is None:
+            return 0.0
+        return round(max(0.0, self._expires_at - self._clock()), 1)
+
+    def status(self) -> dict[str, Any]:
+        """Return concise pairing window telemetry dictionary."""
+        active = self.is_active()
+        return {
+            "pairingActive": active,
+            "pairingRemainingS": self.remaining_seconds(),
+            "ttlSeconds": self._ttl_seconds,
+        }
+
+
+def build_pairing_qr_bundle(
+    *,
+    port: int,
+    bearer_token: str,
+    ca_cert_path: Path | None,
+    selected_ip: str | None = None,
+    tls_enabled: bool = False,
+) -> dict[str, Any]:
+    """Assemble full loopback Operator Console pairing response with QR SVG geometry."""
+    candidates = detect_lan_ipv4_candidates()
+    chosen_ip = (
+        selected_ip.strip()
+        if selected_ip and selected_ip.strip()
+        else (candidates[0] if candidates else "127.0.0.1")
+    )
+    payload = build_pairing_payload(
+        host_ip=chosen_ip,
+        port=port,
+        bearer_token=bearer_token,
+        ca_cert_path=ca_cert_path,
+    )
+    payload_json = json.dumps(payload, separators=(",", ":"))
+    qr = generate_qr_svg_geometry(payload_json)
+    server_cert = ca_cert_path.parent / "server.crt" if ca_cert_path else Path("certs/server.crt")
+    sans = inspect_server_cert_sans(server_cert)
+    return {
+        "candidates": candidates,
+        "selectedIp": chosen_ip,
+        "tlsEnabled": tls_enabled,
+        "caAvailable": bool(ca_cert_path and ca_cert_path.is_file()),
+        "certSanMatchesIp": chosen_ip in sans if sans else False,
+        "payload": payload,
+        "payloadJson": payload_json,
+        "qr": {
+            "viewBox": qr["viewBox"],
+            "matrixSize": qr["matrixSize"],
+            "pathData": qr["pathData"],
+        },
+    }

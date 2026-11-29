@@ -455,6 +455,71 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
+    .mem-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .mem-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      min-width: 0;
+    }
+    .mem-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 220px; }
+    .mem-val { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(5, 7, 10, 0.78);
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 100%;
+      max-width: 540px;
+      max-height: 92vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .qr-stage {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 14px;
+      background: #f3f4f6;
+      border-radius: 10px;
+      width: fit-content;
+      margin: 0 auto;
+    }
+    .qr-stage svg { width: 200px; height: 200px; display: block; }
+    .notice-warn {
+      background: #1f1910;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--warn);
+      overflow-wrap: anywhere;
+    }
   </style>
 </head>
 <body>
@@ -466,7 +531,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <path d="M5 15V9M10 19V5M15 17V7M20 14v-4"/>
         </svg>
         <span class="brand-name">OMNI-VOICE</span>
-        <span class="brand-version">v1.0.0</span>
+        <span class="brand-version">v2.0.0</span>
       </div>
       <div>
         <div class="nav-group-label">Workspace</div>
@@ -510,6 +575,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="actions">
           <span class="ws-pill"><span class="dot" id="ws-dot"></span><span id="ws-label">Connecting</span></span>
+          <button class="btn" id="pair-android-btn" type="button">Pair Android</button>
           <button class="btn" id="refresh-btn" type="button">Refresh</button>
           <a class="btn btn-primary" href="/docs">API docs</a>
         </div>
@@ -582,7 +648,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="panel">
           <div class="panel-head">
             <span class="panel-title">Live transcript &amp; alerts</span>
-            <span class="panel-sub mono" id="transcript-count">0 events</span>
+            <div class="actions">
+              <span class="panel-sub mono" id="transcript-count">0 events</span>
+              <button class="btn" id="export-transcript-btn" type="button" style="height: 28px; font-size: 12px; padding: 0 10px;">Export JSON</button>
+            </div>
           </div>
           <div class="feed-list" id="transcript-feed"></div>
         </div>
@@ -666,7 +735,58 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <div class="log-box" id="models-box">Waiting for discovery telemetry...</div>
         </div>
       </section>
+
+      <section class="panel" id="memory-panel">
+        <div class="panel-head">
+          <span class="panel-title">Persistent user memory</span>
+          <div class="actions">
+            <span class="panel-sub mono" id="memory-count">0 saved</span>
+            <button class="btn btn-danger" id="mem-wipe-btn" type="button" style="height: 30px; font-size: 12px; padding: 0 10px;">Wipe All</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <input class="input" id="mem-key-input" type="text" placeholder="Key (e.g. city, vip_mom)" style="flex: 1 1 130px;" autocomplete="off">
+          <select class="select" id="mem-category-select" aria-label="Memory category">
+            <option value="preference">preference</option>
+            <option value="city">city</option>
+            <option value="app">app</option>
+            <option value="contact">contact</option>
+            <option value="profile">profile</option>
+          </select>
+          <input class="input" id="mem-val-input" type="text" placeholder="Value (e.g. Bengaluru, Code)" style="flex: 2 1 200px;" autocomplete="off">
+          <button class="btn btn-primary" id="mem-save-btn" type="button">Save Memory</button>
+        </div>
+        <div class="mem-list" id="memory-list"></div>
+      </section>
     </main>
+  </div>
+
+  <div class="modal-backdrop" id="pairing-modal" role="dialog" aria-modal="true" aria-labelledby="pairing-modal-title">
+    <div class="modal-card">
+      <div class="panel-head">
+        <span class="panel-title" id="pairing-modal-title">Pair Android Device (10-Second QR Setup)</span>
+        <button class="btn" id="pairing-close-btn" type="button" style="height: 30px; padding: 0 10px;">Close</button>
+      </div>
+      <div class="notice-warn" id="pairing-warn-box">
+        Pairing mode stays OFF by default. Enabling opens LAN download of certs/ca.crt for 5 minutes. Only use on a trusted network and start Hub with -BindHost 0.0.0.0 -EnableTls for phone TLS connections.
+      </div>
+      <div class="form-row" style="justify-content: space-between;">
+        <button class="btn btn-primary" id="pairing-toggle-btn" type="button">Enable 5-Min Pairing</button>
+        <span class="badge mono" id="pairing-countdown">Disabled</span>
+      </div>
+      <div class="form-row">
+        <label class="field-label" for="pairing-ip-select">LAN / Tailscale IPv4</label>
+        <select class="select" id="pairing-ip-select" style="flex: 1 1 200px;"></select>
+      </div>
+      <div class="qr-stage">
+        <svg id="pairing-qr-svg" viewBox="0 0 29 29" aria-label="Android pairing QR code"></svg>
+      </div>
+      <div class="log-box" id="pairing-json-box" style="max-height: 110px;">Click Pair Android to generate pairing payload...</div>
+      <div class="form-row">
+        <button class="btn" id="copy-pairing-btn" type="button">Copy Pairing JSON</button>
+        <a class="btn" id="download-ca-link" href="/pairing/ca.crt" target="_blank" rel="noopener">Download ca.crt</a>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -685,7 +805,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       let tier2ExpiresMs = 0;
       let transcriptItems = [];
       let toolItems = [];
+      let memoryItems = [];
       let latestState = null;
+      let latestPairingBundle = null;
+      let wipeConfirmArmTimer = null;
 
       function setDot(id, level) {
         const el = document.getElementById(id);
@@ -784,6 +907,121 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             toolFeed.appendChild(row);
           }
           toolFeed.scrollTop = toolFeed.scrollHeight;
+        }
+      }
+
+      function renderMemories(memories) {
+        memoryItems = Array.isArray(memories) ? memories : [];
+        const list = document.getElementById("memory-list");
+        const cntEl = document.getElementById("memory-count");
+        if (!list || !cntEl) return;
+        cntEl.textContent = memoryItems.length + " saved";
+        list.replaceChildren();
+        if (memoryItems.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "panel-sub";
+          empty.textContent = "No persistent user memories saved yet. Ask OMNI-VOICE to remember your city, favorite apps, or VIP contacts.";
+          list.appendChild(empty);
+          return;
+        }
+        for (const mem of memoryItems) {
+          const row = document.createElement("div");
+          row.className = "mem-row";
+          const info = document.createElement("div");
+          info.className = "mem-info";
+          const meta = document.createElement("div");
+          meta.className = "feed-meta";
+          const kBadge = document.createElement("span");
+          kBadge.className = "badge ok";
+          kBadge.textContent = String(mem.key || "");
+          const cBadge = document.createElement("span");
+          cBadge.className = "badge";
+          cBadge.textContent = String(mem.category || "preference");
+          meta.appendChild(kBadge);
+          meta.appendChild(cBadge);
+          const valEl = document.createElement("div");
+          valEl.className = "mem-val";
+          valEl.textContent = String(mem.value || "");
+          info.appendChild(meta);
+          info.appendChild(valEl);
+          const delBtn = document.createElement("button");
+          delBtn.className = "btn btn-danger";
+          delBtn.type = "button";
+          delBtn.style.height = "30px";
+          delBtn.style.padding = "0 10px";
+          delBtn.style.fontSize = "12px";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", () => {
+            if (delBtn.dataset.armed !== "1") {
+              delBtn.dataset.armed = "1";
+              delBtn.textContent = "Confirm?";
+              setTimeout(() => {
+                if (delBtn.isConnected) {
+                  delBtn.dataset.armed = "0";
+                  delBtn.textContent = "Delete";
+                }
+              }, 3500);
+              return;
+            }
+            sendUiCmd({ type: "delete_memory", key: String(mem.key || "") });
+          });
+          row.appendChild(info);
+          row.appendChild(delBtn);
+          list.appendChild(row);
+        }
+      }
+
+      function renderPairingBundle(bundle) {
+        if (!bundle) return;
+        latestPairingBundle = bundle;
+        const active = Boolean(bundle.pairingActive);
+        const rem = Number(bundle.pairingRemainingS || 0);
+        const toggleBtn = document.getElementById("pairing-toggle-btn");
+        const countEl = document.getElementById("pairing-countdown");
+        const caLink = document.getElementById("download-ca-link");
+        if (toggleBtn) {
+          toggleBtn.textContent = active ? "Disable Pairing" : "Enable 5-Min Pairing";
+          toggleBtn.className = "btn " + (active ? "btn-danger" : "btn-primary");
+        }
+        if (countEl) {
+          countEl.textContent = active ? (rem.toFixed(0) + "s active") : "Disabled";
+          countEl.className = "badge mono " + (active ? "warn" : "");
+        }
+        if (caLink) {
+          caLink.style.opacity = active ? "1" : "0.55";
+        }
+        const sel = document.getElementById("pairing-ip-select");
+        if (sel && Array.isArray(bundle.candidates)) {
+          const cur = Array.from(sel.options).map((o) => o.value);
+          const next = bundle.candidates;
+          if (cur.length !== next.length || next.some((v, i) => cur[i] !== v)) {
+            sel.replaceChildren();
+            for (const ip of next) {
+              const opt = document.createElement("option");
+              opt.value = ip;
+              opt.textContent = ip;
+              sel.appendChild(opt);
+            }
+            if (next.length === 0) {
+              const opt = document.createElement("option");
+              opt.value = "127.0.0.1";
+              opt.textContent = "127.0.0.1 (No LAN adapter detected)";
+              sel.appendChild(opt);
+            }
+          }
+          if (bundle.selectedIp) sel.value = bundle.selectedIp;
+        }
+        const svgEl = document.getElementById("pairing-qr-svg");
+        if (svgEl && bundle.qr && bundle.qr.viewBox && bundle.qr.pathData) {
+          svgEl.setAttribute("viewBox", String(bundle.qr.viewBox));
+          const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          path.setAttribute("d", String(bundle.qr.pathData));
+          path.setAttribute("fill", "#0d0f12");
+          svgEl.replaceChildren(path);
+        }
+        const jsonBox = document.getElementById("pairing-json-box");
+        if (jsonBox) {
+          jsonBox.textContent = String(bundle.payloadJson || "");
         }
       }
 
@@ -937,8 +1175,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
         if (Array.isArray(data.recentTranscripts)) transcriptItems = data.recentTranscripts;
         if (Array.isArray(data.recentTools)) toolItems = data.recentTools;
+        if (Array.isArray(data.memories)) renderMemories(data.memories);
         if ("pendingTier2" in data) updateTier2Banner(data.pendingTier2);
         if ("rms" in data) updateRmsMeter(data.rms);
+        if ("pairingActive" in data && latestPairingBundle) {
+          latestPairingBundle.pairingActive = Boolean(data.pairingActive);
+          latestPairingBundle.pairingRemainingS = Number(data.pairingRemainingS || 0);
+          renderPairingBundle(latestPairingBundle);
+        }
 
         renderFsm(data.fsmState || "IDLE_WAKEWORD");
         renderKeys(data.keys || []);
@@ -1033,6 +1277,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             updateTier2Banner(msg);
           } else if (msg.type === "tier2_resolved") {
             updateTier2Banner(null);
+          } else if (msg.type === "memories_list") {
+            renderMemories(msg.memories || []);
+          } else if (msg.type === "memories_updated") {
+            sendUiCmd({ type: "list_memories" });
+          } else if (msg.type === "pairing_bundle") {
+            renderPairingBundle(msg);
           }
         };
       }
@@ -1092,6 +1342,95 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("quick-command-btn").addEventListener("click", submitQuickCommand);
       document.getElementById("quick-command-input").addEventListener("keydown", (e) => {
         if (e.key === "Enter") submitQuickCommand();
+      });
+
+      document.getElementById("export-transcript-btn").addEventListener("click", () => {
+        const exportObj = {
+          exportedUtc: new Date().toISOString(),
+          activeModel: latestState ? latestState.activeModel : null,
+          events: transcriptItems
+        };
+        const blob = new Blob([JSON.stringify(exportObj, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "omni-voice-transcript-" + Date.now() + ".json";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
+      function submitMemoryForm() {
+        const kEl = document.getElementById("mem-key-input");
+        const vEl = document.getElementById("mem-val-input");
+        const cEl = document.getElementById("mem-category-select");
+        const key = kEl.value.trim();
+        const value = vEl.value.trim();
+        if (!key || !value) return;
+        sendUiCmd({ type: "remember_memory", key: key, category: cEl.value, value: value });
+        kEl.value = "";
+        vEl.value = "";
+      }
+      document.getElementById("mem-save-btn").addEventListener("click", submitMemoryForm);
+      document.getElementById("mem-val-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") submitMemoryForm();
+      });
+      document.getElementById("mem-wipe-btn").addEventListener("click", () => {
+        const btn = document.getElementById("mem-wipe-btn");
+        if (btn.dataset.armed !== "1") {
+          btn.dataset.armed = "1";
+          btn.textContent = "Confirm Wipe?";
+          clearTimeout(wipeConfirmArmTimer);
+          wipeConfirmArmTimer = setTimeout(() => {
+            btn.dataset.armed = "0";
+            btn.textContent = "Wipe All";
+          }, 3500);
+          return;
+        }
+        btn.dataset.armed = "0";
+        btn.textContent = "Wipe All";
+        sendUiCmd({ type: "clear_memories" });
+      });
+
+      const pairingModal = document.getElementById("pairing-modal");
+      function closePairingModal() {
+        pairingModal.classList.remove("open");
+      }
+      document.getElementById("pair-android-btn").addEventListener("click", () => {
+        pairingModal.classList.add("open");
+        const sel = document.getElementById("pairing-ip-select");
+        sendUiCmd({ type: "get_pairing_payload", hostIp: sel ? sel.value : "" });
+      });
+      document.getElementById("pairing-close-btn").addEventListener("click", closePairingModal);
+      pairingModal.addEventListener("click", (e) => {
+        if (e.target === pairingModal) closePairingModal();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && pairingModal.classList.contains("open")) closePairingModal();
+      });
+      document.getElementById("pairing-toggle-btn").addEventListener("click", () => {
+        const isActive = Boolean(latestPairingBundle && latestPairingBundle.pairingActive);
+        const sel = document.getElementById("pairing-ip-select");
+        sendUiCmd({
+          type: isActive ? "disable_pairing" : "enable_pairing",
+          hostIp: sel ? sel.value : ""
+        });
+      });
+      document.getElementById("pairing-ip-select").addEventListener("change", (e) => {
+        sendUiCmd({ type: "get_pairing_payload", hostIp: e.target.value });
+      });
+      document.getElementById("copy-pairing-btn").addEventListener("click", async () => {
+        const txt = document.getElementById("pairing-json-box").textContent || "";
+        if (!txt) return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(txt);
+            document.getElementById("action-log").textContent = "Copied Android pairing JSON to clipboard.";
+          }
+        } catch (err) {
+          document.getElementById("action-log").textContent = "Copy failed: " + String(err);
+        }
       });
 
       document.getElementById("reload-keys-btn").addEventListener("click", async () => {

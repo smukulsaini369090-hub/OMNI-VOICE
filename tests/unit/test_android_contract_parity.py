@@ -477,3 +477,20 @@ def test_android_ws_audio_client_and_gradle_wrapper_present() -> None:
     assert "gradle-" in wrapper_props
     assert (ANDROID_ROOT / "gradlew").is_file()
     assert (ANDROID_ROOT / "gradlew.bat").is_file()
+
+
+def test_android_10_second_pairing_json_ca_pinning_and_health_ping_wired() -> None:
+    main_src = (SPOKE_SRC / "MainActivity.kt").read_text(encoding="utf-8")
+    mcp_src = (SPOKE_SRC / "McpStreamableHttpClient.kt").read_text(encoding="utf-8")
+    fg_src = (SPOKE_SRC / "VoiceForegroundService.kt").read_text(encoding="utf-8")
+
+    assert "parseAndValidatePairingPayload" in main_src
+    assert "fetchAndVerifyDevCaPem" in main_src
+    assert "pingHealth" in main_src
+    assert "com.google.zxing.client.android.SCAN" in main_src
+    assert "/pairing/ca.crt" in main_src and "/pairing/ca.crt" in mcp_src
+    assert "X509TrustManager" in mcp_src
+    assert "certSha256Hex" in mcp_src
+    assert "EXTRA_PAIRED_CA_PEM" in fg_src
+    assert "EXTRA_CA_SHA256" in fg_src
+

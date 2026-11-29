@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -35,6 +36,7 @@ RateCheckerFn = Callable[..., Any]
 StreamFactoryFn = Callable[..., Any]
 InputFrameCallback = Callable[[bytes], Awaitable[Any] | Any]
 PlaybackRefCallback = Callable[[bytes], Any]
+RecoveryEventCallback = Callable[[str, bool], Awaitable[Any] | Any]
 
 
 class DesktopAudioConfig(BaseModel):
@@ -152,6 +154,7 @@ class DesktopAudioEngine:
         on_capture_frame: InputFrameCallback,
         on_playback_ref: PlaybackRefCallback | None = None,
         on_rms: Callable[[float], Any] | None = None,
+        on_recovery_event: RecoveryEventCallback | None = None,
         config: DesktopAudioConfig | None = None,
         rate_checker_in: RateCheckerFn | None = None,
         rate_checker_out: RateCheckerFn | None = None,
@@ -162,6 +165,7 @@ class DesktopAudioEngine:
         self._on_capture_frame = on_capture_frame
         self._on_playback_ref = on_playback_ref
         self._on_rms = on_rms
+        self._on_recovery_event = on_recovery_event
         self._config = config or DesktopAudioConfig()
         self._rate_checker_in = rate_checker_in
         self._rate_checker_out = rate_checker_out
@@ -169,6 +173,7 @@ class DesktopAudioEngine:
         self._output_factory = output_stream_factory or sd.OutputStream
 
         self._running = False
+        self._want_running = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._in_stream: Any | None = None
         self._out_stream: Any | None = None
@@ -180,8 +185,10 @@ class DesktopAudioEngine:
         self._capture_lock = threading.Lock()
         self._capture_wakeup: asyncio.Event | None = None
         self._consumer_task: asyncio.Task[None] | None = None
+        self._recovery_task: asyncio.Task[None] | None = None
         self._capture_remainder: bytes = b""
         self._last_error: str | None = None
+        self._recovering = False
 
     @property
     def running(self) -> bool:
@@ -224,8 +231,10 @@ class DesktopAudioEngine:
         indata: NDArray[np.int16],
         frames: int,
         _time_info: Any,
-        _status: Any,
+        status: Any,
     ) -> None:
+        if status and getattr(status, "input_underflow", False) is False:
+            _LOGGER.debug("desktop_audio.input_status", status=str(status))
         if frames <= 0 or not self._running:
             return
         arr = np.asarray(indata)
@@ -239,8 +248,10 @@ class DesktopAudioEngine:
         outdata: NDArray[np.int16],
         frames: int,
         _time_info: Any,
-        _status: Any,
+        status: Any,
     ) -> None:
+        if status and getattr(status, "output_underflow", False) is False:
+            _LOGGER.debug("desktop_audio.output_status", status=str(status))
         if frames <= 0:
             return
         avail = self._ring_buffer.available_bytes()
@@ -319,16 +330,97 @@ class DesktopAudioEngine:
                 if asyncio.iscoroutine(maybe) or hasattr(maybe, "__await__"):
                     await maybe
 
-    async def start(self) -> None:
-        """Negotiate WASAPI/PortAudio rates and start input & output audio streams."""
-        if self._running:
-            return
-        self._loop = asyncio.get_running_loop()
-        self._capture_wakeup = asyncio.Event()
-        self._capture_remainder = b""
-        with self._capture_lock:
-            self._capture_queue.clear()
+    def _create_stream_with_finished_hook(
+        self,
+        factory: StreamFactoryFn,
+        *,
+        kind: str,
+        **kwargs: Any,
+    ) -> Any:
+        def _on_finished() -> None:
+            self._handle_stream_finished(kind)
 
+        try:
+            return factory(**kwargs, finished_callback=_on_finished)
+        except TypeError:
+            return factory(**kwargs)
+
+    def _handle_stream_finished(self, kind: str) -> None:
+        if not self._want_running or self._recovering:
+            return
+        self._last_error = f"{kind} audio stream disconnected; recovering devices"
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._schedule_recovery, f"{kind}_finished")
+
+    def _schedule_recovery(self, reason: str) -> None:
+        if not self._want_running:
+            return
+        if self._recovery_task is not None and not self._recovery_task.done():
+            return
+        self._recovery_task = asyncio.create_task(self._recover_streams_loop(reason))
+
+    async def _emit_recovery_event(self, message: str, recovered: bool) -> None:
+        cb = self._on_recovery_event
+        if cb is None:
+            return
+        try:
+            maybe = cb(message, recovered)
+            if inspect.isawaitable(maybe):
+                await maybe
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("desktop_audio.recovery_cb_failed", error=str(exc))
+
+    async def _reinitialize_portaudio_if_real(self) -> None:
+        if self._input_factory is sd.InputStream and self._output_factory is sd.OutputStream:
+            term = getattr(sd, "_terminate", None)
+            init = getattr(sd, "_initialize", None)
+            if callable(term) and callable(init):
+                def _reset() -> None:
+                    with contextlib.suppress(Exception):
+                        term()
+                    with contextlib.suppress(Exception):
+                        init()
+
+                await asyncio.to_thread(_reset)
+
+    async def _recover_streams_loop(self, reason: str) -> None:
+        self._recovering = True
+        try:
+            delays = (0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 8.0, 8.0)
+            await self._emit_recovery_event(
+                f"Audio device interrupted ({reason}); attempting auto-recovery...",
+                False,
+            )
+            for attempt, delay in enumerate(delays, start=1):
+                if not self._want_running:
+                    return
+                await asyncio.sleep(delay)
+                if not self._want_running:
+                    return
+                await self._close_streams_only()
+                await self._reinitialize_portaudio_if_real()
+                try:
+                    await self._open_streams()
+                    self._last_error = None
+                    _LOGGER.info("desktop_audio.recovered", reason=reason, attempt=attempt)
+                    await self._emit_recovery_event(
+                        f"Audio devices restored automatically (attempt {attempt}).",
+                        True,
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._last_error = str(exc)
+                    _LOGGER.warning(
+                        "desktop_audio.recovery_retry_failed",
+                        attempt=attempt,
+                        error=str(exc),
+                    )
+        finally:
+            self._recovering = False
+
+    async def _open_streams(self) -> None:
         in_idx, in_default_sr = await asyncio.to_thread(
             resolve_device_index,
             self._config.input_device,
@@ -362,46 +454,63 @@ class DesktopAudioEngine:
         in_block = max(1, int(round(self._capture_rate * (self._config.block_ms / 1000.0))))
         out_block = max(1, int(round(self._playback_rate * (self._config.block_ms / 1000.0))))
 
-        try:
-            self._running = True
+        self._running = True
+        if self._consumer_task is None or self._consumer_task.done():
             self._consumer_task = asyncio.create_task(self._capture_consumer_loop())
 
-            in_stream = self._input_factory(
-                device=in_idx,
-                samplerate=self._capture_rate,
-                blocksize=in_block,
-                channels=1,
-                dtype="int16",
-                callback=self._on_input_callback,
-            )
-            out_stream = self._output_factory(
-                device=out_idx,
-                samplerate=self._playback_rate,
-                blocksize=out_block,
-                channels=1,
-                dtype="int16",
-                callback=self._on_output_callback,
-            )
-            in_stream.start()
-            out_stream.start()
-            self._in_stream = in_stream
-            self._out_stream = out_stream
-            self._last_error = None
-            _LOGGER.info(
-                "desktop_audio.started",
-                input_device=in_idx,
-                output_device=out_idx,
-                capture_rate=self._capture_rate,
-                playback_rate=self._playback_rate,
-            )
+        in_stream = self._create_stream_with_finished_hook(
+            self._input_factory,
+            kind="input",
+            device=in_idx,
+            samplerate=self._capture_rate,
+            blocksize=in_block,
+            channels=1,
+            dtype="int16",
+            callback=self._on_input_callback,
+        )
+        out_stream = self._create_stream_with_finished_hook(
+            self._output_factory,
+            kind="output",
+            device=out_idx,
+            samplerate=self._playback_rate,
+            blocksize=out_block,
+            channels=1,
+            dtype="int16",
+            callback=self._on_output_callback,
+        )
+        in_stream.start()
+        out_stream.start()
+        self._in_stream = in_stream
+        self._out_stream = out_stream
+        self._last_error = None
+        _LOGGER.info(
+            "desktop_audio.started",
+            input_device=in_idx,
+            output_device=out_idx,
+            capture_rate=self._capture_rate,
+            playback_rate=self._playback_rate,
+        )
+
+    async def start(self) -> None:
+        """Negotiate WASAPI/PortAudio rates and start input & output audio streams."""
+        if self._running:
+            return
+        self._want_running = True
+        self._loop = asyncio.get_running_loop()
+        self._capture_wakeup = asyncio.Event()
+        self._capture_remainder = b""
+        with self._capture_lock:
+            self._capture_queue.clear()
+
+        try:
+            await self._open_streams()
         except Exception as exc:
             self._last_error = str(exc)
             _LOGGER.warning("desktop_audio.start_failed", error=str(exc))
             await self.stop()
             raise
 
-    async def stop(self) -> None:
-        """Stop PortAudio streams cleanly and cancel capture consumer task."""
+    async def _close_streams_only(self) -> None:
         self._running = False
         if self._capture_wakeup is not None:
             self._capture_wakeup.set()
@@ -420,6 +529,16 @@ class DesktopAudioEngine:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(stream.close)
 
+    async def stop(self) -> None:
+        """Stop PortAudio streams cleanly and cancel capture and recovery tasks."""
+        self._want_running = False
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._recovery_task
+            self._recovery_task = None
+        await self._close_streams_only()
+
     async def reconfigure_devices(
         self,
         *,
@@ -427,11 +546,11 @@ class DesktopAudioEngine:
         output_device: str | int | None = None,
     ) -> None:
         """Restart desktop audio streams cleanly targeting updated input/output devices."""
-        was_running = self._running
-        if was_running:
+        should_be_running = self._running or self._want_running
+        if self._running or self._want_running:
             await self.stop()
         self._config = self._config.model_copy(
             update={"input_device": input_device, "output_device": output_device}
         )
-        if was_running:
+        if should_be_running:
             await self.start()
