@@ -55,12 +55,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       max-width: 1480px;
       margin: 0 auto;
       min-height: 100vh;
+      width: 100%;
     }
     @media (max-width: 880px) {
-      .shell { grid-template-columns: 1fr; }
-      .sidebar { border-right: none; border-bottom: 1px solid var(--border); }
+      .shell { grid-template-columns: minmax(0, 1fr); }
+      .sidebar { border-right: none; border-bottom: 1px solid var(--border); padding: 16px; }
     }
     .sidebar {
+      min-width: 0;
       border-right: 1px solid var(--border);
       padding: 24px 16px;
       display: flex;
@@ -129,10 +131,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     .main {
+      min-width: 0;
       padding: 24px 32px 40px;
       display: flex;
       flex-direction: column;
       gap: 24px;
+    }
+    @media (max-width: 640px) {
+      .main { padding: 16px 16px 32px; gap: 16px; }
     }
     .topbar {
       display: flex;
@@ -185,6 +191,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     @media (max-width: 1080px) { .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 560px) { .stats-row { grid-template-columns: 1fr; } }
     .stat-card {
+      min-width: 0;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -204,12 +211,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       font-size: 20px;
       font-weight: 500;
       letter-spacing: -0.01em;
+      overflow-wrap: anywhere;
     }
-    .stat-meta { font-size: 12px; color: var(--text-muted); }
+    .stat-meta { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
     .dot {
       width: 8px;
       height: 8px;
       border-radius: 50%;
+      flex-shrink: 0;
       display: inline-block;
       background: var(--text-muted);
     }
@@ -217,6 +226,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .dot.warn { background: var(--warn); }
     .dot.err { background: var(--err); }
     .panel {
+      min-width: 0;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -225,21 +235,24 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       flex-direction: column;
       gap: 16px;
     }
+    @media (max-width: 640px) { .panel { padding: 16px; } }
     .panel-head {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 8px 12px;
     }
     .panel-title { font-size: 14px; font-weight: 600; }
     .panel-sub { font-size: 12px; color: var(--text-muted); }
     .fsm-rail {
       display: grid;
-      grid-template-columns: repeat(7, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 8px;
     }
-    @media (max-width: 1120px) { .fsm-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 440px) { .fsm-rail { grid-template-columns: minmax(0, 1fr); } }
     .fsm-node {
+      min-width: 0;
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 10px 12px;
@@ -250,6 +263,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 8px;
+      white-space: nowrap;
     }
     .fsm-node.active {
       background: var(--surface-raised);
@@ -261,7 +275,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       grid-template-columns: 1.45fr 1fr;
       gap: 16px;
     }
-    @media (max-width: 1040px) { .split-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1040px) { .split-grid { grid-template-columns: minmax(0, 1fr); } }
+    .table-wrap { width: 100%; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; }
     th, td {
       text-align: left;
@@ -295,26 +310,28 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       color: var(--text-primary);
       font-family: var(--font-mono);
       font-size: 12px;
-      flex: 1;
-      min-width: 180px;
+      flex: 1 1 200px;
+      min-width: 0;
     }
     .input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
     .kv-list { display: flex; flex-direction: column; gap: 10px; }
     .kv-row {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: baseline;
-      gap: 12px;
+      gap: 4px 12px;
       padding-bottom: 8px;
       border-bottom: 1px solid var(--border);
     }
     .kv-row:last-child { border-bottom: none; padding-bottom: 0; }
-    .kv-key { font-size: 12px; color: var(--text-secondary); }
+    .kv-key { font-size: 12px; color: var(--text-secondary); flex-shrink: 0; }
     .kv-val {
       font-size: 12px;
       font-family: var(--font-mono);
       color: var(--text-primary);
       text-align: right;
+      overflow-wrap: anywhere;
     }
     .log-box {
       font-family: var(--font-mono);
@@ -324,9 +341,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 12px;
-      max-height: 120px;
+      max-height: 200px;
       overflow-y: auto;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
   </style>
 </head>
@@ -420,20 +438,22 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <section class="split-grid">
         <div class="panel">
           <div class="panel-head">
-            <span class="panel-title">Discovered Live models and keys</span>
+            <span class="panel-title">API key pool status</span>
             <span class="panel-sub mono" id="poll-time">-</span>
           </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Key mask</th>
-                <th>State</th>
-                <th class="num">OCR repaired</th>
-                <th class="num">Cooldown (s)</th>
-              </tr>
-            </thead>
-            <tbody id="keys-tbody"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Key mask</th>
+                  <th>State</th>
+                  <th class="num">OCR repaired</th>
+                  <th class="num">Cooldown (s)</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody"></tbody>
+            </table>
+          </div>
           <div class="panel-head" style="padding-top: 8px;">
             <span class="panel-title">Operator key reload</span>
             <span class="panel-sub">Loopback only with Bearer auth</span>
