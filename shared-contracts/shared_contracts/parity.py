@@ -28,19 +28,26 @@ CONTRACT_VERSION = "1.0.0"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
-def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Inline local Pydantic $defs cleanly for Gemini Live & strict schema checks."""
+def inline_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Recursively inline Pydantic $defs/$ref nodes, preserving sibling metadata like defaults."""
     defs = schema.get("$defs", {})
 
-    def _resolve(node: Any) -> Any:
+    def _resolve(node: Any, seen: frozenset[str] = frozenset()) -> Any:
         if isinstance(node, dict):
-            if "$ref" in node and len(node) == 1:
+            if "$ref" in node:
                 ref_name = str(node["$ref"]).rsplit("/", 1)[-1]
-                target = defs.get(ref_name, {})
-                return _resolve(dict(target))
-            return {k: _resolve(v) for k, v in node.items() if k != "$defs"}
+                siblings = {
+                    k: _resolve(v, seen) for k, v in node.items() if k not in {"$ref", "$defs"}
+                }
+                if ref_name in defs and ref_name not in seen:
+                    target = _resolve(dict(defs[ref_name]), seen | {ref_name})
+                    if isinstance(target, dict):
+                        return {**target, **siblings}
+                    return target
+                return siblings
+            return {k: _resolve(v, seen) for k, v in node.items() if k != "$defs"}
         if isinstance(node, list):
-            return [_resolve(item) for item in node]
+            return [_resolve(item, seen) for item in node]
         return node
 
     resolved = _resolve(schema)
@@ -48,6 +55,9 @@ def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
         resolved.pop("$defs", None)
         return resolved
     return {}
+
+
+_dereference_schema = inline_schema_defs
 
 
 def _spec_to_json_dict(spec: ToolSpec) -> dict[str, Any]:

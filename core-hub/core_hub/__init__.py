@@ -14,6 +14,7 @@ from core_hub.key_manager import (
     KeyHealthSnapshot,
     KeyHealthState,
     KeyProbeOutcome,
+    build_genai_client,
     mask_api_key,
 )
 from core_hub.live_client import LiveAsyncSessionProtocol, LiveSessionClient
@@ -88,6 +89,7 @@ __all__ = [
     "TtsBackend",
     "TurnRecord",
     "VoiceMode",
+    "build_genai_client",
     "create_app",
     "detect_host_platform",
     "load_clean_env",

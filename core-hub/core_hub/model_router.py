@@ -11,11 +11,10 @@ from typing import Any
 
 import httpx
 import structlog
-from google import genai
 from shared_contracts.security_types import ALLOWED_LIVE_MODELS, BANNED_LIVE_MODELS
 
 from core_hub.config import HubSettings
-from core_hub.key_manager import ApiKeyManager, mask_api_key
+from core_hub.key_manager import ApiKeyManager, build_genai_client, mask_api_key
 
 _LOGGER = structlog.get_logger(__name__)
 
@@ -86,6 +85,15 @@ def _strip_model_prefix(name: str) -> str:
 
 
 def _supports_bidi(raw_model: Any) -> bool:
+    """Detect bidiGenerateContent (Live API) support.
+
+    Strategy (in order):
+    1. Check supported_actions / supported_generation_methods field for 'bidiGenerateContent'.
+    2. Fallback: match the model name against the gemini-*-live pattern, because the
+       models.list() API may not expose bidiGenerateContent in supported_actions for
+       OAuth2 / AQ.-prefix keys — but all gemini-*-live-* models are Live-capable.
+    """
+    # --- Strategy 1: check action fields ---
     actions = getattr(raw_model, "supported_actions", None)
     if actions is None:
         actions = getattr(raw_model, "supported_generation_methods", None)
@@ -98,9 +106,21 @@ def _supports_bidi(raw_model: Any) -> bool:
         dict_actions = raw_model.get("supported_actions") or raw_model.get(
             "supported_generation_methods"
         )
-        if isinstance(dict_actions, (list, tuple)):
-            return any("bidigeneratecontent" in str(a).lower() for a in dict_actions)
-    return False
+        if isinstance(dict_actions, (list, tuple)) and any(
+            "bidigeneratecontent" in str(a).lower() for a in dict_actions
+        ):
+            return True
+
+    # --- Strategy 2: name-pattern fallback (handles AQ./OAuth2 keys where ---
+    # --- models.list() omits bidiGenerateContent from supported_actions)   ---
+    model_name = (
+        str(raw_model.get("name", ""))
+        if isinstance(raw_model, dict)
+        else str(getattr(raw_model, "name", ""))
+    )
+    cleaned_name = _strip_model_prefix(model_name).lower()
+    # Match: gemini-<version>-live, gemini-<version>-live-<variant>, gemini-live-*
+    return bool(_LIVE_VERSION_RE.match(cleaned_name) or cleaned_name.startswith("gemini-live-"))
 
 
 def _live_version_sort_key(model_id: str) -> tuple[int, int, int, str]:
@@ -115,8 +135,8 @@ def _live_version_sort_key(model_id: str) -> tuple[int, int, int, str]:
 
 
 async def default_list_gemini_models(api_key: str) -> list[Any]:
-    """Query google-genai models.list() using explicit api_key authentication."""
-    client = genai.Client(api_key=api_key)
+    """Query google-genai models.list() on v1beta using explicit api_key authentication."""
+    client = build_genai_client(api_key)
     pager = await client.aio.models.list()
     items: list[Any] = []
     async for model in pager:
@@ -306,6 +326,7 @@ class AdaptiveModelRouter:
             ]
 
         discovered_caps: list[ModelCapability] = []
+        name_pattern_fallbacks = 0
         for raw_model in raw_models:
             raw_name = (
                 raw_model.get("name", "")
@@ -315,8 +336,16 @@ class AdaptiveModelRouter:
             model_id = _strip_model_prefix(str(raw_name))
             if not model_id or model_id in BANNED_LIVE_MODELS:
                 continue
+            # Count name-pattern fallbacks for diagnostic logging
+            actions = getattr(raw_model, "supported_actions", None) or getattr(
+                raw_model, "supported_generation_methods", None
+            )
+            action_str = str(actions).lower() if actions else ""
+            used_name_pattern = "bidigeneratecontent" not in action_str
             if not _supports_bidi(raw_model):
                 continue
+            if used_name_pattern:
+                name_pattern_fallbacks += 1
             cap = self._classify_discovered_model(model_id)
             discovered_caps.append(cap)
 
@@ -332,7 +361,14 @@ class AdaptiveModelRouter:
         _LOGGER.info(
             "model_router.discovered",
             cloud_bidi_count=len(discovered_caps),
+            name_pattern_fallback_count=name_pattern_fallbacks,
             ollama_models=ollama_tags,
+            note=(
+                "models.list() supported_actions omits bidiGenerateContent for this key type; "
+                "Live model detection used name-pattern fallback"
+                if name_pattern_fallbacks > 0
+                else "bidiGenerateContent detected via supported_actions field"
+            ),
         )
         return discovered_caps
 
@@ -363,7 +399,18 @@ class AdaptiveModelRouter:
                 continue
             healthy.append(rec)
 
-        def _sort_key(rec: _ModelHealthRecord) -> tuple[int, int, tuple[int, int, int, str], float]:
+        def _specialty_penalty(model_id: str) -> int:
+            lowered = model_id.lower()
+            if any(
+                marker in lowered
+                for marker in ("transcribe", "translate", "robotics", "genie")
+            ):
+                return 1
+            return 0
+
+        def _sort_key(
+            rec: _ModelHealthRecord,
+        ) -> tuple[int, int, int, tuple[int, int, int, str], float]:
             tier = rec.capability.priority_tier
             if complex_workflow and tier == 2:
                 desired_bucket = 0
@@ -373,10 +420,17 @@ class AdaptiveModelRouter:
                 desired_bucket = 2
             else:
                 desired_bucket = tier
-            # Prefer configured primary within Tier 1 unless another newer live model wins
+            # Prefer configured primary / general conversational Live before specialized Live models
+            penalty = _specialty_penalty(rec.capability.model_id)
             ver_maj, ver_min, stable, name = _live_version_sort_key(rec.capability.model_id)
             ttfb = rec.ema_ttfb_ms if rec.ema_ttfb_ms is not None else 400.0
-            return (desired_bucket, -ver_maj * 100 - ver_min * 10 - stable, (0, 0, 0, name), ttfb)
+            return (
+                desired_bucket,
+                penalty,
+                -ver_maj * 100 - ver_min * 10 - stable,
+                (0, 0, 0, name),
+                ttfb,
+            )
 
         healthy.sort(key=_sort_key)
         return healthy
@@ -497,6 +551,17 @@ class AdaptiveModelRouter:
             rec.successes += 1
             rec.consecutive_errors = 0
             rec.last_error = None
+
+    def discovered_capabilities(self) -> list[ModelCapability]:
+        """Return currently registered non-offline Live model capabilities sorted by priority."""
+        with self._lock:
+            caps = [
+                rec.capability
+                for rec in self._records.values()
+                if not rec.capability.is_offline_ollama
+            ]
+        caps.sort(key=lambda c: (c.priority_tier, c.model_id))
+        return caps
 
     def health_snapshot(self) -> list[ModelHealthSnapshot]:
         """Return diagnostic health snapshot of all tracked models."""

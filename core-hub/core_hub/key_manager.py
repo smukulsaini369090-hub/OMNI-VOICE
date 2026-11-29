@@ -16,7 +16,17 @@ from google import genai
 
 _LOGGER = structlog.get_logger(__name__)
 
+DEFAULT_GEMINI_API_VERSION = "v1beta"
 COOLDOWN_SCHEDULE_S: tuple[float, ...] = (60.0, 300.0, 900.0)
+
+
+def build_genai_client(
+    api_key: str | None = None,
+    *,
+    api_version: str = DEFAULT_GEMINI_API_VERSION,
+) -> genai.Client:
+    """Instantiate google.genai.Client pinned to v1beta so Live & bidi models are reachable."""
+    return genai.Client(api_key=api_key, http_options={"api_version": api_version})
 
 _PERMANENT_KEY_ERROR_MARKERS: tuple[str, ...] = (
     "API_KEY_INVALID",
@@ -164,7 +174,7 @@ def _classify_exception(exc: BaseException) -> KeyProbeOutcome:
 
 async def default_sdk_key_probe(api_key: str) -> KeyProbeOutcome:
     """Probe one candidate key with google-genai Client(api_key=...) (never Bearer header)."""
-    client = genai.Client(api_key=api_key)
+    client = build_genai_client(api_key)
     try:
         pager = await client.aio.models.list(config={"page_size": 5})
         async for _ in pager:
@@ -231,7 +241,7 @@ class ApiKeyManager:
         selected = api_key if api_key is not None else self.get_active_key()
         if not selected:
             raise RuntimeError("No healthy Gemini API key is currently available")
-        return genai.Client(api_key=selected)
+        return build_genai_client(selected)
 
     def _refresh_expired_locked(self, now: float) -> None:
         for entry in self._entries:

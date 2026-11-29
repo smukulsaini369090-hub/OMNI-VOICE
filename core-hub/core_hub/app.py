@@ -13,41 +13,25 @@ from pathlib import Path
 from typing import Any
 
 import structlog
+from audio_pipeline.acoustic_frontend import DeviceProbeResult, probe_audio_devices
 from audio_pipeline.wire_spec import INPUT_FRAME_BYTES, OUTPUT_FRAME_BYTES, slice_pcm_frames
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from shared_contracts import (
     MCP_PROTOCOL_VERSION,
     TOOL_REGISTRY,
     ConfirmationOrigin,
     OsPlatform,
     ToolResultEnvelope,
+    inline_schema_defs,
 )
 
 from core_hub.config import HubSettings
+from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.orchestrator import OmniOrchestrator
 
 _LOGGER = structlog.get_logger(__name__)
-
-
-def _inline_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
-    defs = schema.get("$defs", {})
-
-    def _resolve(node: Any) -> Any:
-        if isinstance(node, dict):
-            if "$ref" in node and len(node) == 1:
-                ref_name = str(node["$ref"]).rsplit("/", 1)[-1]
-                return _resolve(dict(defs.get(ref_name, {})))
-            return {k: _resolve(v) for k, v in node.items() if k != "$defs"}
-        if isinstance(node, list):
-            return [_resolve(item) for item in node]
-        return node
-
-    resolved = _resolve(schema)
-    if isinstance(resolved, dict):
-        resolved.pop("$defs", None)
-        return resolved
-    return {}
+_inline_schema_defs = inline_schema_defs
 
 
 def _build_mcp_tool_output_schema(output_schema: dict[str, Any]) -> dict[str, Any]:
@@ -163,12 +147,19 @@ def create_app(
     *,
     orchestrator: OmniOrchestrator | None = None,
     dotenv_path: Path | None = None,
+    probe_keys_on_start: bool | None = None,
 ) -> FastAPI:
-    """Create the FastAPI Core Hub exposing /health, /mcp, /admin/reload-keys, and /ws/audio."""
+    """Create the FastAPI Core Hub exposing /, /health, /mcp, /admin/reload-keys, /ws/audio."""
     cfg = settings if settings is not None else HubSettings.from_env(dotenv_path=dotenv_path)
     owns_orchestrator = orchestrator is None
     active_orchestrator = orchestrator or OmniOrchestrator(settings=cfg)
+    should_probe_startup = (
+        (settings is None and orchestrator is None)
+        if probe_keys_on_start is None
+        else probe_keys_on_start
+    )
     mcp_sessions = _McpSessionStore(ttl_seconds=float(max(300, cfg.ephemeral_token_ttl_seconds)))
+    cached_audio_probe: list[DeviceProbeResult | None] = [None]
 
     def _is_loopback_client(request: Request) -> bool:
         client = request.client
@@ -179,7 +170,12 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        await active_orchestrator.start(connect_live=False)
+        await active_orchestrator.start(
+            connect_live=False,
+            probe_keys_on_start=should_probe_startup,
+        )
+        if should_probe_startup:
+            cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
         try:
             yield
         finally:
@@ -219,9 +215,42 @@ def create_app(
             )
         return None
 
+    @app.get("/", response_model=None)
+    async def root_info(request: Request) -> Response | dict[str, Any]:
+        """Root route: serves unslopped Operator Console to browsers and JSON descriptor to APIs."""
+        accept = request.headers.get("accept", "").lower()
+        if "text/html" in accept:
+            return HTMLResponse(content=render_operator_console_html(), status_code=200)
+        return {
+            "service": "OMNI-VOICE Core Hub",
+            "version": "1.0.0",
+            "status": "running",
+            "endpoints": {
+                "health": "/health",
+                "mcp": "/mcp",
+                "audio_ws": "/ws/audio",
+                "admin_reload_keys": "/admin/reload-keys",
+            },
+            "docs": "/docs",
+        }
+
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        """Serve flat geometric OMNI-VOICE SVG icon cleanly (prevents browser 404 log noise)."""
+        return Response(
+            content=FAVICON_SVG,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         key_statuses = active_orchestrator.key_manager.status_snapshot()
+        audio_probe = cached_audio_probe[0]
+        if audio_probe is None:
+            audio_probe = await asyncio.to_thread(probe_audio_devices)
+            cached_audio_probe[0] = audio_probe
+        capabilities = active_orchestrator.model_router.discovered_capabilities()
         return {
             "status": "ok",
             "primaryModel": cfg.primary_model,
@@ -231,9 +260,34 @@ def create_app(
             "healthyKeys": sum(1 for k in key_statuses if k.state.value == "HEALTHY"),
             "totalKeys": len(key_statuses),
             "circuitState": active_orchestrator.circuit_breaker.state.value,
+            "fsmState": active_orchestrator.fsm.state.value,
             "mcpProtocolVersion": MCP_PROTOCOL_VERSION,
             "legacySseBanned": True,
             "activeMcpSessions": mcp_sessions.active_count,
+            "keys": [
+                {
+                    "maskedKey": k.masked_key,
+                    "state": k.state.value,
+                    "repairedFromOcr": k.repaired_from_ocr,
+                    "cooldownRemainingS": k.cooldown_remaining_s,
+                }
+                for k in key_statuses
+            ],
+            "discoveredBidiModels": [
+                {
+                    "modelId": c.model_id,
+                    "priorityTier": c.priority_tier,
+                    "supportsThinking": c.supports_thinking,
+                }
+                for c in capabilities
+            ],
+            "audio": {
+                "audioAvailable": audio_probe.audio_available,
+                "inputCount": len(audio_probe.input_devices),
+                "outputCount": len(audio_probe.output_devices),
+                "defaultInput": audio_probe.default_input,
+                "defaultOutput": audio_probe.default_output,
+            },
         }
 
     @app.post("/admin/reload-keys")

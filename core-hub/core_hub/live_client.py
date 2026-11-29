@@ -15,7 +15,7 @@ from google.genai import types
 from shared_contracts.security_types import BANNED_LIVE_MODELS, SchedulingPolicy
 
 from core_hub.config import HubSettings, validate_live_model_id
-from core_hub.key_manager import ApiKeyManager, mask_api_key
+from core_hub.key_manager import ApiKeyManager, build_genai_client, mask_api_key
 from core_hub.model_router import AdaptiveModelRouter
 from core_hub.session_manager import SessionResilienceManager
 
@@ -101,6 +101,7 @@ class LiveSessionClient:
         self._active_model: str = validate_live_model_id(settings.primary_model)
         self._session_id: str = "default"
         self._extended_thinking: bool = False
+        self._google_search_enabled: bool = True
         self._session: LiveAsyncSessionProtocol | None = None
         self._exit_stack: contextlib.AsyncExitStack | None = None
         self._connect_lock = asyncio.Lock()
@@ -131,9 +132,29 @@ class LiveSessionClient:
             selected is None or self._client_for_key is None or self._client_for_key == selected
         ):
             return self._genai_client
-        self._genai_client = genai.Client(api_key=selected)
+        self._genai_client = build_genai_client(selected)
         self._client_for_key = selected
         return self._genai_client
+
+    @staticmethod
+    def is_grounding_quota_error(exc: BaseException) -> bool:
+        """Return True if an exception indicates Live 1011/Search-grounding quota rejection."""
+        upper = str(exc).upper()
+        if "RESOURCE_EXHAUSTED" in upper or getattr(exc, "code", None) == 429:
+            return False
+        if getattr(exc, "code", None) == 1011:
+            return True
+        if "1011" in upper and ("QUOTA" in upper or "GOOGLE_SEARCH" in upper or "NONE" in upper):
+            return True
+        return "GOOGLE_SEARCH" in upper and ("UNSUPPORTED" in upper or "QUOTA" in upper)
+
+    def downgrade_google_search(self) -> bool:
+        """Disable GoogleSearch grounding after 1011 quota rejection; return True if flipped."""
+        if not self._google_search_enabled:
+            return False
+        self._google_search_enabled = False
+        _LOGGER.warning("live_client.grounding_downgraded_for_quota")
+        return True
 
     def _validate_runtime_model(self, model: str) -> str:
         cleaned = model.strip()
@@ -196,6 +217,7 @@ class LiveSessionClient:
                     session_id,
                     system_instruction=system_instruction,
                     extended_thinking=extended_thinking,
+                    include_google_search=self._google_search_enabled,
                 )
 
                 async def _attempt_connect(
@@ -215,9 +237,17 @@ class LiveSessionClient:
                     return sess
 
                 try:
-                    session = await self._session_manager.execute_with_reconnect(_attempt_connect)
+                    session = await self._session_manager.execute_with_reconnect(
+                        _attempt_connect,
+                        should_retry=lambda err: not self.is_grounding_quota_error(err),
+                    )
                 except Exception as exc:
                     last_exc = exc
+                    if (
+                        self.is_grounding_quota_error(exc)
+                        and self.downgrade_google_search()
+                    ):
+                        continue
                     status_code = getattr(exc, "code", None)
                     if not isinstance(status_code, int):
                         status_code = getattr(exc, "status_code", None)

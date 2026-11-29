@@ -56,8 +56,13 @@ class DeviceProbeResult:
 def probe_audio_devices() -> DeviceProbeResult:
     """Safely inspect PortAudio devices via sounddevice; never raises on headless hosts."""
     try:
+        # sounddevice.query_devices() returns a DeviceList (not list/tuple), so always
+        # convert explicitly — DeviceList IS iterable and indexable like a list of dicts.
         raw_devices: Any = sd.query_devices()
-        device_list = list(raw_devices) if isinstance(raw_devices, (list, tuple)) else [raw_devices]
+        try:
+            device_list: list[Any] = list(raw_devices)
+        except Exception:
+            device_list = [raw_devices] if raw_devices else []
         input_names: list[str] = []
         output_names: list[str] = []
         for entry in device_list:
@@ -71,6 +76,8 @@ def probe_audio_devices() -> DeviceProbeResult:
 
         default_in_name: str | None = None
         default_out_name: str | None = None
+
+        # sd.default.device is [in_idx, out_idx]; indices may be -1 if unset.
         default_pair = getattr(sd.default, "device", None)
         if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 2:
             in_idx, out_idx = default_pair[0], default_pair[1]
@@ -82,6 +89,25 @@ def probe_audio_devices() -> DeviceProbeResult:
                 dev = device_list[out_idx]
                 if isinstance(dev, dict):
                     default_out_name = str(dev.get("name"))
+
+        # Fallback: if still None (e.g. default pair was (-1,-1) or unresolvable),
+        # ask sounddevice directly for the OS-selected default device by kind.
+        if default_in_name is None:
+            try:
+                d = sd.query_devices(kind="input")
+                if isinstance(d, dict):
+                    default_in_name = str(d.get("name"))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("acoustic.default_device_lookup_skipped", kind="input", error=str(exc))
+        if default_out_name is None:
+            try:
+                d = sd.query_devices(kind="output")
+                if isinstance(d, dict):
+                    default_out_name = str(d.get("name"))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "acoustic.default_device_lookup_skipped", kind="output", error=str(exc)
+                )
 
         available = len(input_names) > 0
         return DeviceProbeResult(

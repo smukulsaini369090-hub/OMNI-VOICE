@@ -254,17 +254,29 @@ class OmniOrchestrator:
         return False
 
     async def _consume_live_loop(self) -> None:
-        try:
-            async for msg in self._live_client.receive_events(continuous=True):
-                await self.handle_live_message(msg)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            _LOGGER.warning("orchestrator.live_loop_failed", error=type(exc).__name__)
-            active_key = self._key_manager.get_active_key()
-            if active_key is not None:
-                self._key_manager.report_failure(active_key, exc=exc)
-            self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
+        while True:
+            try:
+                async for msg in self._live_client.receive_events(continuous=True):
+                    await self.handle_live_message(msg)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if (
+                    self._live_client.is_grounding_quota_error(exc)
+                    and self._live_client.downgrade_google_search()
+                ):
+                    try:
+                        await self._live_client.connect(session_id=self._session_id)
+                        continue
+                    except Exception as reconnect_exc:  # noqa: BLE001
+                        exc = reconnect_exc
+                _LOGGER.warning("orchestrator.live_loop_failed", error=type(exc).__name__)
+                active_key = self._key_manager.get_active_key()
+                if active_key is not None:
+                    self._key_manager.report_failure(active_key, exc=exc)
+                self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
+                return
 
     async def close(self) -> None:
         """Cancel background tasks and close Live client, MCP router, and SQLite store."""

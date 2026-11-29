@@ -15,6 +15,7 @@ from shared_contracts.parity import (
     MCP_PROTOCOL_VERSION,
     compile_live_function_declarations,
     export_json_schemas,
+    inline_schema_defs,
     load_canonical_schemas_json,
     verify_registry_against_canonical_json,
 )
@@ -162,6 +163,7 @@ __all__ = [
     "VolumeBrightnessTarget",
     "compile_live_function_declarations",
     "export_json_schemas",
+    "inline_schema_defs",
     "load_canonical_schemas_json",
     "verify_registry_against_canonical_json",
 ]

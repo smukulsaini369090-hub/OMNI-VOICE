@@ -77,9 +77,10 @@ class SessionResilienceManager:
     def compile_live_tools(
         self,
         *,
+        include_google_search: bool = True,
         extra_tools: list[types.Tool] | None = None,
     ) -> list[types.Tool | Callable[..., Any] | mcp_types.Tool | mcp.ClientSession]:
-        """Compile all 14 NON_BLOCKING FunctionDeclarations plus GoogleSearch grounding."""
+        """Compile all 14 NON_BLOCKING FunctionDeclarations plus optional GoogleSearch."""
         raw_decls = compile_live_function_declarations()
         declarations = [
             types.FunctionDeclaration(
@@ -92,8 +93,9 @@ class SessionResilienceManager:
         ]
         tools: list[types.Tool | Callable[..., Any] | mcp_types.Tool | mcp.ClientSession] = [
             types.Tool(function_declarations=declarations),
-            types.Tool(google_search=types.GoogleSearch()),
         ]
+        if include_google_search:
+            tools.append(types.Tool(google_search=types.GoogleSearch()))
         if extra_tools:
             tools.extend(extra_tools)
         return tools
@@ -104,6 +106,7 @@ class SessionResilienceManager:
         saved_handle: str | None = None,
         system_instruction: str | None = None,
         extended_thinking: bool = False,
+        include_google_search: bool = True,
         extra_tools: list[types.Tool] | None = None,
     ) -> types.LiveConnectConfig:
         """Build a full LiveConnectConfig with resumption, compression, and proactivity."""
@@ -131,7 +134,10 @@ class SessionResilienceManager:
             ),
             thinking_config=thinking_cfg,
             system_instruction=instruction,
-            tools=self.compile_live_tools(extra_tools=extra_tools),
+            tools=self.compile_live_tools(
+                include_google_search=include_google_search,
+                extra_tools=extra_tools,
+            ),
             session_resumption=types.SessionResumptionConfig(handle=saved_handle),
             context_window_compression=types.ContextWindowCompressionConfig(
                 sliding_window=types.SlidingWindow(
@@ -157,6 +163,7 @@ class SessionResilienceManager:
         *,
         system_instruction: str | None = None,
         extended_thinking: bool = False,
+        include_google_search: bool = True,
         extra_tools: list[types.Tool] | None = None,
     ) -> types.LiveConnectConfig:
         """Load saved handle for session_id and compile a resumable LiveConnectConfig."""
@@ -165,6 +172,7 @@ class SessionResilienceManager:
             saved_handle=saved_handle,
             system_instruction=system_instruction,
             extended_thinking=extended_thinking,
+            include_google_search=include_google_search,
             extra_tools=extra_tools,
         )
 
@@ -244,6 +252,8 @@ class SessionResilienceManager:
     async def execute_with_reconnect(
         self,
         connect_fn: Callable[[], Awaitable[T]],
+        *,
+        should_retry: Callable[[Exception], bool] | None = None,
     ) -> T:
         """Attempt connection with exponential backoff up to max_wss_reconnect_retries."""
         max_attempts = self._settings.max_wss_reconnect_retries
@@ -259,6 +269,8 @@ class SessionResilienceManager:
                     max_attempts=max_attempts,
                     error=str(exc),
                 )
+                if should_retry is not None and not should_retry(exc):
+                    break
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(self.next_reconnect_delay_s(attempt))
         assert last_exc is not None
