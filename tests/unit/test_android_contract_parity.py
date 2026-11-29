@@ -39,8 +39,13 @@ REQUIRED_FILES: tuple[Path, ...] = (
     SPOKE_SRC / "AudioStreamEngine.kt",
     SPOKE_SRC / "WakeWordBridge.kt",
     SPOKE_SRC / "McpStreamableHttpClient.kt",
+    SPOKE_SRC / "HubAudioWebSocketClient.kt",
+    SPOKE_SRC / "MainActivity.kt",
     SPOKE_SRC / "ToolRegistry.kt",
     SPOKE_TEST / "ToolParityTest.kt",
+    ANDROID_ROOT / "gradlew",
+    ANDROID_ROOT / "gradlew.bat",
+    ANDROID_ROOT / "gradle" / "wrapper" / "gradle-wrapper.properties",
 )
 
 
@@ -416,3 +421,59 @@ def test_pcm_ring_buffer_avoids_lazy_set_and_uses_atomic_cas() -> None:
         "availableToRead() <= 4096" in kotlin_test_src
         or "readPosNeverRegresses" in kotlin_test_src
     )
+
+
+def test_main_activity_launcher_and_encrypted_config_present() -> None:
+    manifest_root = DefusedET.fromstring(MANIFEST_PATH.read_text(encoding="utf-8"))
+    application = manifest_root.find("application")
+    assert application is not None
+
+    activities = application.findall("activity")
+    launcher_found = False
+    for act in activities:
+        name = act.attrib.get(f"{ANDROID_NS}name")
+        if name in {".MainActivity", "com.omnivoice.spoke.MainActivity"}:
+            for intent_filter in act.findall("intent-filter"):
+                actions = {
+                    a.attrib.get(f"{ANDROID_NS}name")
+                    for a in intent_filter.findall("action")
+                }
+                cats = {
+                    c.attrib.get(f"{ANDROID_NS}name")
+                    for c in intent_filter.findall("category")
+                }
+                if (
+                    "android.intent.action.MAIN" in actions
+                    and "android.intent.category.LAUNCHER" in cats
+                ):
+                    launcher_found = True
+    assert launcher_found is True, "MainActivity with MAIN/LAUNCHER intent-filter required"
+
+    main_src = (SPOKE_SRC / "MainActivity.kt").read_text(encoding="utf-8")
+    assert "EncryptedSharedPreferences" in main_src
+    assert "VoiceForegroundService" in main_src
+    assert "ACTION_ACCESSIBILITY_SETTINGS" in main_src
+    assert "ACTION_NOTIFICATION_LISTENER_SETTINGS" in main_src
+    assert "RECORD_AUDIO" in main_src
+    assert "BATTERY" in main_src
+
+
+def test_android_ws_audio_client_and_gradle_wrapper_present() -> None:
+    ws_src = (SPOKE_SRC / "HubAudioWebSocketClient.kt").read_text(encoding="utf-8")
+    fg_src = (SPOKE_SRC / "VoiceForegroundService.kt").read_text(encoding="utf-8")
+
+    assert "/ws/audio" in ws_src
+    assert "wss://" in ws_src
+    assert "Authorization" in ws_src or "HEADER_AUTHORIZATION" in ws_src
+    assert "barge_in" in ws_src
+    assert "enqueuePlayback" in ws_src or "onDownlinkPcm" in ws_src
+    assert "HubAudioWebSocketClient" in fg_src
+    assert "sendUplinkPcm" in fg_src or "sendFrame" in fg_src
+
+    wrapper_props = (
+        ANDROID_ROOT / "gradle" / "wrapper" / "gradle-wrapper.properties"
+    ).read_text(encoding="utf-8")
+    assert "distributionUrl=" in wrapper_props
+    assert "gradle-" in wrapper_props
+    assert (ANDROID_ROOT / "gradlew").is_file()
+    assert (ANDROID_ROOT / "gradlew.bat").is_file()

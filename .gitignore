@@ -19,6 +19,7 @@ build/
 *.crt
 *.p12
 certs/
+models/
 logs/
 logs/*.jsonl
 data/

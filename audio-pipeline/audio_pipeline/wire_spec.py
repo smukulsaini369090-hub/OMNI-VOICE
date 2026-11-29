@@ -8,6 +8,11 @@ from typing import Final
 import numpy as np
 from numpy.typing import NDArray
 
+try:
+    from scipy.signal import resample_poly as _scipy_resample_poly
+except ImportError:  # pragma: no cover
+    _scipy_resample_poly = None
+
 INPUT_SAMPLE_RATE: Final[int] = 16000
 INPUT_CHANNELS: Final[int] = 1
 INPUT_SAMPLE_WIDTH_BYTES: Final[int] = 2
@@ -123,3 +128,41 @@ def pcm16_rms(pcm: bytes) -> float:
         return 0.0
     mean_square = float(np.mean(samples.astype(np.float64) ** 2))
     return math.sqrt(mean_square)
+
+
+def resample_float32(
+    samples: NDArray[np.float32],
+    src_rate: int,
+    dst_rate: int,
+) -> NDArray[np.float32]:
+    """Resample 1-D float32 audio cleanly between sample rates using polyphase or linear DSP."""
+    if src_rate <= 0 or dst_rate <= 0:
+        raise PcmValidationError("Sample rates must be positive")
+    if samples.size == 0 or src_rate == dst_rate:
+        return samples.astype(np.float32, copy=False)
+
+    gcd = math.gcd(src_rate, dst_rate)
+    up = dst_rate // gcd
+    down = src_rate // gcd
+    if _scipy_resample_poly is not None:
+        try:
+            resampled = _scipy_resample_poly(samples.astype(np.float64), up, down)
+            return np.asarray(resampled, dtype=np.float32)
+        except ValueError:
+            # Fall back to linear interpolation for unusual fractional sample lengths
+            resampled = np.empty(0, dtype=np.float64)
+
+    dst_count = max(1, int(round(samples.size * (dst_rate / src_rate))))
+    src_x = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
+    dst_x = np.linspace(0.0, 1.0, num=dst_count, endpoint=False)
+    interpolated = np.interp(dst_x, src_x, samples.astype(np.float64))
+    return interpolated.astype(np.float32)
+
+
+def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Resample 16-bit little-endian mono PCM bytes cleanly between sample rates."""
+    validate_pcm_bytes(pcm, sample_width_bytes=INPUT_SAMPLE_WIDTH_BYTES, allow_empty=True)
+    if not pcm or src_rate == dst_rate:
+        return pcm
+    samples = pcm16_to_float32(pcm)
+    return float32_to_pcm16(resample_float32(samples, src_rate, dst_rate))

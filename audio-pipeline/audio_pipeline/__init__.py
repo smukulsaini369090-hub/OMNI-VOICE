@@ -8,6 +8,12 @@ from audio_pipeline.acoustic_frontend import (
     DeviceProbeResult,
     probe_audio_devices,
 )
+from audio_pipeline.desktop_audio import (
+    DesktopAudioConfig,
+    DesktopAudioEngine,
+    probe_openable_sample_rate,
+    resolve_device_index,
+)
 from audio_pipeline.fsm import (
     VALID_TRANSITIONS,
     BargeInFsm,
@@ -16,6 +22,7 @@ from audio_pipeline.fsm import (
     StateTransition,
     VoiceState,
 )
+from audio_pipeline.hotkeys import DesktopHotkeyManager, HotkeyBinderProtocol, Win32HotkeyBinder
 from audio_pipeline.ring_buffer import FlushResult, RingBufferPCM
 from audio_pipeline.vad import (
     EnergyFallbackVadBackend,
@@ -53,6 +60,8 @@ from audio_pipeline.wire_spec import (
     float32_to_pcm16,
     pcm16_rms,
     pcm16_to_float32,
+    resample_float32,
+    resample_pcm16,
     silence_frame,
     slice_pcm_frames,
     validate_input_frame,
@@ -65,10 +74,14 @@ __all__ = [
     "AcousticFrontend",
     "BargeInFsm",
     "BargeInMetrics",
+    "DesktopAudioConfig",
+    "DesktopAudioEngine",
+    "DesktopHotkeyManager",
     "DeviceProbeResult",
     "EnergyFallbackVadBackend",
     "EnergyFeatureWakeBackend",
     "FlushResult",
+    "HotkeyBinderProtocol",
     "INPUT_CHANNELS",
     "INPUT_FRAME_BYTES",
     "INPUT_FRAME_MS",
@@ -100,10 +113,15 @@ __all__ = [
     "WakeWordConfig",
     "WakeWordDetection",
     "WakeWordEngine",
+    "Win32HotkeyBinder",
     "float32_to_pcm16",
     "pcm16_rms",
     "pcm16_to_float32",
     "probe_audio_devices",
+    "probe_openable_sample_rate",
+    "resample_float32",
+    "resample_pcm16",
+    "resolve_device_index",
     "silence_frame",
     "slice_pcm_frames",
     "validate_input_frame",

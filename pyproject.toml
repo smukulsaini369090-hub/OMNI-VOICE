@@ -18,6 +18,7 @@ dependencies = [
     "mss>=10.0.0",
     "numpy>=1.26.0,<3.0.0",
     "onnxruntime>=1.19.0",
+    "openwakeword>=0.6.0",
     "pillow>=11.0.0",
     "piper-tts>=1.4.0",
     "psutil>=6.1.0",
@@ -103,6 +104,9 @@ warn_required_dynamic_aliases = true
 module = [
     "sounddevice.*",
     "onnxruntime.*",
+    "openwakeword.*",
+    "scipy.*",
+    "pynput.*",
     "feedparser.*",
     "uiautomation.*",
     "pycaw.*",
@@ -132,4 +136,5 @@ select = ["E", "F", "I", "UP", "B", "SIM", "S", "ASYNC"]
 ignore = ["S101"]
 
 [tool.ruff.lint.per-file-ignores]
+"core-hub/core_hub/console.py" = ["E501"]
 "tests/**" = ["S101", "S105", "S106", "S108"]

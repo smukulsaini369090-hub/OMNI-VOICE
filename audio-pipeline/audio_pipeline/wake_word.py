@@ -105,12 +105,16 @@ class EnergyFeatureWakeBackend:
 class OpenWakeWordOnnxBackend:
     """Optional local openWakeWord ONNX backend; never downloads models over network."""
 
+    prefers_streaming_frames: bool = True
+
     def __init__(
         self,
         model_paths: Sequence[Path | str] | None = None,
         wake_phrases: tuple[str, ...] = ("hey omni", "omni"),
         *,
         fallback_backend: WakeWordBackend | None = None,
+        melspec_model_path: Path | str | None = None,
+        embedding_model_path: Path | str | None = None,
     ) -> None:
         self._wake_phrases: tuple[str, ...] = _normalize_phrases(wake_phrases)
         self._fallback: WakeWordBackend = fallback_backend or EnergyFeatureWakeBackend(
@@ -118,6 +122,8 @@ class OpenWakeWordOnnxBackend:
         )
         self._model: Any | None = None
         self._last_error: str | None = None
+        self._pcm_chunk_buffer = bytearray()
+        self._last_scores: dict[str, float] = {p: 0.0 for p in self._wake_phrases}
 
         resolved_paths = [Path(p) for p in (model_paths or ()) if Path(p).is_file()]
         if not resolved_paths:
@@ -128,12 +134,31 @@ class OpenWakeWordOnnxBackend:
             self._last_error = "openwakeword package not installed; using local fallback"
             return
 
+        model_dir = resolved_paths[0].parent
+        mel_candidate = (
+            Path(melspec_model_path)
+            if melspec_model_path
+            else (model_dir / "melspectrogram.onnx")
+        )
+        emb_candidate = (
+            Path(embedding_model_path)
+            if embedding_model_path
+            else (model_dir / "embedding_model.onnx")
+        )
+
+        model_kwargs: dict[str, Any] = {}
+        if mel_candidate.is_file():
+            model_kwargs["melspec_model_path"] = str(mel_candidate)
+        if emb_candidate.is_file():
+            model_kwargs["embedding_model_path"] = str(emb_candidate)
+
         try:
             oww_module = importlib.import_module("openwakeword.model")
             model_cls = oww_module.Model
             self._model = model_cls(
                 wakeword_models=[str(p) for p in resolved_paths],
                 inference_framework="onnx",
+                **model_kwargs,
             )
             self._last_error = None
         except Exception as exc:
@@ -151,19 +176,36 @@ class OpenWakeWordOnnxBackend:
         """Return initialization/fallback diagnostic message if unavailable."""
         return self._last_error
 
+    def reset(self) -> None:
+        """Reset buffered PCM frames and internal openWakeWord feature state."""
+        self._pcm_chunk_buffer.clear()
+        if self._model is not None and hasattr(self._model, "reset"):
+            self._model.reset()
+
     def score(self, pcm_window: bytes) -> dict[str, float]:
         """Predict local wake-word confidences without any network communication."""
         validate_pcm_bytes(pcm_window, allow_empty=False)
         if self._model is None:
             return self._fallback.score(pcm_window)
 
+        self._pcm_chunk_buffer.extend(pcm_window)
+        block_bytes = INPUT_FRAME_BYTES * 4  # 1280 samples (80 ms)
+        if len(self._pcm_chunk_buffer) < block_bytes:
+            return dict(self._last_scores)
+
         try:
-            audio_i16 = np.frombuffer(pcm_window, dtype="<i2")
-            prediction: dict[str, float] = self._model.predict(audio_i16)
-            return {
-                str(label).lower(): max(0.0, min(1.0, float(val)))
-                for label, val in prediction.items()
-            }
+            latest = dict(self._last_scores)
+            while len(self._pcm_chunk_buffer) >= block_bytes:
+                chunk = bytes(self._pcm_chunk_buffer[:block_bytes])
+                del self._pcm_chunk_buffer[:block_bytes]
+                audio_i16 = np.frombuffer(chunk, dtype="<i2")
+                prediction: dict[str, float] = self._model.predict(audio_i16)
+                latest = {
+                    str(label).lower(): max(0.0, min(1.0, float(val)))
+                    for label, val in prediction.items()
+                }
+            self._last_scores = latest
+            return dict(latest)
         except Exception as exc:
             self._last_error = f"openWakeWord inference failed: {exc}"
             logger.warning("wake_word.openwakeword_predict_failed", error=str(exc))
@@ -210,6 +252,9 @@ class WakeWordEngine:
         """Clear buffered sliding frames and cooldown timestamp."""
         self._window.clear()
         self._last_trigger_at = None
+        reset_fn = getattr(self._backend, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
 
     def matches_sleep_phrase(self, transcript: str) -> bool:
         """Return True if normalized transcript contains a configured voice sleep phrase."""
@@ -237,8 +282,11 @@ class WakeWordEngine:
         """Append a 640-byte 20 ms frame to the 80 ms sliding window and evaluate wake score."""
         validate_input_frame(pcm_frame)
         self._window.append(pcm_frame)
-        window_bytes = b"".join(self._window)
-        scores = self._backend.score(window_bytes)
+        if getattr(self._backend, "prefers_streaming_frames", False):
+            scores = self._backend.score(pcm_frame)
+        else:
+            window_bytes = b"".join(self._window)
+            scores = self._backend.score(window_bytes)
 
         best_phrase: str | None = None
         best_conf = 0.0

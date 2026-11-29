@@ -6,10 +6,13 @@ import asyncio
 import contextlib
 import inspect
 import json
+import os
 import ssl
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import httpx2
@@ -419,6 +422,47 @@ class StreamableHttpMcpClient(_ManagedMcpClientSessionBase):
                 await client.aclose()
 
 
+_HOST_SPOKE_MODULES: dict[OsPlatform, tuple[str, str]] = {
+    OsPlatform.WINDOWS: ("mcp-adapters/windows", "omni_mcp_windows.server"),
+    OsPlatform.MACOS: ("mcp-adapters/macos", "omni_mcp_macos.server"),
+    OsPlatform.LINUX: ("mcp-adapters/linux", "omni_mcp_linux.server"),
+}
+
+
+def build_host_stdio_spoke_client(
+    platform: OsPlatform,
+    *,
+    repo_root: Path | None = None,
+) -> StdioMcpSpokeClient | None:
+    """Create a stdio MCP spoke client for the current host OS with workspace PYTHONPATH."""
+    spec = _HOST_SPOKE_MODULES.get(platform)
+    if spec is None:
+        return None
+    adapter_rel, module_name = spec
+    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    workspace_entries = [
+        str(root / "shared-contracts"),
+        str(root / "security-policy"),
+        str(root / "audio-pipeline"),
+        str(root / "core-hub"),
+        str(root / "workers"),
+        str(root / adapter_rel),
+    ]
+    existing_py = os.environ.get("PYTHONPATH", "")
+    if existing_py:
+        workspace_entries.append(existing_py)
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = os.pathsep.join(workspace_entries)
+    child_env["PYTHONUNBUFFERED"] = "1"
+    return StdioMcpSpokeClient(
+        platform=platform,
+        command=sys.executable,
+        args=["-u", "-m", module_name],
+        env=child_env,
+        cwd=str(root),
+    )
+
+
 class McpRouter:
     """Dispatches validated tool calls with timeouts, idempotent retries, and cancellation."""
 
@@ -445,6 +489,10 @@ class McpRouter:
     def get_spoke(self, platform: OsPlatform) -> McpSpokeTransport | None:
         """Look up the registered transport for a platform."""
         return self._spokes.get(platform)
+
+    def registered_platforms(self) -> tuple[OsPlatform, ...]:
+        """Return currently registered OS platform keys."""
+        return tuple(self._spokes.keys())
 
     @property
     def active_call_ids(self) -> tuple[str, ...]:

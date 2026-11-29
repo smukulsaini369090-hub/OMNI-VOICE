@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import structlog
+from audio_pipeline import DesktopAudioConfig, DesktopAudioEngine, DesktopHotkeyManager
 from audio_pipeline.acoustic_frontend import DeviceProbeResult, probe_audio_devices
 from audio_pipeline.wire_spec import INPUT_FRAME_BYTES, OUTPUT_FRAME_BYTES, slice_pcm_frames
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
@@ -28,6 +29,7 @@ from shared_contracts import (
 
 from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
+from core_hub.mcp_router import build_host_stdio_spoke_client
 from core_hub.orchestrator import OmniOrchestrator
 
 _LOGGER = structlog.get_logger(__name__)
@@ -160,6 +162,13 @@ def create_app(
     )
     mcp_sessions = _McpSessionStore(ttl_seconds=float(max(300, cfg.ephemeral_token_ttl_seconds)))
     cached_audio_probe: list[DeviceProbeResult | None] = [None]
+    desktop_audio_holder: list[DesktopAudioEngine | None] = [None]
+    hotkey_holder: list[DesktopHotkeyManager | None] = [None]
+    desktop_audio_error: list[str | None] = [None]
+    selected_devices: dict[str, str | None] = {
+        "input": cfg.input_device,
+        "output": cfg.output_device,
+    }
 
     def _is_loopback_client(request: Request) -> bool:
         client = request.client
@@ -168,17 +177,123 @@ def create_app(
         host = client.host.strip().lower()
         return host in {"127.0.0.1", "::1", "localhost", "testclient"}
 
+    def _is_loopback_websocket(websocket: WebSocket) -> bool:
+        client = websocket.client
+        if client is None:
+            return False
+        host = client.host.strip().lower()
+        if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+            return False
+        origin = websocket.headers.get("origin", "").strip().lower()
+        if not origin:
+            return True
+        return (
+            origin.startswith("http://127.0.0.1")
+            or origin.startswith("http://localhost")
+            or origin.startswith("https://127.0.0.1")
+            or origin.startswith("https://localhost")
+            or origin.startswith("http://[::1]")
+            or origin.startswith("https://[::1]")
+        )
+
+    def _build_enriched_ui_snapshot() -> dict[str, Any]:
+        snap = active_orchestrator.build_ui_snapshot()
+        probe = cached_audio_probe[0]
+        engine = desktop_audio_holder[0]
+        snap["desktopAudioRunning"] = bool(engine is not None and engine.running)
+        snap["desktopAudioError"] = desktop_audio_error[0] or (
+            engine.last_error if engine else None
+        )
+        snap["inputDevices"] = list(probe.input_devices) if probe else []
+        snap["outputDevices"] = list(probe.output_devices) if probe else []
+        snap["defaultInput"] = probe.default_input if probe else None
+        snap["defaultOutput"] = probe.default_output if probe else None
+        snap["activeInputDevice"] = selected_devices["input"] or (
+            probe.default_input if probe else None
+        )
+        snap["activeOutputDevice"] = selected_devices["output"] or (
+            probe.default_output if probe else None
+        )
+        return snap
+
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if (
+            cfg.auto_register_host_spoke
+            and active_orchestrator.mcp_router.get_spoke(cfg.host_platform) is None
+        ):
+            host_spoke = build_host_stdio_spoke_client(cfg.host_platform)
+            if host_spoke is not None:
+                try:
+                    await asyncio.wait_for(host_spoke.connect(), timeout=8.0)
+                    active_orchestrator.mcp_router.register_spoke(cfg.host_platform, host_spoke)
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "hub.host_spoke_autofail",
+                        platform=cfg.host_platform.value,
+                        error=str(exc),
+                    )
+                    with contextlib.suppress(Exception):
+                        await host_spoke.close()
+
         await active_orchestrator.start(
-            connect_live=False,
+            connect_live=cfg.auto_connect_live,
             probe_keys_on_start=should_probe_startup,
         )
-        if should_probe_startup:
+        if should_probe_startup or cfg.enable_desktop_audio:
             cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
+        if cfg.enable_background_triage:
+            active_orchestrator.start_background_triage()
+        if cfg.enable_desktop_audio:
+            engine = DesktopAudioEngine(
+                ring_buffer=active_orchestrator.ring_buffer,
+                on_capture_frame=lambda frame: active_orchestrator.handle_user_audio_frame(
+                    frame, origin=ConfirmationOrigin.USER_MIC
+                ),
+                on_playback_ref=active_orchestrator.push_playback_reference,
+                config=DesktopAudioConfig(
+                    input_device=cfg.input_device,
+                    output_device=cfg.output_device,
+                ),
+            )
+            try:
+                await engine.start()
+                desktop_audio_holder[0] = engine
+                desktop_audio_error[0] = None
+            except Exception as exc:
+                desktop_audio_error[0] = str(exc)
+                _LOGGER.warning("hub.desktop_audio_start_failed", error=str(exc))
+
+        if cfg.enable_hotkeys:
+            async def _on_hk_listen() -> None:
+                from audio_pipeline import VoiceState
+
+                if active_orchestrator.fsm.state in {
+                    VoiceState.MODEL_SPEAKING,
+                    VoiceState.ASYNC_TOOL_RUNNING,
+                }:
+                    await active_orchestrator.trigger_manual_barge_in()
+                else:
+                    active_orchestrator.set_paused(not active_orchestrator.paused)
+
+            hk = DesktopHotkeyManager(
+                on_mute_toggle=lambda: active_orchestrator.set_muted(not active_orchestrator.muted),
+                on_listen_toggle=_on_hk_listen,
+            )
+            hk.start(asyncio.get_running_loop())
+            hotkey_holder[0] = hk
+
         try:
             yield
         finally:
+            hk_inst = hotkey_holder[0]
+            if hk_inst is not None:
+                hk_inst.stop()
+                hotkey_holder[0] = None
+            eng_inst = desktop_audio_holder[0]
+            if eng_inst is not None:
+                await eng_inst.stop()
+                desktop_audio_holder[0] = None
             mcp_sessions.close_all()
             if owns_orchestrator or active_orchestrator.memory_store.is_initialized:
                 await active_orchestrator.close()
@@ -229,6 +344,7 @@ def create_app(
                 "health": "/health",
                 "mcp": "/mcp",
                 "audio_ws": "/ws/audio",
+                "ui_ws": "/ws/ui",
                 "admin_reload_keys": "/admin/reload-keys",
             },
             "docs": "/docs",
@@ -264,6 +380,9 @@ def create_app(
             "mcpProtocolVersion": MCP_PROTOCOL_VERSION,
             "legacySseBanned": True,
             "activeMcpSessions": mcp_sessions.active_count,
+            "registeredSpokes": [
+                p.value for p in active_orchestrator.mcp_router.registered_platforms()
+            ],
             "keys": [
                 {
                     "maskedKey": k.masked_key,
@@ -281,12 +400,22 @@ def create_app(
                 }
                 for c in capabilities
             ],
+            "desktopAudioRunning": bool(
+                desktop_audio_holder[0] is not None and desktop_audio_holder[0].running
+            ),
+            "listeningMode": active_orchestrator.listening_mode.value,
+            "audioProfile": active_orchestrator.audio_profile.value,
+            "muted": active_orchestrator.muted,
+            "paused": active_orchestrator.paused,
+            "liveConnected": active_orchestrator.live_client.connected,
             "audio": {
                 "audioAvailable": audio_probe.audio_available,
                 "inputCount": len(audio_probe.input_devices),
                 "outputCount": len(audio_probe.output_devices),
                 "defaultInput": audio_probe.default_input,
                 "defaultOutput": audio_probe.default_output,
+                "inputDevices": audio_probe.input_devices,
+                "outputDevices": audio_probe.output_devices,
             },
         }
 
@@ -649,12 +778,9 @@ def create_app(
                             frame,
                             origin=ConfirmationOrigin.ANDROID_MIC,
                         )
-                    available = active_orchestrator.ring_buffer.available_bytes()
-                    if available > 0:
-                        chunk_size = min(available, OUTPUT_FRAME_BYTES * 5)
-                        out_pcm = active_orchestrator.ring_buffer.read(chunk_size)
-                        if out_pcm:
-                            await websocket.send_bytes(out_pcm)
+                    out_pcm = active_orchestrator.consume_output_chunk(OUTPUT_FRAME_BYTES * 5)
+                    if out_pcm:
+                        await websocket.send_bytes(out_pcm)
                     continue
 
                 raw_text = message.get("text")
@@ -703,5 +829,130 @@ def create_app(
             _LOGGER.info("ws_audio.disconnected")
         except Exception as exc:
             _LOGGER.warning("ws_audio.error", error=str(exc))
+
+    @app.websocket("/ws/ui")
+    async def ws_ui(websocket: WebSocket) -> None:
+        await _ensure_store_ready()
+        if not _is_loopback_websocket(websocket):
+            token = _extract_bearer_token(websocket.headers) or websocket.query_params.get("token")
+            if not await _is_authorized_token(token, cfg, active_orchestrator):
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
+
+        await websocket.accept()
+        if cached_audio_probe[0] is None:
+            cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
+
+        outbound_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        bg_tasks: set[asyncio.Task[Any]] = set()
+
+        def _enqueue_event(ev: dict[str, Any]) -> None:
+            payload = _build_enriched_ui_snapshot() if ev.get("type") == "state_snapshot" else ev
+            if outbound_queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    outbound_queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                outbound_queue.put_nowait(payload)
+
+        active_orchestrator.subscribe_ui_events(_enqueue_event)
+
+        async def _sender_loop() -> None:
+            try:
+                while True:
+                    item = await outbound_queue.get()
+                    await websocket.send_text(json.dumps(item))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+        sender_task = asyncio.create_task(_sender_loop())
+        try:
+            await websocket.send_text(json.dumps(_build_enriched_ui_snapshot()))
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    event = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Invalid JSON control payload"})
+                    )
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                ev_type = event.get("type")
+                if ev_type == "get_snapshot":
+                    _enqueue_event({"type": "state_snapshot"})
+                elif ev_type == "toggle_listen":
+                    next_paused = (
+                        bool(event["paused"])
+                        if "paused" in event
+                        else not active_orchestrator.paused
+                    )
+                    active_orchestrator.set_paused(next_paused)
+                elif ev_type == "toggle_mute":
+                    next_muted = (
+                        bool(event["muted"])
+                        if "muted" in event
+                        else not active_orchestrator.muted
+                    )
+                    active_orchestrator.set_muted(next_muted)
+                elif ev_type == "barge_in":
+                    await active_orchestrator.trigger_manual_barge_in()
+                elif ev_type == "set_listening_mode":
+                    mode_val = str(event.get("mode") or "")
+                    with contextlib.suppress(ValueError):
+                        active_orchestrator.set_listening_mode(mode_val)
+                elif ev_type == "set_audio_profile":
+                    prof_val = str(event.get("profile") or "")
+                    with contextlib.suppress(ValueError):
+                        active_orchestrator.set_audio_profile(prof_val)
+                elif ev_type == "set_local_only":
+                    await active_orchestrator.set_local_only(bool(event.get("localOnly", False)))
+                elif ev_type == "set_devices":
+                    in_dev = str(event.get("inputDevice") or "").strip() or None
+                    out_dev = str(event.get("outputDevice") or "").strip() or None
+                    selected_devices["input"] = in_dev
+                    selected_devices["output"] = out_dev
+                    eng = desktop_audio_holder[0]
+                    if eng is not None:
+                        try:
+                            await eng.reconfigure_devices(
+                                input_device=in_dev,
+                                output_device=out_dev,
+                            )
+                            desktop_audio_error[0] = None
+                        except Exception as exc:  # noqa: BLE001
+                            desktop_audio_error[0] = str(exc)
+                    _enqueue_event({"type": "state_snapshot"})
+                elif ev_type == "text_command":
+                    cmd_text = str(event.get("text") or "")
+
+                    async def _run_cmd(text_arg: str = cmd_text) -> None:
+                        await active_orchestrator.handle_text_command(text_arg)
+
+                    task = asyncio.create_task(_run_cmd())
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
+                elif ev_type == "tier2_response":
+                    await active_orchestrator.resolve_tier2_from_ui(bool(event.get("approved")))
+                elif ev_type == "reload_keys":
+                    await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
+                    _enqueue_event({"type": "state_snapshot"})
+                elif ev_type == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong", "ts": time.time()}))
+        except WebSocketDisconnect:
+            _LOGGER.info("ws_ui.disconnected")
+        except Exception as exc:
+            _LOGGER.warning("ws_ui.error", error=str(exc))
+        finally:
+            active_orchestrator.unsubscribe_ui_events(_enqueue_event)
+            sender_task.cancel()
+            with contextlib.suppress(BaseException):
+                await sender_task
+            for t in list(bg_tasks):
+                t.cancel()
+                with contextlib.suppress(BaseException):
+                    await t
 
     return app

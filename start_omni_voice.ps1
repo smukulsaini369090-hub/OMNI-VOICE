@@ -3,7 +3,10 @@ param(
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8765,
     [switch]$SkipHealthCheck,
-    [switch]$SmokeOnly
+    [switch]$SmokeOnly,
+    [switch]$NoBrowser,
+    [switch]$NoAudio,
+    [switch]$EnableTls
 )
 
 Set-StrictMode -Version Latest
@@ -12,7 +15,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
 Set-Location -LiteralPath $RepoRoot
 
-# Refresh PATH so newly installed winget tools (ollama, gitleaks, trivy) resolve cleanly
+# Refresh PATH so winget tools (ollama, gitleaks, trivy) resolve cleanly
 $env:PATH = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
     [System.Environment]::GetEnvironmentVariable("Path", "User")
 
@@ -36,6 +39,21 @@ $env:PYTHONPATH = if ($existingPyPath) {
 if ($env:GEMINI_API_KEYS -or $env:GEMINI_API_KEY) {
     Remove-Item Env:\GOOGLE_API_KEY -ErrorAction SilentlyContinue
     Remove-Item Env:\GOOGLE_GENAI_USE_VERTEXAI -ErrorAction SilentlyContinue
+}
+
+# Enable full live interactive voice experience for desktop runs
+$env:OMNI_AUTO_REGISTER_HOST_SPOKE = "true"
+if (-not $NoAudio -and -not $SmokeOnly) {
+    $env:OMNI_ENABLE_DESKTOP_AUDIO = "true"
+    $env:OMNI_AUTO_CONNECT_LIVE = "true"
+    $env:OMNI_ENABLE_BACKGROUND_TRIAGE = "true"
+    $env:OMNI_ENABLE_HOTKEYS = "true"
+    if (-not $env:OMNI_LISTENING_MODE) {
+        $env:OMNI_LISTENING_MODE = "direct_talk"
+    }
+    if (-not $env:OMNI_AUDIO_PROFILE) {
+        $env:OMNI_AUDIO_PROFILE = "laptop_echo_safe"
+    }
 }
 
 # Start local Ollama daemon if installed and not already listening
@@ -80,14 +98,45 @@ if (Test-Path -LiteralPath $envFile) {
     $uvicornArgs += @("--env-file", $envFile)
 }
 
+# Use dev TLS 1.3 certs when -EnableTls is passed OR when binding non-loopback for Android pairing;
+# keep local 127.0.0.1 loopback seamless over HTTP so browser UI has zero self-signed CA friction.
+$isLoopbackHost = ($BindHost -in @("127.0.0.1", "localhost", "::1"))
 $certPath = Join-Path $RepoRoot "certs/server.crt"
 $keyPath = Join-Path $RepoRoot "certs/server.key"
-if ((Test-Path -LiteralPath $certPath) -and (Test-Path -LiteralPath $keyPath)) {
+$useTls = ($EnableTls -or -not $isLoopbackHost) -and (Test-Path -LiteralPath $certPath) -and (Test-Path -LiteralPath $keyPath)
+
+$consoleUrl = if ($useTls) {
     $uvicornArgs += @("--ssl-certfile", $certPath, "--ssl-keyfile", $keyPath)
-    Write-Host "Starting OMNI-VOICE Core Hub (TLS 1.3 enabled) at https://${BindHost}:${Port}"
+    "https://${BindHost}:${Port}/"
 } else {
-    Write-Host "Starting OMNI-VOICE Core Hub (local loopback HTTP) at http://${BindHost}:${Port}"
+    "http://${BindHost}:${Port}/"
 }
 
-& $venvPython @uvicornArgs
-exit $LASTEXITCODE
+Write-Host "Starting OMNI-VOICE Core Hub at $consoleUrl"
+
+$browserLauncherJob = $null
+if (-not $NoBrowser -and $isLoopbackHost) {
+    $browserLauncherJob = Start-Job -ScriptBlock {
+        param($TargetUrl)
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 350
+            try {
+                $null = Invoke-WebRequest -Uri ($TargetUrl.TrimEnd('/') + "/health") -UseBasicParsing -TimeoutSec 1 -ErrorAction Stop
+                Start-Process $TargetUrl
+                break
+            } catch {
+                continue
+            }
+        }
+    } -ArgumentList $consoleUrl
+}
+
+try {
+    & $venvPython @uvicornArgs
+    exit $LASTEXITCODE
+} finally {
+    if ($null -ne $browserLauncherJob) {
+        Stop-Job -Job $browserLauncherJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $browserLauncherJob -Force -ErrorAction SilentlyContinue
+    }
+}

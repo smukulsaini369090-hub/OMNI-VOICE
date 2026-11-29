@@ -17,6 +17,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -35,6 +38,7 @@ class VoiceForegroundService : Service() {
     private lateinit var wakeWordBridge: WakeWordBridge
     private lateinit var toolRegistry: ToolRegistry
     private var mcpClient: McpStreamableHttpClient? = null
+    private var audioWsClient: HubAudioWebSocketClient? = null
     private var uplinkLoopJob: Job? = null
 
     override fun onCreate() {
@@ -45,6 +49,9 @@ class VoiceForegroundService : Service() {
             val transition = wakeWordBridge.processPcmFrame(pcmFrame640)
             if (transition == WakeTransition.ENTER_IDLE_SLEEP) {
                 audioStreamEngine.flushBargeIn()
+                audioWsClient?.sendBargeIn()
+            } else if (wakeWordBridge.isListeningActive() || audioWsClient?.isConnected() == true) {
+                audioWsClient?.sendUplinkPcm(pcmFrame640)
             }
         }
         toolRegistry = ToolRegistry(RealAndroidPlatformBridge(applicationContext))
@@ -74,10 +81,11 @@ class VoiceForegroundService : Service() {
         val hubEndpoint = intent?.getStringExtra(EXTRA_HUB_MCP_URL)
         val bearerToken = intent?.getStringExtra(EXTRA_BEARER_TOKEN)
         if (!hubEndpoint.isNullOrBlank() && !bearerToken.isNullOrBlank()) {
-            configureMcpEndpoint(hubEndpoint, bearerToken)
+            configureHubConnection(hubEndpoint, bearerToken)
         }
 
         if (running.compareAndSet(false, true)) {
+            serviceRunningState.value = true
             uplinkLoopJob = serviceScope.launch {
                 audioStreamEngine.startCaptureLoop(this)
             }
@@ -87,14 +95,34 @@ class VoiceForegroundService : Service() {
     }
 
     fun configureMcpEndpoint(endpointUrl: String, bearerToken: String) {
+        configureHubConnection(endpointUrl, bearerToken)
+    }
+
+    fun configureHubConnection(endpointUrl: String, bearerToken: String) {
+        val mcpUrl = deriveMcpEndpointUrl(endpointUrl)
         serviceScope.launch {
             mcpClient?.close()
             val client = McpStreamableHttpClient(
-                endpointUrl = endpointUrl,
+                endpointUrl = mcpUrl,
                 bearerToken = bearerToken,
             )
             mcpClient = client
             runCatching { client.initialize() }
+
+            audioWsClient?.close()
+            val wsClient = HubAudioWebSocketClient(
+                hubBaseOrWsUrl = mcpUrl,
+                bearerToken = bearerToken,
+                onDownlinkPcm = { pcm24k ->
+                    audioStreamEngine.enqueuePlayback(pcm24k)
+                },
+                onStateChanged = { state, _ ->
+                    wsStatusState.value = state
+                    refreshForegroundNotification()
+                },
+            )
+            audioWsClient = wsClient
+            wsClient.connect()
         }
     }
 
@@ -106,8 +134,12 @@ class VoiceForegroundService : Service() {
 
     override fun onDestroy() {
         running.set(false)
+        serviceRunningState.value = false
+        wsStatusState.value = WsConnectionState.DISCONNECTED
         uplinkLoopJob?.cancel()
         serviceScope.cancel()
+        audioWsClient?.close()
+        audioWsClient = null
         audioStreamEngine.release()
         wakeWordBridge.release()
         mcpClient?.close()
@@ -123,7 +155,7 @@ class VoiceForegroundService : Service() {
             "OMNI-VOICE Microphone Bridge",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Persistent hands-free voice capture and MCP Streamable HTTP control."
+            description = "Persistent hands-free voice capture, /ws/audio streaming, and MCP control."
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -154,7 +186,12 @@ class VoiceForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val statusLabel = if (muted) "Mic muted (tap Mute to resume)" else "Listening for wake word (16 kHz PCM)"
+        val wsLabel = wsStatusState.value.label
+        val statusLabel = if (muted) {
+            "Mic muted ($wsLabel)"
+        } else {
+            "16 kHz PCM active ($wsLabel)"
+        }
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle("OMNI-VOICE Android Spoke")
             .setContentText(statusLabel)
@@ -180,5 +217,20 @@ class VoiceForegroundService : Service() {
         const val ACTION_STOP_SPOKE: String = "com.omnivoice.spoke.ACTION_STOP_SPOKE"
         const val EXTRA_HUB_MCP_URL: String = "extra_hub_mcp_url"
         const val EXTRA_BEARER_TOKEN: String = "extra_bearer_token"
+
+        private val serviceRunningState = MutableStateFlow(false)
+        private val wsStatusState = MutableStateFlow(WsConnectionState.DISCONNECTED)
+
+        val isServiceRunning: StateFlow<Boolean> = serviceRunningState.asStateFlow()
+        val wsConnectionStatus: StateFlow<WsConnectionState> = wsStatusState.asStateFlow()
+
+        fun deriveMcpEndpointUrl(rawUrl: String): String {
+            val cleaned = rawUrl.trim().trimEnd('/')
+            return when {
+                cleaned.endsWith("/mcp") -> cleaned
+                cleaned.endsWith("/ws/audio") -> cleaned.removeSuffix("/ws/audio") + "/mcp"
+                else -> "$cleaned/mcp"
+            }
+        }
     }
 }

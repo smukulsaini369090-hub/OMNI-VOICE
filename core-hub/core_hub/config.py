@@ -24,6 +24,20 @@ class VoiceMode(StrEnum):
     EXTENDED_THINKING = "extended_thinking"
 
 
+class AudioProfile(StrEnum):
+    """Acoustic duplex profile controlling speaker gating vs full-duplex barge-in."""
+
+    LAPTOP_ECHO_SAFE = "laptop_echo_safe"
+    HEADPHONES_FULL_DUPLEX = "headphones_full_duplex"
+
+
+class ListeningMode(StrEnum):
+    """Voice trigger mode controlling wake-word gating vs immediate VAD streaming."""
+
+    DIRECT_TALK = "direct_talk"
+    WAKE_WORD = "wake_word"
+
+
 def detect_host_platform() -> OsPlatform:
     """Detect the current host OS mapped to canonical OsPlatform enum."""
     if sys.platform.startswith("win"):
@@ -105,6 +119,16 @@ def _parse_api_key_pool(raw_pool: str | None, single_key: str | None) -> tuple[s
     return tuple(deduped)
 
 
+def _parse_path_pool(raw_pool: str | None) -> tuple[Path, ...]:
+    if not raw_pool:
+        return ()
+    return tuple(Path(part.strip()) for part in raw_pool.split(",") if part.strip())
+
+
+def _discover_default_model_file(candidate: Path) -> Path | None:
+    return candidate if candidate.is_file() else None
+
+
 class HubSettings(BaseModel):
     """Strict configuration for the OMNI-VOICE FastAPI Core Hub and Live sessions."""
 
@@ -135,7 +159,18 @@ class HubSettings(BaseModel):
     ollama_model: str = Field(default="llama3.2", min_length=1)
     whisper_model_size: str = Field(default="small", min_length=1)
     piper_model_path: Path | None = Field(default=None)
+    silero_vad_model_path: Path | None = Field(default=None)
+    wake_word_model_paths: tuple[Path, ...] = Field(default=())
     host_platform: OsPlatform = Field(default_factory=detect_host_platform)
+    auto_register_host_spoke: bool = Field(default=True)
+    enable_desktop_audio: bool = Field(default=False)
+    auto_connect_live: bool = Field(default=False)
+    enable_background_triage: bool = Field(default=False)
+    enable_hotkeys: bool = Field(default=False)
+    audio_profile: AudioProfile = Field(default=AudioProfile.HEADPHONES_FULL_DUPLEX)
+    listening_mode: ListeningMode = Field(default=ListeningMode.WAKE_WORD)
+    input_device: str | None = Field(default=None)
+    output_device: str | None = Field(default=None)
 
     @field_validator("primary_model", "escalation_model")
     @classmethod
@@ -168,8 +203,39 @@ class HubSettings(BaseModel):
         ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
         ollama_model = os.environ.get("OLLAMA_MODEL", "llama3.2")
         whisper_size = os.environ.get("WHISPER_MODEL_SIZE", "small")
-        piper_raw = os.environ.get("PIPER_MODEL_PATH")
-        piper_path = Path(piper_raw) if piper_raw else None
+        piper_raw = (os.environ.get("PIPER_MODEL_PATH") or "").strip()
+        piper_path = (
+            Path(piper_raw)
+            if piper_raw
+            else _discover_default_model_file(Path("models/en_US-lessac-medium.onnx"))
+        )
+        silero_raw = (os.environ.get("OMNI_SILERO_VAD_MODEL_PATH") or "").strip()
+        silero_path = (
+            Path(silero_raw)
+            if silero_raw
+            else _discover_default_model_file(Path("models/silero_vad.onnx"))
+        )
+        wake_raw = _parse_path_pool(os.environ.get("OMNI_WAKE_WORD_MODEL_PATHS"))
+        if not wake_raw:
+            default_wake = _discover_default_model_file(
+                Path("models/openwakeword/hey_jarvis_v0.1.onnx")
+            )
+            wake_raw = (default_wake,) if default_wake is not None else ()
+
+        auto_spoke = _parse_bool_env(os.environ.get("OMNI_AUTO_REGISTER_HOST_SPOKE"), True)
+        desktop_audio = _parse_bool_env(os.environ.get("OMNI_ENABLE_DESKTOP_AUDIO"), False)
+        auto_live = _parse_bool_env(os.environ.get("OMNI_AUTO_CONNECT_LIVE"), False)
+        bg_triage = _parse_bool_env(os.environ.get("OMNI_ENABLE_BACKGROUND_TRIAGE"), False)
+        hotkeys = _parse_bool_env(os.environ.get("OMNI_ENABLE_HOTKEYS"), False)
+        audio_prof_raw = (
+            os.environ.get("OMNI_AUDIO_PROFILE") or AudioProfile.HEADPHONES_FULL_DUPLEX.value
+        ).strip()
+        listen_mode_raw = (
+            os.environ.get("OMNI_LISTENING_MODE") or ListeningMode.WAKE_WORD.value
+        ).strip()
+        in_dev = (os.environ.get("OMNI_INPUT_DEVICE") or "").strip() or None
+        out_dev = (os.environ.get("OMNI_OUTPUT_DEVICE") or "").strip() or None
+
         return cls(
             primary_model=primary,
             escalation_model=escalation,
@@ -186,4 +252,15 @@ class HubSettings(BaseModel):
             ollama_model=ollama_model,
             whisper_model_size=whisper_size,
             piper_model_path=piper_path,
+            silero_vad_model_path=silero_path,
+            wake_word_model_paths=wake_raw,
+            auto_register_host_spoke=auto_spoke,
+            enable_desktop_audio=desktop_audio,
+            auto_connect_live=auto_live,
+            enable_background_triage=bg_triage,
+            enable_hotkeys=hotkeys,
+            audio_profile=AudioProfile(audio_prof_raw),
+            listening_mode=ListeningMode(listen_mode_raw),
+            input_device=in_dev,
+            output_device=out_dev,
         )

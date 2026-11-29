@@ -19,7 +19,13 @@ from urllib.parse import urlparse
 
 import httpx
 import structlog
-from audio_pipeline.wire_spec import OUTPUT_FRAME_BYTES, pcm16_to_float32, silence_frame
+from audio_pipeline.wire_spec import (
+    OUTPUT_FRAME_BYTES,
+    OUTPUT_SAMPLE_RATE,
+    pcm16_to_float32,
+    resample_pcm16,
+    silence_frame,
+)
 from shared_contracts import (
     TOOL_REGISTRY,
     ConfirmationOrigin,
@@ -161,7 +167,7 @@ class OllamaLlmBackend:
         base_url: str = "http://127.0.0.1:11434",
         model: str = "llama3.2",
         http_client: httpx.AsyncClient | None = None,
-        timeout_s: float = 10.0,
+        timeout_s: float = 35.0,
     ) -> None:
         self._base_url = _validate_loopback_ollama_url(base_url)
         self._model = model
@@ -220,6 +226,8 @@ class OllamaLlmBackend:
         payload: dict[str, Any] = {
             "model": self._model,
             "stream": False,
+            "keep_alive": "15m",
+            "options": {"num_ctx": 4096},
             "messages": messages,
             "tools": self._build_ollama_tools(),
         }
@@ -280,6 +288,32 @@ class OllamaLlmBackend:
         return OfflineLlmDecision(spoken_reply=content, raw_response=json.dumps(body))
 
 
+def _resolve_piper_executable() -> str | None:
+    which_hit = shutil.which("piper")
+    if which_hit:
+        return which_hit
+    exe_dir = Path(sys.executable).resolve().parent
+    for name in ("piper.exe", "piper.EXE", "piper"):
+        candidate = exe_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _read_piper_sample_rate(model_path: Path | None) -> int:
+    if model_path is None:
+        return OUTPUT_SAMPLE_RATE
+    sidecar = Path(f"{model_path}.json")
+    if not sidecar.is_file():
+        return OUTPUT_SAMPLE_RATE
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+        sr = int(meta.get("audio", {}).get("sample_rate", OUTPUT_SAMPLE_RATE))
+        return sr if sr > 0 else OUTPUT_SAMPLE_RATE
+    except Exception:
+        return OUTPUT_SAMPLE_RATE
+
+
 class PiperTtsBackend:
     """Local 24 kHz PCM Piper TTS backend with Windows SAPI offline synthesis fallback."""
 
@@ -293,7 +327,13 @@ class PiperTtsBackend:
         self._model_path = model_path
         self._synthesize_fn = synthesize_fn
         self._enable_windows_sapi = enable_windows_sapi
-        self._piper_exe: str | None = shutil.which("piper")
+        self._piper_exe: str | None = _resolve_piper_executable()
+        self._source_sample_rate: int = _read_piper_sample_rate(model_path)
+
+    @property
+    def source_sample_rate(self) -> int:
+        """Native output sample rate declared in the Piper voice JSON metadata."""
+        return self._source_sample_rate
 
     @property
     def available(self) -> bool:
@@ -352,6 +392,13 @@ class PiperTtsBackend:
             )
             stdout_bytes, stderr_bytes = await proc.communicate(text.encode("utf-8"))
             if proc.returncode == 0 and stdout_bytes:
+                if self._source_sample_rate != OUTPUT_SAMPLE_RATE:
+                    return await asyncio.to_thread(
+                        resample_pcm16,
+                        stdout_bytes,
+                        self._source_sample_rate,
+                        OUTPUT_SAMPLE_RATE,
+                    )
                 return stdout_bytes
             _LOGGER.warning(
                 "piper_tts.subprocess_failed",
@@ -567,11 +614,17 @@ class OfflineCircuitBreaker:
                     scheduling=spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE,
                 )
                 if not reply_text:
-                    reply_text = (
-                        f"Executed {decision.tool_name}."
-                        if tool_result.ok
-                        else (tool_result.error.message if tool_result.error else "Action failed.")
-                    )
+                    if tool_result.ok:
+                        summary = (
+                            ", ".join(f"{k}={v}" for k, v in tool_result.data.items())
+                            if isinstance(tool_result.data, dict) and tool_result.data
+                            else "ok"
+                        )
+                        reply_text = f"Executed {decision.tool_name}: {summary[:160]}"
+                    else:
+                        reply_text = (
+                            tool_result.error.message if tool_result.error else "Action failed."
+                        )
 
         tts_pcm = await self._tts_backend.synthesize(reply_text or "Done.")
         return OfflineTurnResult(

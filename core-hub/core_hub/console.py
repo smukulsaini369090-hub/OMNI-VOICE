@@ -25,10 +25,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       --surface: #14171c;
       --surface-raised: #1b1f26;
       --border: rgba(255, 255, 255, 0.08);
-      --border-strong: rgba(255, 255, 255, 0.14);
+      --border-strong: rgba(255, 255, 255, 0.16);
       --text-primary: #f1f3f5;
       --text-secondary: #a1a8b3;
-      --text-muted: #6c737f;
+      --text-muted: #767e8b;
       --accent: #38bdf8;
       --ok: #34d399;
       --warn: #fbbf24;
@@ -39,13 +39,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
+    html, body {
       background: var(--bg);
       color: var(--text-primary);
       font-family: var(--font-sans);
       font-size: 14px;
       line-height: 1.5;
       min-height: 100vh;
+      overflow-x: clip;
     }
     a { color: var(--text-secondary); text-decoration: none; }
     a:hover { color: var(--text-primary); }
@@ -57,7 +58,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       min-height: 100vh;
       width: 100%;
     }
-    @media (max-width: 880px) {
+    @media (max-width: 900px) {
       .shell { grid-template-columns: minmax(0, 1fr); }
       .sidebar { border-right: none; border-bottom: 1px solid var(--border); padding: 16px; }
     }
@@ -69,17 +70,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       flex-direction: column;
       gap: 24px;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 0 8px;
-    }
-    .brand-name {
-      font-size: 15px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-    }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; }
+    .brand-name { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
     .brand-version {
       font-family: var(--font-mono);
       font-size: 12px;
@@ -112,12 +104,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       color: var(--text-primary);
       border: 1px solid var(--border);
     }
-    .nav-icon {
-      width: 16px;
-      height: 16px;
-      flex-shrink: 0;
-      color: var(--text-muted);
-    }
+    .nav-icon { width: 16px; height: 16px; flex-shrink: 0; color: var(--text-muted); }
     .nav-item.active .nav-icon { color: var(--text-primary); }
     .sidebar-footer {
       margin-top: auto;
@@ -127,7 +114,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       color: var(--text-muted);
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
     }
     .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     .main {
@@ -135,33 +122,39 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       padding: 24px 32px 40px;
       display: flex;
       flex-direction: column;
-      gap: 24px;
+      gap: 20px;
     }
     @media (max-width: 640px) {
-      .main { padding: 16px 16px 32px; gap: 16px; }
+      .main { padding: 16px 14px 32px; gap: 16px; }
     }
     .topbar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 12px 16px;
       padding-bottom: 16px;
       border-bottom: 1px solid var(--border);
     }
-    .title-block h1 {
-      font-size: 20px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
-    }
-    .title-block p {
-      font-size: 13px;
-      color: var(--text-secondary);
-      margin-top: 4px;
-    }
-    .actions { display: flex; align-items: center; gap: 8px; }
-    .btn {
+    .title-block { min-width: 0; }
+    .title-block h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.015em; }
+    .title-block p { font-size: 13px; color: var(--text-secondary); margin-top: 4px; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .ws-pill {
       height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      height: 36px;
       padding: 0 14px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -172,7 +165,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       cursor: pointer;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 8px;
+      white-space: nowrap;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
     .btn:hover { background: var(--surface-raised); border-color: var(--border-strong); }
@@ -183,6 +178,93 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       border-color: transparent;
     }
     .btn-primary:hover { background: #e5e7eb; }
+    .btn-active {
+      background: #132a22;
+      color: var(--ok);
+      border-color: rgba(52, 211, 153, 0.45);
+    }
+    .btn-warn {
+      background: #2b2112;
+      color: var(--warn);
+      border-color: rgba(251, 191, 36, 0.45);
+    }
+    .btn-danger {
+      background: #2b1416;
+      color: var(--err);
+      border-color: rgba(248, 113, 113, 0.45);
+    }
+    .select, .input {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-primary);
+      font-size: 13px;
+      min-width: 0;
+    }
+    .input { font-family: var(--font-mono); font-size: 12px; flex: 1 1 220px; }
+    .select:focus, .input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .controls-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .control-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+    .field-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .rms-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .rms-track {
+      flex: 1 1 180px;
+      height: 8px;
+      border-radius: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      min-width: 100px;
+    }
+    .rms-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 90ms ease-out, background-color 120ms ease;
+    }
+    .rms-fill.hot { background: var(--ok); }
+    .tier2-banner {
+      display: none;
+      background: #1f1910;
+      border: 1px solid rgba(251, 191, 36, 0.55);
+      border-radius: 12px;
+      padding: 16px 20px;
+      gap: 12px;
+      flex-direction: column;
+    }
+    .tier2-banner.visible { display: flex; }
+    .tier2-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .tier2-title { font-size: 14px; font-weight: 600; color: var(--warn); }
+    .tier2-summary { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
     .stats-row {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -208,7 +290,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       justify-content: space-between;
     }
     .stat-value {
-      font-size: 20px;
+      font-size: 19px;
       font-weight: 500;
       letter-spacing: -0.01em;
       overflow-wrap: anywhere;
@@ -233,7 +315,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       padding: 20px;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
     }
     @media (max-width: 640px) { .panel { padding: 16px; } }
     .panel-head {
@@ -247,7 +329,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .panel-sub { font-size: 12px; color: var(--text-muted); }
     .fsm-rail {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
       gap: 8px;
     }
     @media (max-width: 440px) { .fsm-rail { grid-template-columns: minmax(0, 1fr); } }
@@ -255,7 +337,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       min-width: 0;
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px 12px;
+      padding: 9px 11px;
       background: var(--bg);
       font-family: var(--font-mono);
       font-size: 12px;
@@ -264,6 +346,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       align-items: center;
       gap: 8px;
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .fsm-node.active {
       background: var(--surface-raised);
@@ -272,10 +356,53 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .split-grid {
       display: grid;
-      grid-template-columns: 1.45fr 1fr;
+      grid-template-columns: 1.25fr 1fr;
       gap: 16px;
     }
     @media (max-width: 1040px) { .split-grid { grid-template-columns: minmax(0, 1fr); } }
+    .feed-list {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      min-height: 170px;
+      max-height: 260px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .feed-item {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .feed-item:last-child { border-bottom: none; padding-bottom: 0; }
+    .feed-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .feed-text { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
+    .badge {
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+    .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+    .badge.err { color: var(--err); border-color: rgba(248, 113, 113, 0.35); }
     .table-wrap { width: 100%; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; }
     th, td {
@@ -295,25 +422,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       font-size: 12px;
       color: var(--text-secondary);
     }
-    .form-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-    }
-    .input {
-      height: 34px;
-      padding: 0 12px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text-primary);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      flex: 1 1 200px;
-      min-width: 0;
-    }
-    .input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .kv-list { display: flex; flex-direction: column; gap: 10px; }
     .kv-row {
       display: flex;
@@ -341,7 +450,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 12px;
-      max-height: 200px;
+      max-height: 180px;
       overflow-y: auto;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -360,7 +469,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <span class="brand-version">v1.0.0</span>
       </div>
       <div>
-        <div class="nav-group-label">Runtime</div>
+        <div class="nav-group-label">Workspace</div>
         <nav class="nav-list">
           <a class="nav-item active" href="/">
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -368,7 +477,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <rect x="3" y="4" width="18" height="16" rx="2"/>
               <path d="M7 12h2l2-4 2 8 2-4h2"/>
             </svg>
-            Overview
+            Voice Console
           </a>
           <a class="nav-item" href="/health">
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -388,21 +497,103 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       </div>
       <div class="sidebar-footer">
         <div>MCP Protocol <span class="mono" id="sb-proto">-</span></div>
-        <div>Legacy SSE <span class="mono">410 Gone</span></div>
+        <div>Host Spoke <span class="mono" id="sb-spoke">-</span></div>
+        <div>Hotkeys <span class="mono">Ctrl+Shift+M / Space</span></div>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div class="title-block">
-          <h1>Core Hub Monitor</h1>
-          <p>Live voice state, Gemini Live routing, key health, and host audio devices.</p>
+          <h1>Live Voice Operator Console</h1>
+          <p>Real-time Gemini Live &amp; Ollama voice loop, Windows MCP dispatch, and Tier-2 sandbox.</p>
         </div>
         <div class="actions">
+          <span class="ws-pill"><span class="dot" id="ws-dot"></span><span id="ws-label">Connecting</span></span>
           <button class="btn" id="refresh-btn" type="button">Refresh</button>
-          <a class="btn btn-primary" href="/docs">Open API docs</a>
+          <a class="btn btn-primary" href="/docs">API docs</a>
         </div>
       </header>
+
+      <section class="panel" id="voice-controls-panel">
+        <div class="panel-head">
+          <span class="panel-title">Voice loop controls</span>
+          <span class="panel-sub mono" id="audio-loop-status">Idle</span>
+        </div>
+        <div class="controls-grid">
+          <div class="control-group">
+            <button class="btn btn-active" id="toggle-listen-btn" type="button">Listening Active</button>
+            <button class="btn" id="toggle-mute-btn" type="button">Mute Mic</button>
+            <button class="btn btn-warn" id="barge-in-btn" type="button">Interrupt</button>
+            <button class="btn" id="local-only-btn" type="button">Cloud Gemini</button>
+          </div>
+          <div class="control-group">
+            <label class="field-label" for="listening-mode-select">Trigger</label>
+            <select class="select" id="listening-mode-select">
+              <option value="direct_talk">Direct Active Talk</option>
+              <option value="wake_word">Wake-Word Hands-Free</option>
+            </select>
+            <label class="field-label" for="audio-profile-select">Output Profile</label>
+            <select class="select" id="audio-profile-select">
+              <option value="laptop_echo_safe">Laptop Speakers (Echo-Safe)</option>
+              <option value="headphones_full_duplex">Headphones (Full-Duplex)</option>
+            </select>
+          </div>
+        </div>
+        <div class="rms-row">
+          <span class="field-label mono" id="rms-label">Mic RMS: 0.0</span>
+          <div class="rms-track" aria-label="Microphone RMS level">
+            <div class="rms-fill" id="rms-fill"></div>
+          </div>
+        </div>
+        <div class="form-row">
+          <select class="select" id="input-device-select" aria-label="Input microphone device" style="flex: 1 1 200px;"></select>
+          <select class="select" id="output-device-select" aria-label="Output speaker device" style="flex: 1 1 200px;"></select>
+          <button class="btn" id="apply-devices-btn" type="button">Apply Devices</button>
+        </div>
+      </section>
+
+      <section class="tier2-banner" id="tier2-banner" role="alert">
+        <div class="tier2-head">
+          <span class="tier2-title" id="tier2-title">Tier-2 Confirmation Required</span>
+          <span class="badge warn mono" id="tier2-countdown">15.0s remaining</span>
+        </div>
+        <div class="tier2-summary" id="tier2-summary">Awaiting action confirmation.</div>
+        <div class="actions">
+          <button class="btn btn-primary" id="tier2-confirm-btn" type="button">Confirm Action</button>
+          <button class="btn btn-danger" id="tier2-cancel-btn" type="button">Cancel</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Quick command dispatch</span>
+          <span class="panel-sub">Routes through PolicyEngine &amp; active Cloud/Ollama stack</span>
+        </div>
+        <div class="form-row">
+          <input class="input" id="quick-command-input" type="text"
+                 placeholder='Try "set volume to 35%", "open notepad", or "what is my battery status?"'
+                 autocomplete="off">
+          <button class="btn btn-primary" id="quick-command-btn" type="button">Send Command</button>
+        </div>
+      </section>
+
+      <section class="split-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Live transcript &amp; alerts</span>
+            <span class="panel-sub mono" id="transcript-count">0 events</span>
+          </div>
+          <div class="feed-list" id="transcript-feed"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Tool execution stream</span>
+            <span class="panel-sub mono" id="tool-count">0 calls</span>
+          </div>
+          <div class="feed-list" id="tool-feed"></div>
+        </div>
+      </section>
 
       <section class="stats-row">
         <div class="stat-card">
@@ -454,17 +645,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <tbody id="keys-tbody"></tbody>
             </table>
           </div>
-          <div class="panel-head" style="padding-top: 8px;">
-            <span class="panel-title">Operator key reload</span>
-            <span class="panel-sub">Loopback only with Bearer auth</span>
-          </div>
           <div class="form-row">
             <input class="input" id="bearer-input" type="password"
-                   placeholder="Paste OMNI_MCP_BEARER_TOKEN to reload keys"
+                   placeholder="Optional Bearer token (or click Reload Localhost)"
                    autocomplete="off">
             <button class="btn" id="reload-keys-btn" type="button">Reload keys</button>
           </div>
-          <div class="log-box" id="action-log">Ready. Polling /health every 5 seconds.</div>
+          <div class="log-box" id="action-log">Connecting live UI WebSocket /ws/ui...</div>
         </div>
 
         <div class="panel">
@@ -473,10 +660,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <span class="panel-sub mono" id="bidi-count">0 bidi models</span>
           </div>
           <div class="kv-list" id="meta-kv"></div>
-          <div class="panel-head" style="padding-top: 8px;">
+          <div class="panel-head" style="padding-top: 6px;">
             <span class="panel-title">Discovered Gemini Live candidates</span>
           </div>
-          <div class="log-box" id="models-box">Waiting for /health telemetry...</div>
+          <div class="log-box" id="models-box">Waiting for discovery telemetry...</div>
         </div>
       </section>
     </main>
@@ -494,16 +681,28 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         "FOLLOWUP_WINDOW"
       ];
 
+      let uiSocket = null;
+      let tier2ExpiresMs = 0;
+      let transcriptItems = [];
+      let toolItems = [];
+      let latestState = null;
+
       function setDot(id, level) {
         const el = document.getElementById(id);
-        if (!el) return;
-        el.className = "dot " + level;
+        if (el) el.className = "dot " + level;
+      }
+
+      function sendUiCmd(payload) {
+        if (uiSocket && uiSocket.readyState === WebSocket.OPEN) {
+          uiSocket.send(JSON.stringify(payload));
+          return true;
+        }
+        return false;
       }
 
       function renderFsm(activeState) {
         const rail = document.getElementById("fsm-rail");
-        const curLabel = document.getElementById("fsm-current");
-        curLabel.textContent = activeState || "UNKNOWN";
+        document.getElementById("fsm-current").textContent = activeState || "UNKNOWN";
         rail.replaceChildren();
         for (const state of FSM_STATES) {
           const node = document.createElement("div");
@@ -515,6 +714,76 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           node.appendChild(dot);
           node.appendChild(label);
           rail.appendChild(node);
+        }
+      }
+
+      function renderFeedItems() {
+        const tFeed = document.getElementById("transcript-feed");
+        tFeed.replaceChildren();
+        document.getElementById("transcript-count").textContent = transcriptItems.length + " events";
+        if (transcriptItems.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "panel-sub";
+          empty.textContent = "No speech or text turns yet.";
+          tFeed.appendChild(empty);
+        } else {
+          for (const item of transcriptItems.slice(-24)) {
+            const row = document.createElement("div");
+            row.className = "feed-item";
+            const meta = document.createElement("div");
+            meta.className = "feed-meta";
+            const badge = document.createElement("span");
+            const role = String(item.role || item.type || "event").toUpperCase();
+            badge.className = "badge " + (role === "USER" ? "ok" : role === "NOTIFICATION" ? "warn" : "");
+            badge.textContent = role;
+            const src = document.createElement("span");
+            src.textContent = String(item.source || item.appName || "");
+            meta.appendChild(badge);
+            meta.appendChild(src);
+            const txt = document.createElement("div");
+            txt.className = "feed-text";
+            txt.textContent = String(item.text || item.payload || "");
+            row.appendChild(meta);
+            row.appendChild(txt);
+            tFeed.appendChild(row);
+          }
+          tFeed.scrollTop = tFeed.scrollHeight;
+        }
+
+        const toolFeed = document.getElementById("tool-feed");
+        toolFeed.replaceChildren();
+        document.getElementById("tool-count").textContent = toolItems.length + " calls";
+        if (toolItems.length === 0) {
+          const emptyTool = document.createElement("div");
+          emptyTool.className = "panel-sub";
+          emptyTool.textContent = "No MCP tools executed yet.";
+          toolFeed.appendChild(emptyTool);
+        } else {
+          for (const item of toolItems.slice(-24)) {
+            const row = document.createElement("div");
+            row.className = "feed-item";
+            const meta = document.createElement("div");
+            meta.className = "feed-meta";
+            const tierBadge = document.createElement("span");
+            const tier = String(item.securityTier || "TIER_1");
+            tierBadge.className = "badge " + (tier === "TIER_3" ? "err" : tier === "TIER_2" ? "warn" : "ok");
+            tierBadge.textContent = tier;
+            const statusBadge = document.createElement("span");
+            statusBadge.className = "badge " + (item.ok ? "ok" : "err");
+            statusBadge.textContent = item.ok ? "OK" : "BLOCKED";
+            const lat = document.createElement("span");
+            lat.textContent = Number(item.latencyMs || 0).toFixed(1) + " ms";
+            meta.appendChild(tierBadge);
+            meta.appendChild(statusBadge);
+            meta.appendChild(lat);
+            const txt = document.createElement("div");
+            txt.className = "feed-text mono";
+            txt.textContent = String(item.toolName || "unknown") + (item.error ? " — " + item.error : "");
+            row.appendChild(meta);
+            row.appendChild(txt);
+            toolFeed.appendChild(row);
+          }
+          toolFeed.scrollTop = toolFeed.scrollHeight;
         }
       }
 
@@ -536,7 +805,6 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const cKey = document.createElement("td");
           cKey.className = "mono";
           cKey.textContent = String(item.maskedKey || "-");
-
           const cState = document.createElement("td");
           const tag = document.createElement("span");
           tag.className = "status-tag";
@@ -548,15 +816,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           tag.appendChild(d);
           tag.appendChild(txt);
           cState.appendChild(tag);
-
           const cOcr = document.createElement("td");
           cOcr.className = "num";
           cOcr.textContent = item.repairedFromOcr ? "yes" : "no";
-
           const cCool = document.createElement("td");
           cCool.className = "num";
           cCool.textContent = Number(item.cooldownRemainingS || 0).toFixed(1);
-
           tr.appendChild(cKey);
           tr.appendChild(cState);
           tr.appendChild(cOcr);
@@ -565,18 +830,130 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       }
 
-      function renderMeta(data) {
+      function populateDeviceSelect(selectId, devices, activeName) {
+        const sel = document.getElementById(selectId);
+        if (!sel || !Array.isArray(devices)) return;
+        const currentOptions = Array.from(sel.options).map((o) => o.value);
+        const same = currentOptions.length === devices.length + 1 &&
+          devices.every((d, i) => currentOptions[i + 1] === d);
+        if (!same) {
+          sel.replaceChildren();
+          const defOpt = document.createElement("option");
+          defOpt.value = "";
+          defOpt.textContent = "System Default";
+          sel.appendChild(defOpt);
+          for (const d of devices) {
+            const opt = document.createElement("option");
+            opt.value = d;
+            opt.textContent = d;
+            sel.appendChild(opt);
+          }
+        }
+        if (activeName && devices.includes(activeName)) {
+          sel.value = activeName;
+        }
+      }
+
+      function updateTier2Banner(challenge) {
+        const banner = document.getElementById("tier2-banner");
+        if (!challenge) {
+          tier2ExpiresMs = 0;
+          banner.classList.remove("visible");
+          return;
+        }
+        tier2ExpiresMs = Number(challenge.expiresAtEpochMs || (Date.now() + 15000));
+        document.getElementById("tier2-title").textContent =
+          "Tier-2 Confirmation Required: " + String(challenge.toolName || "");
+        document.getElementById("tier2-summary").textContent = String(challenge.summary || "");
+        banner.classList.add("visible");
+      }
+
+      function updateRmsMeter(rmsVal) {
+        const val = Number(rmsVal || 0);
+        document.getElementById("rms-label").textContent = "Mic RMS: " + val.toFixed(1);
+        const pct = Math.min(100, Math.round((val / 6000) * 100));
+        const fill = document.getElementById("rms-fill");
+        fill.style.width = pct + "%";
+        fill.className = "rms-fill" + (pct >= 25 ? " hot" : "");
+      }
+
+      function applyStatePayload(data) {
+        latestState = data;
+        document.getElementById("sb-proto").textContent = String(data.mcpProtocolVersion || "2025-03-26");
+        const spokes = Array.isArray(data.registeredSpokes) ? data.registeredSpokes : [];
+        document.getElementById("sb-spoke").textContent = spokes.length ? spokes.join(", ") : "none";
+
+        document.getElementById("val-model").textContent = String(data.activeModel || data.primaryModel || "-");
+        document.getElementById("meta-model").textContent = "Primary: " + String(data.primaryModel || "-");
+        setDot("dot-cloud", data.healthyKeys > 0 ? "ok" : "warn");
+
+        const hKeys = Number(data.healthyKeys || 0);
+        const tKeys = Number(data.totalKeys || 0);
+        document.getElementById("val-keys").textContent = hKeys + " / " + tKeys + " healthy";
+        document.getElementById("meta-keys").textContent = tKeys > 0 ? "Failover pool ready" : "Offline only";
+        setDot("dot-keys", hKeys > 0 ? "ok" : (tKeys > 0 ? "warn" : ""));
+
+        const cState = String(data.circuitState || "CLOSED");
+        document.getElementById("val-circuit").textContent = cState;
+        document.getElementById("meta-circuit").textContent = "Fallback: " + String(data.ollamaModel || "-");
+        setDot("dot-circuit", cState === "CLOSED" ? "ok" : (cState === "HALF_OPEN" ? "warn" : "err"));
+
+        const audio = data.audio || {};
+        const inCnt = Number(audio.inputCount || (data.inputDevices || []).length || 0);
+        const outCnt = Number(audio.outputCount || (data.outputDevices || []).length || 0);
+        const audioOk = Boolean(audio.audioAvailable || inCnt > 0);
+        document.getElementById("val-audio").textContent = audioOk ? (inCnt + " in / " + outCnt + " out") : "No capture";
+        document.getElementById("meta-audio").textContent = data.defaultInput || audio.defaultInput || "PortAudio unconfigured";
+        setDot("dot-audio", audioOk ? "ok" : "err");
+
+        const listenBtn = document.getElementById("toggle-listen-btn");
+        const paused = Boolean(data.paused);
+        listenBtn.textContent = paused ? "Start Listening" : "Pause Listening";
+        listenBtn.className = "btn " + (paused ? "btn-primary" : "btn-active");
+
+        const muteBtn = document.getElementById("toggle-mute-btn");
+        const muted = Boolean(data.muted);
+        muteBtn.textContent = muted ? "Unmute Mic" : "Mute Mic";
+        muteBtn.className = "btn " + (muted ? "btn-danger" : "");
+
+        const localBtn = document.getElementById("local-only-btn");
+        const localOnly = Boolean(data.localOnly || cState === "OPEN");
+        localBtn.textContent = localOnly ? "Local Ollama Active" : "Cloud Gemini Active";
+        localBtn.className = "btn " + (localOnly ? "btn-warn" : "btn-active");
+
+        document.getElementById("audio-loop-status").textContent =
+          (data.desktopAudioRunning ? "WASAPI Loop Live" : "Standby Loop") +
+          (data.desktopAudioError ? " (" + data.desktopAudioError + ")" : "");
+
+        if (data.listeningMode) {
+          document.getElementById("listening-mode-select").value = data.listeningMode;
+        }
+        if (data.audioProfile) {
+          document.getElementById("audio-profile-select").value = data.audioProfile;
+        }
+
+        populateDeviceSelect("input-device-select", data.inputDevices || audio.inputDevices || [], data.activeInputDevice);
+        populateDeviceSelect("output-device-select", data.outputDevices || audio.outputDevices || [], data.activeOutputDevice);
+
+        if (Array.isArray(data.recentTranscripts)) transcriptItems = data.recentTranscripts;
+        if (Array.isArray(data.recentTools)) toolItems = data.recentTools;
+        if ("pendingTier2" in data) updateTier2Banner(data.pendingTier2);
+        if ("rms" in data) updateRmsMeter(data.rms);
+
+        renderFsm(data.fsmState || "IDLE_WAKEWORD");
+        renderKeys(data.keys || []);
+        renderFeedItems();
+
         const kv = document.getElementById("meta-kv");
         kv.replaceChildren();
-        const audio = data.audio || {};
         const rows = [
-          ["Escalation model", data.escalationModel || "-"],
+          ["Host OS spokes", spokes.length ? spokes.join(", ") : "None"],
           ["Local Ollama model", data.ollamaModel || "-"],
-          ["Active MCP sessions", String(data.activeMcpSessions ?? 0)],
-          ["Default mic", audio.defaultInput || "Unavailable"],
-          ["Default speaker", audio.defaultOutput || "Unavailable"],
+          ["Default mic", data.defaultInput || audio.defaultInput || "Unavailable"],
+          ["Default speaker", data.defaultOutput || audio.defaultOutput || "Unavailable"],
           ["Streamable MCP", "POST /mcp"],
-          ["Audio WebSocket", "WS /ws/audio"]
+          ["Audio WebSocket", "WS /ws/audio"],
+          ["Live UI WebSocket", "WS /ws/ui"]
         ];
         for (const [k, v] of rows) {
           const row = document.createElement("div");
@@ -591,72 +968,141 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           row.appendChild(vEl);
           kv.appendChild(row);
         }
+
+        const bidi = Array.isArray(data.discoveredBidiModels) ? data.discoveredBidiModels : [];
+        document.getElementById("bidi-count").textContent = bidi.length + " bidi models";
+        document.getElementById("models-box").textContent = bidi.length
+          ? bidi.map((m) => "P" + m.priorityTier + "  " + m.modelId + (m.supportsThinking ? "  [thinking]" : "")).join("\\n")
+          : "No bidi models discovered yet.";
+        document.getElementById("poll-time").textContent = new Date().toLocaleTimeString();
       }
 
       async function refreshHealth() {
         try {
           const resp = await fetch("/health", { headers: { "Accept": "application/json" } });
           const data = await resp.json();
-          const protoEl = document.getElementById("sb-proto");
-          const valModel = document.getElementById("val-model");
-          const metaModel = document.getElementById("meta-model");
-          protoEl.textContent = String(data.mcpProtocolVersion || "-");
-          valModel.textContent = String(data.activeModel || data.primaryModel || "-");
-          metaModel.textContent = "Primary: " + String(data.primaryModel || "-");
-          setDot("dot-cloud", data.healthyKeys > 0 ? "ok" : "warn");
-
-          const hKeys = Number(data.healthyKeys || 0);
-          const tKeys = Number(data.totalKeys || 0);
-          document.getElementById("val-keys").textContent = hKeys + " / " + tKeys + " healthy";
-          document.getElementById("meta-keys").textContent =
-            tKeys > 0 ? "Masked rotation active" : "Offline only";
-          setDot("dot-keys", hKeys > 0 ? "ok" : (tKeys > 0 ? "warn" : ""));
-
-          const cState = String(data.circuitState || "CLOSED");
-          document.getElementById("val-circuit").textContent = cState;
-          document.getElementById("meta-circuit").textContent =
-            "Fallback: " + String(data.ollamaModel || "-");
-          setDot(
-            "dot-circuit",
-            cState === "CLOSED" ? "ok" : (cState === "HALF_OPEN" ? "warn" : "err")
-          );
-
-          const audio = data.audio || {};
-          const inCnt = Number(audio.inputCount || 0);
-          const outCnt = Number(audio.outputCount || 0);
-          document.getElementById("val-audio").textContent =
-            audio.audioAvailable ? (inCnt + " in / " + outCnt + " out") : "No capture";
-          document.getElementById("meta-audio").textContent =
-            audio.defaultInput || "PortAudio unconfigured";
-          setDot("dot-audio", audio.audioAvailable ? "ok" : "err");
-
-          renderFsm(data.fsmState || "IDLE_WAKEWORD");
-          renderKeys(data.keys || []);
-          renderMeta(data);
-
-          const bidi = Array.isArray(data.discoveredBidiModels)
-            ? data.discoveredBidiModels
-            : [];
-          document.getElementById("bidi-count").textContent = bidi.length + " bidi models";
-          document.getElementById("models-box").textContent = bidi.length
-            ? bidi.map((m) => {
-                const tag = m.supportsThinking ? "  [thinking]" : "";
-                return "P" + m.priorityTier + "  " + m.modelId + tag;
-              }).join("\\n")
-            : "No bidi models discovered yet.";
-          document.getElementById("poll-time").textContent = new Date().toLocaleTimeString();
+          applyStatePayload(Object.assign({}, latestState || {}, data));
         } catch (err) {
-          document.getElementById("action-log").textContent = "Health poll failed: " + String(err);
+          document.getElementById("action-log").textContent = "Health fetch failed: " + String(err);
         }
       }
 
-      document.getElementById("refresh-btn").addEventListener("click", refreshHealth);
+      function connectUiSocket() {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(proto + "//" + window.location.host + "/ws/ui");
+        uiSocket = ws;
+
+        ws.onopen = () => {
+          setDot("ws-dot", "ok");
+          document.getElementById("ws-label").textContent = "Live WS";
+          document.getElementById("action-log").textContent = "Connected to /ws/ui live stream.";
+        };
+        ws.onclose = () => {
+          setDot("ws-dot", "warn");
+          document.getElementById("ws-label").textContent = "Reconnecting";
+          setTimeout(connectUiSocket, 1500);
+        };
+        ws.onmessage = (ev) => {
+          let msg = null;
+          try { msg = JSON.parse(ev.data); } catch (_) { return; }
+          if (!msg || !msg.type) return;
+          if (msg.type === "state_snapshot") {
+            applyStatePayload(msg);
+          } else if (msg.type === "rms") {
+            updateRmsMeter(msg.rms);
+            if (msg.fsmState) renderFsm(msg.fsmState);
+          } else if (msg.type === "transcript" || msg.type === "notification") {
+            const last = transcriptItems.length ? transcriptItems[transcriptItems.length - 1] : null;
+            if (
+              msg.type === "transcript" &&
+              (msg.source === "live_tts" || msg.source === "live_stt") &&
+              last &&
+              last.type === "transcript" &&
+              last.role === msg.role &&
+              last.source === msg.source
+            ) {
+              last.text = String(last.text || "") + String(msg.text || "");
+            } else {
+              transcriptItems.push(msg);
+            }
+            renderFeedItems();
+          } else if (msg.type === "tool_event") {
+            toolItems.push(msg);
+            renderFeedItems();
+          } else if (msg.type === "tier2_challenge") {
+            updateTier2Banner(msg);
+          } else if (msg.type === "tier2_resolved") {
+            updateTier2Banner(null);
+          }
+        };
+      }
+
+      setInterval(() => {
+        if (tier2ExpiresMs > 0) {
+          const rem = Math.max(0, (tier2ExpiresMs - Date.now()) / 1000);
+          document.getElementById("tier2-countdown").textContent = rem.toFixed(1) + "s remaining";
+          if (rem <= 0) updateTier2Banner(null);
+        }
+      }, 200);
+
+      document.getElementById("refresh-btn").addEventListener("click", () => {
+        sendUiCmd({ type: "get_snapshot" });
+        refreshHealth();
+      });
+      document.getElementById("toggle-listen-btn").addEventListener("click", () => {
+        sendUiCmd({ type: "toggle_listen" });
+      });
+      document.getElementById("toggle-mute-btn").addEventListener("click", () => {
+        sendUiCmd({ type: "toggle_mute" });
+      });
+      document.getElementById("barge-in-btn").addEventListener("click", () => {
+        sendUiCmd({ type: "barge_in" });
+      });
+      document.getElementById("local-only-btn").addEventListener("click", () => {
+        const curLocal = Boolean(latestState && (latestState.localOnly || latestState.circuitState === "OPEN"));
+        sendUiCmd({ type: "set_local_only", localOnly: !curLocal });
+      });
+      document.getElementById("listening-mode-select").addEventListener("change", (e) => {
+        sendUiCmd({ type: "set_listening_mode", mode: e.target.value });
+      });
+      document.getElementById("audio-profile-select").addEventListener("change", (e) => {
+        sendUiCmd({ type: "set_audio_profile", profile: e.target.value });
+      });
+      document.getElementById("apply-devices-btn").addEventListener("click", () => {
+        sendUiCmd({
+          type: "set_devices",
+          inputDevice: document.getElementById("input-device-select").value,
+          outputDevice: document.getElementById("output-device-select").value
+        });
+      });
+      document.getElementById("tier2-confirm-btn").addEventListener("click", () => {
+        sendUiCmd({ type: "tier2_response", approved: true });
+      });
+      document.getElementById("tier2-cancel-btn").addEventListener("click", () => {
+        sendUiCmd({ type: "tier2_response", approved: false });
+      });
+
+      function submitQuickCommand() {
+        const input = document.getElementById("quick-command-input");
+        const val = input.value.trim();
+        if (!val) return;
+        input.value = "";
+        sendUiCmd({ type: "text_command", text: val });
+      }
+      document.getElementById("quick-command-btn").addEventListener("click", submitQuickCommand);
+      document.getElementById("quick-command-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") submitQuickCommand();
+      });
 
       document.getElementById("reload-keys-btn").addEventListener("click", async () => {
         const token = document.getElementById("bearer-input").value.trim();
         const logEl = document.getElementById("action-log");
         if (!token) {
-          logEl.textContent = "Enter OMNI_MCP_BEARER_TOKEN first.";
+          if (sendUiCmd({ type: "reload_keys" })) {
+            logEl.textContent = "Triggered localhost key reload via /ws/ui.";
+            return;
+          }
+          logEl.textContent = "Enter OMNI_MCP_BEARER_TOKEN when WS is disconnected.";
           return;
         }
         try {
@@ -673,7 +1119,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       });
 
       refreshHealth();
-      setInterval(refreshHealth, 5000);
+      connectUiSocket();
     })();
   </script>
 </body>
