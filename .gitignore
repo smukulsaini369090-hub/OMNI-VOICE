@@ -1,0 +1,41 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets, certs & runtime state
+.env
+*.pem
+*.key
+*.crt
+*.p12
+logs/*.jsonl
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Scratch & superpowers agent ledger
+.superpowers/
+
+# Android Gradle
+mcp-adapters/android/.gradle/
+mcp-adapters/android/.idea/
+mcp-adapters/android/build/
+mcp-adapters/android/app/build/
+mcp-adapters/android/local.properties
+*.apk
+*.aab
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

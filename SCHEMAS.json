@@ -1,0 +1,666 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OMNI-VOICE Universal MCP Tool & Protocol Contracts",
+  "version": "1.0.0",
+  "mcpProtocolVersion": "2025-03-26",
+  "transports": {
+    "local": {
+      "type": "stdio",
+      "framing": "newline-delimited-json-rpc-2.0",
+      "stderrForLogs": true
+    },
+    "remote": {
+      "type": "streamable_http",
+      "endpoint": "/mcp",
+      "requiredHeaders": ["Content-Type", "Accept", "Authorization", "MCP-Protocol-Version"],
+      "sessionHeader": "Mcp-Session-Id",
+      "tlsMinVersion": "1.3",
+      "legacySseBanned": true
+    }
+  },
+  "geminiLiveIntegration": {
+    "defaultFunctionBehavior": "NON_BLOCKING",
+    "schedulingPolicies": ["INTERRUPT", "WHEN_IDLE", "SILENT"],
+    "allowedModels": ["gemini-3.8-live", "gemini-3.8-live-extended-thinking"],
+    "bannedModels": [
+      "gemini-2.0-flash-live-001",
+      "gemini-2.0-flash-live-preview-04-09",
+      "gemini-2.5-flash-native-audio-preview",
+      "gemini-2.5-flash-native-audio-preview-09-2025",
+      "gemini-3.1-flash-live-preview"
+    ]
+  },
+  "$defs": {
+    "SecurityTier": {
+      "type": "string",
+      "enum": ["TIER_1", "TIER_2", "TIER_3"]
+    },
+    "SchedulingPolicy": {
+      "type": "string",
+      "enum": ["INTERRUPT", "WHEN_IDLE", "SILENT"]
+    },
+    "OsPlatform": {
+      "type": "string",
+      "enum": ["windows", "android", "macos", "linux"]
+    },
+    "JsonRpcRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "method", "params"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer"] },
+        "method": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "params": { "type": "object" }
+      }
+    },
+    "JsonRpcError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "integer" },
+        "message": { "type": "string" },
+        "data": { "type": ["object", "null"] }
+      }
+    },
+    "JsonRpcResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer", "null"] },
+        "result": { "type": "object" },
+        "error": { "$ref": "#/$defs/JsonRpcError" }
+      },
+      "oneOf": [
+        { "required": ["result"] },
+        { "required": ["error"] }
+      ]
+    },
+    "ToolError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "VALIDATION_ERROR",
+            "PERMISSION_REQUIRED",
+            "PRIVACY_REDACTED",
+            "POLICY_TIER_2_REQUIRED",
+            "POLICY_TIER_3_BLOCKED",
+            "NONCE_INVALID_OR_EXPIRED",
+            "TARGET_NOT_FOUND",
+            "TIMEOUT",
+            "UNSUPPORTED_ON_PLATFORM",
+            "INTERNAL_ERROR"
+          ]
+        },
+        "message": { "type": "string", "maxLength": 1000 },
+        "retryable": { "type": "boolean" },
+        "remediationHint": { "type": ["string", "null"], "maxLength": 512 }
+      }
+    },
+    "ConfirmationChallenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nonce", "actionDigest", "toolName", "summary", "expiresAtEpochMs", "ttlSeconds"],
+      "properties": {
+        "nonce": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "actionDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "toolName": { "type": "string" },
+        "summary": { "type": "string", "maxLength": 512 },
+        "expiresAtEpochMs": { "type": "integer", "minimum": 0 },
+        "ttlSeconds": { "type": "integer", "const": 15 }
+      }
+    },
+    "ToolResultEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "toolName",
+        "platform",
+        "securityTier",
+        "scheduling",
+        "latencyMs",
+        "quarantined"
+      ],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "toolName": { "type": "string" },
+        "platform": { "$ref": "#/$defs/OsPlatform" },
+        "securityTier": { "$ref": "#/$defs/SecurityTier" },
+        "scheduling": { "$ref": "#/$defs/SchedulingPolicy" },
+        "latencyMs": { "type": "number", "minimum": 0 },
+        "quarantined": { "type": "boolean" },
+        "data": { "type": ["object", "null"] },
+        "error": { "oneOf": [{ "$ref": "#/$defs/ToolError" }, { "type": "null" }] },
+        "confirmationChallenge": {
+          "oneOf": [{ "$ref": "#/$defs/ConfirmationChallenge" }, { "type": "null" }]
+        }
+      }
+    },
+    "McpStreamableHttpHeaders": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Authorization", "Content-Type", "Accept", "MCP-Protocol-Version"],
+      "properties": {
+        "Authorization": { "type": "string", "pattern": "^Bearer .+" },
+        "Content-Type": { "const": "application/json" },
+        "Accept": { "type": "string", "enum": ["application/json, text/event-stream", "application/json"] },
+        "MCP-Protocol-Version": { "const": "2025-03-26" },
+        "Mcp-Session-Id": { "type": "string", "minLength": 8, "maxLength": 128 }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "app.launch",
+      "description": "Launch an allowlisted desktop or mobile application by canonical app ID or executable/package alias.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_2 if appId is not on the local signed allowlist; TIER_3 if targeting credential tools or admin/elevated shells.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 5000,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["appIdentifier"],
+        "properties": {
+          "appIdentifier": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "launchArgs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": { "type": "string", "maxLength": 256 },
+            "default": []
+          },
+          "focusAfterLaunch": { "type": "boolean", "default": true },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["launched", "appIdentifier", "pidOrPackage", "windowTitle"],
+        "properties": {
+          "launched": { "type": "boolean" },
+          "appIdentifier": { "type": "string" },
+          "pidOrPackage": { "type": ["integer", "string", "null"] },
+          "windowTitle": { "type": ["string", "null"] }
+        }
+      }
+    },
+    {
+      "name": "app.focus",
+      "description": "Focus, minimize, maximize, or request graceful close of an existing application window.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_2 when action == 'close' and target app may have unsaved state (editors, browsers, IDEs).",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 3000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["targetQuery", "action"],
+        "properties": {
+          "targetQuery": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "action": { "type": "string", "enum": ["focus", "minimize", "maximize", "close"] },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["applied", "action", "matchedWindowTitle", "matchedProcess"],
+        "properties": {
+          "applied": { "type": "boolean" },
+          "action": { "type": "string" },
+          "matchedWindowTitle": { "type": ["string", "null"] },
+          "matchedProcess": { "type": ["string", "null"] }
+        }
+      }
+    },
+    {
+      "name": "system.media",
+      "description": "Control active OS media playback sessions (play, pause, toggle, next, previous, stop).",
+      "securityTier": "TIER_1",
+      "nonBlocking": true,
+      "defaultScheduling": "SILENT",
+      "timeoutMs": 1500,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command"],
+        "properties": {
+          "command": { "type": "string", "enum": ["play", "pause", "toggle", "next", "previous", "stop"] },
+          "targetPlayer": { "type": ["string", "null"], "maxLength": 64, "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["executed", "command", "activeTrack"],
+        "properties": {
+          "executed": { "type": "boolean" },
+          "command": { "type": "string" },
+          "activeTrack": { "type": ["string", "null"] }
+        }
+      }
+    },
+    {
+      "name": "system.power",
+      "description": "Query power/battery state or perform safe OS power transitions (lock, sleep, display_off, restart, shutdown).",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "status/lock/sleep/display_off are TIER_1; restart/shutdown are TIER_2 requiring cryptographic voice nonce confirmation.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 3000,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["status", "lock", "sleep", "display_off", "restart", "shutdown"]
+          },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["executed", "action", "batteryPercent", "onAcPower"],
+        "properties": {
+          "executed": { "type": "boolean" },
+          "action": { "type": "string" },
+          "batteryPercent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+          "onAcPower": { "type": ["boolean", "null"] }
+        }
+      }
+    },
+    {
+      "name": "system.volume_brightness",
+      "description": "Read or adjust system master volume, mute state, or primary display brightness.",
+      "securityTier": "TIER_1",
+      "nonBlocking": true,
+      "defaultScheduling": "SILENT",
+      "timeoutMs": 2000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "mode"],
+        "properties": {
+          "target": { "type": "string", "enum": ["volume", "brightness", "both"] },
+          "mode": { "type": "string", "enum": ["get", "set", "delta", "mute", "unmute"] },
+          "value": { "type": ["integer", "null"], "minimum": -100, "maximum": 100, "default": null },
+          "displayIndex": { "type": "integer", "minimum": 0, "maximum": 8, "default": 0 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["volumePercent", "muted", "brightnessPercent"],
+        "properties": {
+          "volumePercent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+          "muted": { "type": ["boolean", "null"] },
+          "brightnessPercent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 }
+        }
+      }
+    },
+    {
+      "name": "ui.inspect",
+      "description": "Inspect the active window's accessibility UI tree (UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "Privacy-redacted windows abort before node extraction; password/secret input fields are always masked as '[REDACTED_PASSWORD]'.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 3000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "maxDepth": { "type": "integer", "minimum": 1, "maximum": 8, "default": 4 },
+          "maxNodes": { "type": "integer", "minimum": 1, "maximum": 150, "default": 60 },
+          "roleFilter": { "type": ["string", "null"], "maxLength": 64, "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["windowTitle", "processName", "elements"],
+        "properties": {
+          "windowTitle": { "type": "string" },
+          "processName": { "type": "string" },
+          "elements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["nodeId", "role", "label", "enabled", "bounds"],
+              "properties": {
+                "nodeId": { "type": "string" },
+                "role": { "type": "string" },
+                "label": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "bounds": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 4,
+                  "items": { "type": "integer" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "ui.click",
+      "description": "Invoke or click an accessibility UI element (or fallback coordinate) with Tier-2 safeguard for submit/send/purchase targets.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_2 if matched element label contains send/submit/pay/buy/checkout/delete/transfer/confirm; TIER_3 if window matches banking/payment/admin security prompt.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 3000,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "nodeId": { "type": ["string", "null"], "maxLength": 128, "default": null },
+          "labelQuery": { "type": ["string", "null"], "maxLength": 128, "default": null },
+          "coordinates": {
+            "type": ["array", "null"],
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer", "minimum": 0 },
+            "default": null
+          },
+          "clickType": { "type": "string", "enum": ["single", "double", "right"], "default": "single" },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["clicked", "resolvedLabel", "methodUsed"],
+        "properties": {
+          "clicked": { "type": "boolean" },
+          "resolvedLabel": { "type": ["string", "null"] },
+          "methodUsed": { "type": "string", "enum": ["accessibility_node", "coordinate_fallback"] }
+        }
+      }
+    },
+    {
+      "name": "clipboard.manage",
+      "description": "Read quarantined clipboard text or write/clear clipboard contents safely.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "read is TIER_1 (quarantined in <untrusted_os_data> and secret-redacted); write/clear is TIER_2 requiring nonce confirmation.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 1500,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["read", "write", "clear"] },
+          "text": { "type": ["string", "null"], "maxLength": 4096, "default": null },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "quarantinedContent", "truncated"],
+        "properties": {
+          "action": { "type": "string" },
+          "quarantinedContent": { "type": ["string", "null"] },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "notifications.read",
+      "description": "Read recent quarantined OS notifications from the active spoke listener or Action Center.",
+      "securityTier": "TIER_1",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 2500,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 },
+          "appFilter": { "type": ["string", "null"], "maxLength": 64, "default": null },
+          "includeSilent": { "type": "boolean", "default": false }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["listenerState", "notifications"],
+        "properties": {
+          "listenerState": { "type": "string", "enum": ["active_winrt", "active_uia_fallback", "active_native", "degraded"] },
+          "notifications": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "appName", "timestampUtc", "urgency", "quarantinedPayload"],
+              "properties": {
+                "id": { "type": "string" },
+                "appName": { "type": "string" },
+                "timestampUtc": { "type": "string" },
+                "urgency": { "type": "string", "enum": ["CRITICAL", "DIGEST", "SILENT"] },
+                "quarantinedPayload": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "notifications.triage",
+      "description": "Evaluate, deduplicate, and apply Focus Guard triage rules or acknowledge buffered digest notifications.",
+      "securityTier": "TIER_1",
+      "nonBlocking": true,
+      "defaultScheduling": "SILENT",
+      "timeoutMs": 2000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["get_digest", "ack_digest", "set_focus_override"] },
+          "focusOverride": { "type": ["string", "null"], "enum": ["auto", "dnd", "allow_all", null], "default": null },
+          "ackIds": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string" },
+            "default": []
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["focusModeActive", "focusReason", "criticalCount", "digestCount", "items"],
+        "properties": {
+          "focusModeActive": { "type": "boolean" },
+          "focusReason": { "type": ["string", "null"] },
+          "criticalCount": { "type": "integer", "minimum": 0 },
+          "digestCount": { "type": "integer", "minimum": 0 },
+          "items": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    {
+      "name": "news.briefing",
+      "description": "Fetch zero-lag SQLite-cached RSS/Atom news briefings and Open-Meteo weather updates (quarantined).",
+      "securityTier": "TIER_1",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 3000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "category": { "type": "string", "enum": ["all", "tech", "world", "sports", "weather"], "default": "all" },
+          "maxItems": { "type": "integer", "minimum": 1, "maximum": 15, "default": 5 },
+          "forceRefresh": { "type": "boolean", "default": false }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cacheHit", "generatedAtUtc", "weatherSummary", "items"],
+        "properties": {
+          "cacheHit": { "type": "boolean" },
+          "generatedAtUtc": { "type": "string" },
+          "weatherSummary": { "type": ["string", "null"] },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "category", "publishedUtc", "quarantinedHeadline"],
+              "properties": {
+                "source": { "type": "string" },
+                "category": { "type": "string" },
+                "publishedUtc": { "type": "string" },
+                "quarantinedHeadline": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "file.search",
+      "description": "Search filenames inside strictly allowlisted user directories (canonical path-guarded, never exposes secrets/keychains).",
+      "securityTier": "TIER_1",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 4000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "scope": { "type": "string", "enum": ["documents", "downloads", "desktop", "music", "workspace"], "default": "documents" },
+          "maxResults": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scopeRoot", "matches"],
+        "properties": {
+          "scopeRoot": { "type": "string" },
+          "matches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["relativePath", "sizeBytes", "modifiedUtc"],
+              "properties": {
+                "relativePath": { "type": "string" },
+                "sizeBytes": { "type": "integer", "minimum": 0 },
+                "modifiedUtc": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "screen.capture_safe",
+      "description": "On-demand visual GUI fallback capturing active window JPEG (<=1024px, <=1 FPS) ONLY after privacy redaction passes.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "Hard-aborted BEFORE capture (PRIVACY_REDACTED) on banking, password manager, incognito, or blocked window titles.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 2500,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "reason": { "type": "string", "minLength": 3, "maxLength": 200, "default": "accessibility_target_unresolved" },
+          "maxDimensionPx": { "type": "integer", "minimum": 256, "maximum": 1024, "default": 1024 },
+          "jpegQuality": { "type": "integer", "minimum": 40, "maximum": 85, "default": 75 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["captured", "mimeType", "width", "height", "windowTitle", "imageBase64"],
+        "properties": {
+          "captured": { "type": "boolean" },
+          "mimeType": { "const": "image/jpeg" },
+          "width": { "type": "integer", "minimum": 1, "maximum": 1024 },
+          "height": { "type": "integer", "minimum": 1, "maximum": 1024 },
+          "windowTitle": { "type": "string" },
+          "imageBase64": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "shell.safe_run",
+      "description": "Execute a strictly allowlisted, parameterized read-only diagnostic command without shell=True or metacharacters.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_3 HARD-BLOCKED for any command outside the exact allowlisted enum (never accepts raw shell strings, pipes, redirects, or encoded commands).",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 4000,
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["commandId"],
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "enum": [
+              "system_uptime",
+              "network_ping_gateway",
+              "disk_free_summary",
+              "audio_devices_list",
+              "active_processes_summary"
+            ]
+          },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["commandId", "exitCode", "quarantinedStdout", "truncated"],
+        "properties": {
+          "commandId": { "type": "string" },
+          "exitCode": { "type": "integer" },
+          "quarantinedStdout": { "type": "string" },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    }
+  ]
+}
