@@ -248,3 +248,83 @@ def test_install_windows_task_ps1_parses_cleanly_with_powershell_parser() -> Non
         timeout=15,
     )
     assert proc.returncode == 0, f"PowerShell syntax parse failed: {proc.stderr}\n{proc.stdout}"
+
+
+async def test_health_check_masks_keys_and_verifies_subsystems() -> None:
+    from core_hub.key_manager import KeyProbeOutcome
+
+    from scripts.health_check import run_health_check
+
+    secret_candidate = "AIzaSyntheticHealthCheckSecretKey0000001234"
+    typo_candidate = "AlzaSyntheticHealthCheckSecretKey0000001234"
+
+    async def fake_probe(candidate: str) -> KeyProbeOutcome:
+        if candidate == secret_candidate:
+            return KeyProbeOutcome(ok=True, status_code=200, message="OK")
+        return KeyProbeOutcome(ok=False, status_code=401, error_code="INVALID", permanent=True)
+
+    async def fake_list_models(_api_key: str) -> list[dict[str, object]]:
+        return [
+            {"name": "models/gemini-3.8-live", "supported_actions": ["bidiGenerateContent"]},
+            {
+                "name": "models/gemini-3.8-live-extended-thinking",
+                "supported_actions": ["bidiGenerateContent"],
+            },
+        ]
+
+    async def fake_ollama_tags(_base_url: str) -> list[str]:
+        return ["qwen2.5:3b"]
+
+    report = await run_health_check(
+        raw_keys=[typo_candidate],
+        probe_fn=fake_probe,
+        list_models_fn=fake_list_models,
+        ollama_tags_fn=fake_ollama_tags,
+        skip_windows_stdio_subprocess=False,
+    )
+
+    serialized = json.dumps(report)
+    assert secret_candidate not in serialized
+    assert typo_candidate not in serialized
+    assert f"{secret_candidate[:6]}...{secret_candidate[-4:]}" in serialized
+    assert report["gemini"]["selectedModel"] == "gemini-3.8-live"
+    assert report["ollama"]["selectedModel"] == "qwen2.5:3b"
+    assert report["windowsMcpSpoke"]["ok"] is True
+    assert report["windowsMcpSpoke"]["toolCount"] == 14
+
+
+def test_start_omni_voice_ps1_parses_cleanly_and_references_hub() -> None:
+    ps1_path = REPO_ROOT / "start_omni_voice.ps1"
+    assert ps1_path.is_file(), "start_omni_voice.ps1 must exist at repo root"
+
+    script_text = ps1_path.read_text(encoding="utf-8")
+    assert "scripts/health_check.py" in script_text or "health_check.py" in script_text
+    assert "core_hub.app:create_app" in script_text
+    assert "-ErrorAction Stop" in script_text
+    for banned in BANNED_LIVE_MODELS:
+        assert banned not in script_text
+    for pattern in _SECRET_PATTERNS:
+        assert not pattern.search(script_text)
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps_exe is None:
+        pytest.skip("PowerShell executable not installed on host")
+
+    parse_cmd = (
+        "$errors = $null; $tokens = $null; "
+        f"$content = [System.IO.File]::ReadAllText('{ps1_path.as_posix()}'); "
+        "[void][System.Management.Automation.Language.Parser]::ParseInput("
+        "$content, [ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { "
+        "$errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 "
+        "}"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [ps_exe, "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"PowerShell syntax parse failed: {proc.stderr}\n{proc.stdout}"
+

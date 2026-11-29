@@ -1,7 +1,21 @@
 """OMNI-VOICE Core Hub: FastAPI hub, Gemini Live client, MCP router, and fallback."""
 
 from core_hub.app import create_app
-from core_hub.config import HubSettings, VoiceMode, detect_host_platform, validate_live_model_id
+from core_hub.config import (
+    HubSettings,
+    VoiceMode,
+    detect_host_platform,
+    load_clean_env,
+    validate_live_model_id,
+)
+from core_hub.key_manager import (
+    ApiKeyManager,
+    FailoverOutcome,
+    KeyHealthSnapshot,
+    KeyHealthState,
+    KeyProbeOutcome,
+    mask_api_key,
+)
 from core_hub.live_client import LiveAsyncSessionProtocol, LiveSessionClient
 from core_hub.mcp_router import (
     LocalInProcessTransport,
@@ -15,6 +29,12 @@ from core_hub.memory_store import (
     EphemeralTokenRecord,
     SessionResumptionRecord,
     TurnRecord,
+)
+from core_hub.model_router import (
+    AdaptiveModelRouter,
+    ModelCapability,
+    ModelHealthSnapshot,
+    ModelSelectionDecision,
 )
 from core_hub.offline_fallback import (
     CircuitState,
@@ -32,17 +52,26 @@ from core_hub.orchestrator import OmniOrchestrator, PendingTier2Challenge
 from core_hub.session_manager import RttHealthSnapshot, SessionResilienceManager
 
 __all__ = [
+    "AdaptiveModelRouter",
+    "ApiKeyManager",
     "AsyncSQLiteMemoryStore",
     "CircuitState",
     "EphemeralTokenRecord",
+    "FailoverOutcome",
     "FasterWhisperSttBackend",
     "HubSettings",
+    "KeyHealthSnapshot",
+    "KeyHealthState",
+    "KeyProbeOutcome",
     "LiveAsyncSessionProtocol",
     "LiveSessionClient",
     "LocalInProcessTransport",
     "LocalLlmBackend",
     "McpRouter",
     "McpSpokeTransport",
+    "ModelCapability",
+    "ModelHealthSnapshot",
+    "ModelSelectionDecision",
     "OfflineCircuitBreaker",
     "OfflineLlmDecision",
     "OfflineTurnResult",
@@ -61,5 +90,7 @@ __all__ = [
     "VoiceMode",
     "create_app",
     "detect_host_platform",
+    "load_clean_env",
+    "mask_api_key",
     "validate_live_model_id",
 ]

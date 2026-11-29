@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import json
 import shutil
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -172,6 +173,12 @@ class OllamaLlmBackend:
         """Return configured local Ollama model name."""
         return self._model
 
+    def update_model(self, model_name: str) -> None:
+        """Update local Ollama model name after dynamic discovery."""
+        cleaned = model_name.strip()
+        if cleaned:
+            self._model = cleaned
+
     @staticmethod
     def _build_ollama_tools() -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
@@ -274,28 +281,56 @@ class OllamaLlmBackend:
 
 
 class PiperTtsBackend:
-    """Local 24 kHz PCM Piper TTS backend with subprocess probing and CI injectable hook."""
+    """Local 24 kHz PCM Piper TTS backend with Windows SAPI offline synthesis fallback."""
 
     def __init__(
         self,
         *,
         model_path: Path | None = None,
         synthesize_fn: Callable[[str], bytes | Awaitable[bytes]] | None = None,
+        enable_windows_sapi: bool = True,
     ) -> None:
         self._model_path = model_path
         self._synthesize_fn = synthesize_fn
+        self._enable_windows_sapi = enable_windows_sapi
         self._piper_exe: str | None = shutil.which("piper")
 
     @property
     def available(self) -> bool:
-        """Return True if an injected synthesizer or local Piper binary + model is ready."""
+        """Return True if an injected synthesizer, Piper binary+model, or Windows SAPI is ready."""
         if self._synthesize_fn is not None:
             return True
-        return (
+        if (
             self._piper_exe is not None
             and self._model_path is not None
             and self._model_path.is_file()
-        )
+        ):
+            return True
+        return self._enable_windows_sapi and sys.platform.startswith("win")
+
+    @staticmethod
+    def _synthesize_windows_sapi_sync(text: str) -> bytes:
+        try:
+            comtypes_mod: Any = importlib.import_module("comtypes")
+            win32_mod: Any = importlib.import_module("win32com.client")
+        except ImportError:
+            return b""
+        comtypes_mod.CoInitialize()
+        try:
+            voice = win32_mod.Dispatch("SAPI.SpVoice")
+            stream = win32_mod.Dispatch("SAPI.SpMemoryStream")
+            fmt = win32_mod.Dispatch("SAPI.SpAudioFormat")
+            fmt.Type = 24  # SAFT24kHz16BitMono
+            stream.Format = fmt
+            voice.AudioOutputStream = stream
+            voice.Speak(text)
+            raw = bytes(stream.GetData())
+            return raw
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("sapi_tts.unavailable", error=str(exc))
+            return b""
+        finally:
+            comtypes_mod.CoUninitialize()
 
     async def synthesize(self, text: str) -> bytes:
         """Synthesize 24 kHz 16-bit mono PCM audio locally."""
@@ -323,6 +358,11 @@ class PiperTtsBackend:
                 returncode=proc.returncode,
                 stderr=stderr_bytes.decode("utf-8", errors="replace")[:256],
             )
+
+        if self._enable_windows_sapi and sys.platform.startswith("win"):
+            sapi_pcm = await asyncio.to_thread(self._synthesize_windows_sapi_sync, text)
+            if sapi_pcm:
+                return sapi_pcm
 
         # Headless fallback emits deterministic silent 24 kHz PCM framing
         frame_count = max(1, min(10, len(text.split())))
@@ -445,6 +485,11 @@ class OfflineCircuitBreaker:
         """Re-open circuit breaker after a failed half-open probe."""
         self.trip(reason)
         return self._state
+
+    def set_ollama_model(self, model_name: str) -> None:
+        """Update underlying Ollama LLM model dynamically when auto-discovered."""
+        if isinstance(self._llm_backend, OllamaLlmBackend):
+            self._llm_backend.update_model(model_name)
 
     async def execute_offline_turn(
         self,

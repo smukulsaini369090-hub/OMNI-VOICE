@@ -9,6 +9,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -161,12 +162,20 @@ def create_app(
     settings: HubSettings | None = None,
     *,
     orchestrator: OmniOrchestrator | None = None,
+    dotenv_path: Path | None = None,
 ) -> FastAPI:
-    """Create the FastAPI Core Hub exposing /health, /mcp (Streamable HTTP), and /ws/audio."""
-    cfg = settings if settings is not None else HubSettings.from_env()
+    """Create the FastAPI Core Hub exposing /health, /mcp, /admin/reload-keys, and /ws/audio."""
+    cfg = settings if settings is not None else HubSettings.from_env(dotenv_path=dotenv_path)
     owns_orchestrator = orchestrator is None
     active_orchestrator = orchestrator or OmniOrchestrator(settings=cfg)
     mcp_sessions = _McpSessionStore(ttl_seconds=float(max(300, cfg.ephemeral_token_ttl_seconds)))
+
+    def _is_loopback_client(request: Request) -> bool:
+        client = request.client
+        if client is None:
+            return False
+        host = client.host.strip().lower()
+        return host in {"127.0.0.1", "::1", "localhost", "testclient"}
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -212,15 +221,54 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        key_statuses = active_orchestrator.key_manager.status_snapshot()
         return {
             "status": "ok",
             "primaryModel": cfg.primary_model,
             "escalationModel": cfg.escalation_model,
+            "activeModel": active_orchestrator.live_client.active_model,
+            "ollamaModel": active_orchestrator.model_router.select_ollama_model(),
+            "healthyKeys": sum(1 for k in key_statuses if k.state.value == "HEALTHY"),
+            "totalKeys": len(key_statuses),
             "circuitState": active_orchestrator.circuit_breaker.state.value,
             "mcpProtocolVersion": MCP_PROTOCOL_VERSION,
             "legacySseBanned": True,
             "activeMcpSessions": mcp_sessions.active_count,
         }
+
+    @app.post("/admin/reload-keys")
+    async def admin_reload_keys(request: Request) -> JSONResponse:
+        await _ensure_store_ready()
+        if not _is_loopback_client(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "/admin/reload-keys is restricted to localhost clients"},
+            )
+        token = _extract_bearer_token(request.headers)
+        if not await _is_authorized_token(token, cfg, active_orchestrator):
+            return JSONResponse(
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+                content={"detail": "Missing or invalid Bearer token"},
+            )
+        snapshots = await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "reloaded": True,
+                "circuitState": active_orchestrator.circuit_breaker.state.value,
+                "activeModel": active_orchestrator.live_client.active_model,
+                "keys": [
+                    {
+                        "maskedKey": s.masked_key,
+                        "state": s.state.value,
+                        "repairedFromOcr": s.repaired_from_ocr,
+                        "cooldownRemainingS": s.cooldown_remaining_s,
+                    }
+                    for s in snapshots
+                ],
+            },
+        )
 
     @app.api_route(
         "/sse",

@@ -12,9 +12,11 @@ import structlog
 from audio_pipeline.wire_spec import INPUT_MIME_TYPE, validate_input_frame
 from google import genai
 from google.genai import types
-from shared_contracts.security_types import SchedulingPolicy
+from shared_contracts.security_types import BANNED_LIVE_MODELS, SchedulingPolicy
 
 from core_hub.config import HubSettings, validate_live_model_id
+from core_hub.key_manager import ApiKeyManager, mask_api_key
+from core_hub.model_router import AdaptiveModelRouter
 from core_hub.session_manager import SessionResilienceManager
 
 _LOGGER = structlog.get_logger(__name__)
@@ -83,12 +85,17 @@ class LiveSessionClient:
         settings: HubSettings,
         *,
         session_manager: SessionResilienceManager | None = None,
+        key_manager: ApiKeyManager | None = None,
+        model_router: AdaptiveModelRouter | None = None,
         genai_client: genai.Client | None = None,
         connector_factory: SessionConnectorFactory | None = None,
     ) -> None:
         self._settings = settings
         self._session_manager = session_manager or SessionResilienceManager(settings)
+        self._key_manager = key_manager
+        self._model_router = model_router
         self._genai_client = genai_client
+        self._client_for_key: str | None = None
         self._connector_factory = connector_factory
 
         self._active_model: str = validate_live_model_id(settings.primary_model)
@@ -113,20 +120,40 @@ class LiveSessionClient:
         """Return current logical session identifier."""
         return self._session_id
 
-    def _get_or_create_genai_client(self) -> genai.Client:
-        if self._genai_client is None:
-            self._genai_client = genai.Client(api_key=self._settings.gemini_api_key)
+    def _resolve_active_api_key(self) -> str | None:
+        if self._key_manager is not None:
+            return self._key_manager.get_active_key()
+        return self._settings.gemini_api_key
+
+    def _get_or_create_genai_client(self, api_key: str | None = None) -> genai.Client:
+        selected = api_key if api_key is not None else self._resolve_active_api_key()
+        if self._genai_client is not None and (
+            selected is None or self._client_for_key is None or self._client_for_key == selected
+        ):
+            return self._genai_client
+        self._genai_client = genai.Client(api_key=selected)
+        self._client_for_key = selected
         return self._genai_client
+
+    def _validate_runtime_model(self, model: str) -> str:
+        cleaned = model.strip()
+        if cleaned in BANNED_LIVE_MODELS:
+            return validate_live_model_id(cleaned)
+        if self._model_router is not None and self._model_router.is_runtime_allowed(cleaned):
+            return cleaned
+        return validate_live_model_id(cleaned)
 
     def _open_connector(
         self,
         model: str,
         config: types.LiveConnectConfig,
+        *,
+        api_key: str | None = None,
     ) -> AbstractAsyncContextManager[LiveAsyncSessionProtocol]:
-        validated_model = validate_live_model_id(model)
+        validated_model = self._validate_runtime_model(model)
         if self._connector_factory is not None:
             return self._connector_factory(validated_model, config)
-        client = self._get_or_create_genai_client()
+        client = self._get_or_create_genai_client(api_key=api_key)
         return client.aio.live.connect(model=validated_model, config=config)
 
     def _require_session(self) -> LiveAsyncSessionProtocol:
@@ -141,40 +168,99 @@ class LiveSessionClient:
         extended_thinking: bool = False,
         system_instruction: str | None = None,
     ) -> None:
-        """Open a stateful WSS Live session using allowed gemini-3.8-live models."""
-        target_model = validate_live_model_id(
-            self._settings.escalation_model if extended_thinking else self._settings.primary_model
-        )
+        """Open stateful WSS Live session with adaptive model routing & multi-key failover."""
         async with self._connect_lock:
             await self._close_locked()
-            config = await self._session_manager.build_live_config_for_session(
-                session_id,
-                system_instruction=system_instruction,
-                extended_thinking=extended_thinking,
-            )
+            max_attempts = 4 if (self._key_manager or self._model_router) else 1
+            last_exc: Exception | None = None
 
-            async def _attempt_connect() -> LiveAsyncSessionProtocol:
-                stack = contextlib.AsyncExitStack()
-                try:
-                    sess = await stack.enter_async_context(
-                        self._open_connector(target_model, config)
+            for _attempt in range(max_attempts):
+                if self._model_router is not None:
+                    selection = await self._model_router.select_best_model(
+                        complex_workflow=extended_thinking
                     )
-                except Exception:
-                    await stack.aclose()
-                    raise
-                self._exit_stack = stack
-                return sess
+                    if selection.is_offline_ollama:
+                        raise RuntimeError(
+                            f"Cloud Live unavailable ({selection.reason}); offline fallback active"
+                        )
+                    target_model = self._validate_runtime_model(selection.model_id)
+                else:
+                    target_model = validate_live_model_id(
+                        self._settings.escalation_model
+                        if extended_thinking
+                        else self._settings.primary_model
+                    )
 
-            session = await self._session_manager.execute_with_reconnect(_attempt_connect)
-            self._session = session
-            self._session_id = session_id
-            self._active_model = target_model
-            self._extended_thinking = extended_thinking
-            _LOGGER.info(
-                "live_client.connected",
-                session_id=session_id,
-                model=target_model,
-            )
+                active_key = self._resolve_active_api_key()
+                config = await self._session_manager.build_live_config_for_session(
+                    session_id,
+                    system_instruction=system_instruction,
+                    extended_thinking=extended_thinking,
+                )
+
+                async def _attempt_connect(
+                    _model: str = target_model,
+                    _cfg: types.LiveConnectConfig = config,
+                    _key: str | None = active_key,
+                ) -> LiveAsyncSessionProtocol:
+                    stack = contextlib.AsyncExitStack()
+                    try:
+                        sess = await stack.enter_async_context(
+                            self._open_connector(_model, _cfg, api_key=_key)
+                        )
+                    except Exception:
+                        await stack.aclose()
+                        raise
+                    self._exit_stack = stack
+                    return sess
+
+                try:
+                    session = await self._session_manager.execute_with_reconnect(_attempt_connect)
+                except Exception as exc:
+                    last_exc = exc
+                    status_code = getattr(exc, "code", None)
+                    if not isinstance(status_code, int):
+                        status_code = getattr(exc, "status_code", None)
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    if self._model_router is not None:
+                        self._model_router.record_turn_outcome(
+                            target_model,
+                            status_code=status_code if isinstance(status_code, int) else None,
+                            error=err_str,
+                        )
+                    if self._key_manager is not None and active_key is not None:
+                        fail_outcome = self._key_manager.report_failure(
+                            active_key,
+                            status_code=status_code if isinstance(status_code, int) else None,
+                            exc=exc,
+                        )
+                        if fail_outcome.all_keys_exhausted and self._model_router is None:
+                            raise
+                        continue
+                    if self._model_router is not None:
+                        continue
+                    raise
+
+                if self._key_manager is not None and active_key is not None:
+                    self._key_manager.report_success(active_key)
+                if self._model_router is not None:
+                    self._model_router.record_turn_outcome(target_model)
+
+                self._session = session
+                self._session_id = session_id
+                self._active_model = target_model
+                self._extended_thinking = extended_thinking
+                _LOGGER.info(
+                    "live_client.connected",
+                    session_id=session_id,
+                    model=target_model,
+                    key=mask_api_key(active_key) if active_key else "env_or_factory",
+                )
+                return
+
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Unable to open Live session with configured keys and models")
 
     async def _close_locked(self) -> None:
         if self._exit_stack is not None:

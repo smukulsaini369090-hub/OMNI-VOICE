@@ -12,15 +12,19 @@ build/
 
 # Secrets, certs & runtime state
 .env
+.env.*
+!.env.example
 *.pem
 *.key
 *.crt
 *.p12
+certs/
+logs/
 logs/*.jsonl
 data/
 *.db
 *.sqlite
-*.sqlite3
+*.sqlite*
 
 # Scratch & superpowers agent ledger
 .superpowers/

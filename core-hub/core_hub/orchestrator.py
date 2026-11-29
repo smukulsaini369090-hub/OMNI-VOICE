@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -38,9 +39,11 @@ from shared_contracts import (
 )
 
 from core_hub.config import HubSettings
+from core_hub.key_manager import ApiKeyManager, KeyHealthSnapshot
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import McpRouter
 from core_hub.memory_store import AsyncSQLiteMemoryStore
+from core_hub.model_router import AdaptiveModelRouter
 from core_hub.offline_fallback import OfflineCircuitBreaker, OfflineTurnResult
 from core_hub.session_manager import SessionResilienceManager
 
@@ -81,6 +84,8 @@ class OmniOrchestrator:
         settings: HubSettings,
         memory_store: AsyncSQLiteMemoryStore | None = None,
         session_manager: SessionResilienceManager | None = None,
+        key_manager: ApiKeyManager | None = None,
+        model_router: AdaptiveModelRouter | None = None,
         live_client: LiveSessionClient | None = None,
         mcp_router: McpRouter | None = None,
         policy_engine: PolicyEngine | None = None,
@@ -99,9 +104,16 @@ class OmniOrchestrator:
             settings,
             memory_store=self._memory_store,
         )
+        self._key_manager = key_manager or ApiKeyManager(settings.resolved_api_keys)
+        self._model_router = model_router or AdaptiveModelRouter(
+            settings=settings,
+            key_manager=self._key_manager,
+        )
         self._live_client = live_client or LiveSessionClient(
             settings,
             session_manager=self._session_manager,
+            key_manager=self._key_manager,
+            model_router=self._model_router,
         )
         self._mcp_router = mcp_router or McpRouter()
         self._policy_engine = policy_engine or PolicyEngine(
@@ -121,6 +133,7 @@ class OmniOrchestrator:
         self._cancelled_call_ids: set[str] = set()
         self._pending_challenge: PendingTier2Challenge | None = None
         self._receive_task: asyncio.Task[None] | None = None
+        self._recovery_task: asyncio.Task[None] | None = None
 
         self._foreground_process: str | None = None
         self._foreground_window_title: str | None = None
@@ -133,6 +146,21 @@ class OmniOrchestrator:
     def settings(self) -> HubSettings:
         """Return active HubSettings."""
         return self._settings
+
+    @property
+    def key_manager(self) -> ApiKeyManager:
+        """Return attached ApiKeyManager."""
+        return self._key_manager
+
+    @property
+    def model_router(self) -> AdaptiveModelRouter:
+        """Return attached AdaptiveModelRouter."""
+        return self._model_router
+
+    @property
+    def live_client(self) -> LiveSessionClient:
+        """Return attached LiveSessionClient."""
+        return self._live_client
 
     @property
     def session_id(self) -> str:
@@ -174,18 +202,56 @@ class OmniOrchestrator:
         """Return currently pending Tier-2 confirmation challenge, if any."""
         return self._pending_challenge
 
-    async def start(self, *, connect_live: bool = False) -> None:
-        """Initialize SQLite state and optionally open the Gemini Live WSS session."""
+    async def start(
+        self,
+        *,
+        connect_live: bool = False,
+        probe_keys_on_start: bool = False,
+    ) -> None:
+        """Initialize SQLite state and optionally probe keys / open Gemini Live session."""
         if not self._memory_store.is_initialized:
             await self._memory_store.initialize()
+
+        if probe_keys_on_start or connect_live:
+            if not self._settings.local_only_mode and self._key_manager.has_any_keys():
+                await self._key_manager.probe_all()
+            await self._model_router.discover_models(force=True)
+            self._circuit_breaker.set_ollama_model(self._model_router.select_ollama_model())
+            if self._key_manager.has_any_keys() and not self._key_manager.has_healthy_key():
+                self._circuit_breaker.record_wss_retry_exhausted(
+                    "All configured Gemini API keys are invalid or in cooldown"
+                )
+
         if connect_live and not self._circuit_breaker.is_open and not self._live_client.connected:
             try:
                 await self._live_client.connect(session_id=self._session_id)
                 if self._receive_task is None or self._receive_task.done():
                     self._receive_task = asyncio.create_task(self._consume_live_loop())
             except Exception as exc:
-                self._circuit_breaker.record_wss_retry_exhausted(str(exc))
+                self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
         self._started = True
+
+    async def reload_keys(self, dotenv_path: Path | None = None) -> list[KeyHealthSnapshot]:
+        """Hot-reload Gemini API keys from .env cleanly and refresh discovery cache."""
+        snapshots = await self._key_manager.reload_from_env(dotenv_path, probe=True)
+        await self._model_router.discover_models(force=True)
+        self._circuit_breaker.set_ollama_model(self._model_router.select_ollama_model())
+        if self._key_manager.has_healthy_key() and not self._settings.local_only_mode:
+            self._circuit_breaker.record_cloud_success(100.0)
+        elif self._key_manager.has_any_keys():
+            self._circuit_breaker.record_wss_retry_exhausted(
+                "No healthy Gemini API key after reload"
+            )
+        return snapshots
+
+    async def probe_cloud_recovery(self) -> bool:
+        """Probe cooled keys once and close circuit breaker if a healthy cloud key recovered."""
+        recovered = await self._key_manager.recover_cooled_keys()
+        if recovered and not self._settings.local_only_mode:
+            await self._model_router.discover_models(force=True)
+            self._circuit_breaker.record_cloud_success(100.0)
+            return True
+        return False
 
     async def _consume_live_loop(self) -> None:
         try:
@@ -194,11 +260,19 @@ class OmniOrchestrator:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            _LOGGER.warning("orchestrator.live_loop_failed", error=str(exc))
-            self._circuit_breaker.record_wss_retry_exhausted(str(exc))
+            _LOGGER.warning("orchestrator.live_loop_failed", error=type(exc).__name__)
+            active_key = self._key_manager.get_active_key()
+            if active_key is not None:
+                self._key_manager.report_failure(active_key, exc=exc)
+            self._circuit_breaker.record_wss_retry_exhausted(type(exc).__name__)
 
     async def close(self) -> None:
         """Cancel background tasks and close Live client, MCP router, and SQLite store."""
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._recovery_task
+            self._recovery_task = None
         if self._receive_task is not None:
             self._receive_task.cancel()
             with contextlib.suppress(BaseException):

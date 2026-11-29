@@ -8,16 +8,18 @@
 
 ## 2. Non-Negotiable Model & Protocol Rules
 
-### 2.1 Allowed & Banned Gemini Live Models
-- **Primary Fast Voice Model:** `gemini-3.8-live`
-- **Complex Reasoning Escalation Model:** `gemini-3.8-live-extended-thinking`
+### 2.1 Allowed & Adaptive Gemini Live Model Routing
+- **Priority 1 — Primary Fast Voice Model:** `gemini-3.8-live` (plus any newer stable `gemini-*-live` discovered via `models.list()`).
+- **Priority 2 — Complex Reasoning Escalation Model:** `gemini-3.8-live-extended-thinking`.
+- **Priority 3 — Dynamic Verified Live Fallback:** When Priority 1 & 2 return `404`/`403`/`429` on the active API key, `AdaptiveModelRouter` dynamically selects the highest-ranked `bidiGenerateContent`-capable Gemini model enabled for that key.
+- **Priority 4 — Zero-Error Offline Fallback:** Local `Ollama` model (auto-detected from running local daemon) + local STT/TTS when all cloud keys/models are unavailable.
 - **HARD BAN (Zero Tolerance):** Never reference or instantiate deprecated or non-Live model IDs in runtime code, configs, or defaults:
   - `gemini-2.0-flash-live-001`
   - `gemini-2.0-flash-live-preview-04-09`
   - `gemini-2.5-flash-native-audio-preview`
   - `gemini-2.5-flash-native-audio-preview-09-2025`
   - `gemini-3.1-flash-live-preview`
-  - Any text-only `generateContent` model inside the real-time cloud voice loop.
+  - Any static text-only `generateContent` model inside the real-time cloud voice loop.
 - **Exception:** The automated CI/test model-ban test (`tests/unit/test_model_policy.py`) may reference banned strings solely as test assertion fixtures inside `tests/`.
 
 ### 2.2 Live API Session & Audio Wire Invariants
