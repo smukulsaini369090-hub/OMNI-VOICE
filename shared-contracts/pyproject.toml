@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-shared-contracts"
+version = "1.0.0"
+description = "Canonical MCP schemas, Pydantic v2 strict models, and Gemini Live declarations for OMNI-VOICE"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.9.0,<3.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["shared_contracts"]
