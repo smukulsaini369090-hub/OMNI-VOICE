@@ -24,7 +24,7 @@ from audio_pipeline import (
 from core_hub.app import create_app
 from core_hub.config import HubSettings
 from core_hub.offline_fallback import PiperTtsBackend
-from shared_contracts import MCP_PROTOCOL_VERSION, OsPlatform
+from shared_contracts import MCP_PROTOCOL_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO_ROOT / "models"
@@ -123,7 +123,7 @@ async def test_create_app_auto_registers_host_os_spoke_and_executes_mcp_call(
             health = await client.get("/health")
             assert health.status_code == 200
             body = health.json()
-            assert body.get("registeredSpokes") == [OsPlatform.WINDOWS.value]
+            assert body.get("registeredSpokes") == [settings.host_platform.value]
 
             init_resp = await client.post(
                 "/mcp",
@@ -146,5 +146,5 @@ async def test_create_app_auto_registers_host_os_spoke_and_executes_mcp_call(
             assert call_resp.status_code == 200
             structured: dict[str, Any] = call_resp.json()["result"]["structuredContent"]
             assert structured["ok"] is True, json.dumps(structured)
-            assert structured["platform"] == OsPlatform.WINDOWS.value
+            assert structured["platform"] == settings.host_platform.value
             assert structured["data"]["action"] == "status"

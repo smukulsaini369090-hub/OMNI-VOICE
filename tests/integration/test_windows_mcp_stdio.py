@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import os
@@ -802,6 +803,12 @@ async def test_winrt_probe_awaits_iasyncoperation_and_handles_allowed_and_denied
     winsdk_pkg = types.ModuleType("winsdk")
     winsdk_win = types.ModuleType("winsdk.windows")
     winsdk_ui = types.ModuleType("winsdk.windows.ui")
+
+    from omni_mcp_windows import notifications as win_notif
+
+    if sys.platform != "win32":
+        monkeypatch.setattr(win_notif.sys, "platform", "win32")
+        monkeypatch.setattr(win_notif, "com_thread_scope", contextlib.nullcontext)
 
     monkeypatch.setitem(sys.modules, "winsdk", winsdk_pkg)
     monkeypatch.setitem(sys.modules, "winsdk.windows", winsdk_win)
