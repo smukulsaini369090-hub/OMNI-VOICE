@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess  # noqa: S404
 import sys
+import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -17,7 +18,18 @@ from typing import Any
 
 import psutil  # type: ignore[import-untyped]
 import structlog
-from security_policy import PrivacyFilter, quarantine_untrusted_text
+from security_policy import (
+    TIER_2_UI_CLICK_RE,
+    TIER_3_UI_CLICK_RE,
+    PrivacyFilter,
+    check_dictation_target_safety,
+    check_scroll_target_safety,
+    check_shortcut_target_safety,
+    quarantine_untrusted_text,
+    sanitize_dictation_text,
+    sanitize_plain_text,
+    validate_youtube_url,
+)
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.tool_schemas import (
     AppFocusAction,
@@ -25,13 +37,33 @@ from shared_contracts.tool_schemas import (
     AppFocusOutput,
     AppLaunchInput,
     AppLaunchOutput,
+    BrowserControlAction,
+    BrowserControlInput,
+    BrowserControlOutput,
+    BrowserTarget,
     ClickType,
+    InputDictateInput,
+    InputDictateOutput,
+    InputScrollInput,
+    InputScrollOutput,
+    InputShortcutInput,
+    InputShortcutOutput,
+    ScreenFindTextInput,
+    ScreenFindTextOutput,
+    ScreenTextMatch,
+    ScreenTextSource,
+    ScrollDirection,
+    ShortcutAction,
+    TabSwitchDirection,
     UiClickInput,
     UiClickMethod,
     UiClickOutput,
     UiElementNode,
     UiInspectInput,
     UiInspectOutput,
+    UiSearchInput,
+    UiSearchMode,
+    UiSearchOutput,
 )
 
 from omni_mcp_linux.dbus_bridge import LinuxToolError
@@ -85,6 +117,8 @@ _UNSAVED_STATE_PROCESS_STEMS: frozenset[str] = frozenset(
         "libreoffice",
         "soffice.bin",
         "firefox",
+        "brave",
+        "brave-browser",
         "chrome",
         "google-chrome",
         "chromium",
@@ -103,7 +137,10 @@ _TIER_2_UI_CLICK_RE = re.compile(
 
 ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "firefox": ("firefox", "firefox.desktop"),
+    "brave": ("brave-browser", "brave"),
     "chrome": ("google-chrome", "chromium", "chromium-browser"),
+    "msedge": ("microsoft-edge", "microsoft-edge-stable"),
+    "edge": ("microsoft-edge", "microsoft-edge-stable"),
     "chromium": ("chromium", "chromium-browser"),
     "vscode": ("code", "code.desktop"),
     "code": ("code", "code.desktop"),
@@ -1039,4 +1076,755 @@ class LinuxInputController:
         raise LinuxToolError(
             ToolErrorCode.TARGET_NOT_FOUND,
             "Target accessibility element could not be resolved",
+        )
+
+    async def browser_control(self, params: BrowserControlInput) -> BrowserControlOutput:
+        """Execute validated browser.control actions cleanly on Linux (X11/Wayland)."""
+        target_browser = params.browser or BrowserTarget.BRAVE
+        if params.url is not None and params.url.strip():
+            if params.action == BrowserControlAction.NEW_PRIVATE_WINDOW:
+                raise LinuxToolError(
+                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                    "Blocked Tier-3 non-blank URL target in new_private_window",
+                )
+            try:
+                validate_youtube_url(params.url)
+            except ValueError as exc:
+                raise LinuxToolError(
+                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                    f"Blocked Tier-3 unsafe browser URL: {exc}",
+                ) from exc
+
+        if params.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY and not (
+            (params.url and params.url.strip()) or (params.query and params.query.strip())
+        ):
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "youtube_search_play requires 'query' or 'url'",
+            )
+        if params.action == BrowserControlAction.YOUTUBE_CONTROL and params.youtube_command is None:
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "youtube_control requires 'youtubeCommand'",
+            )
+        if params.action == BrowserControlAction.SWITCH_TAB and (
+            params.tab_query is None
+            and params.tab_index is None
+            and params.tab_direction is None
+        ):
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "switch_tab requires 'tabQuery', 'tabIndex', or 'tabDirection'",
+            )
+
+        if self._platform_name != "linux":
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux browser automation requires a Linux host",
+            )
+
+        bin_candidates = {
+            BrowserTarget.BRAVE: ("brave-browser", "brave"),
+            BrowserTarget.CHROME: ("google-chrome", "chromium", "chromium-browser"),
+            BrowserTarget.MSEDGE: ("microsoft-edge", "microsoft-edge-stable"),
+            BrowserTarget.FIREFOX: ("firefox",),
+        }[target_browser]
+        browser_bin = next(
+            (shutil.which(cand) for cand in bin_candidates if shutil.which(cand)),
+            None,
+        )
+
+        if params.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY:
+            if not browser_bin:
+                raise LinuxToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    f"Browser executable for '{target_browser.value}' was not found",
+                )
+            if params.url and params.url.strip():
+                target_url = validate_youtube_url(params.url)
+            else:
+                q_enc = urllib.parse.quote_plus(str(params.query or "").strip())
+                target_url = f"https://www.youtube.com/results?search_query={q_enc}"
+            await asyncio.create_subprocess_exec(
+                browser_bin,
+                target_url,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return BrowserControlOutput(
+                executed=True,
+                action=params.action.value,
+                browser=target_browser.value,
+                target_url=target_url,
+                detail=f"Opened YouTube in {target_browser.value}",
+            )
+
+        if params.action == BrowserControlAction.NEW_PRIVATE_WINDOW:
+            if not browser_bin:
+                raise LinuxToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    f"Browser executable for '{target_browser.value}' was not found",
+                )
+            flag_map = {
+                BrowserTarget.BRAVE: "--incognito",
+                BrowserTarget.CHROME: "--incognito",
+                BrowserTarget.MSEDGE: "--inprivate",
+                BrowserTarget.FIREFOX: "-private-window",
+            }
+            await asyncio.create_subprocess_exec(
+                browser_bin,
+                flag_map[target_browser],
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return BrowserControlOutput(
+                executed=True,
+                action=params.action.value,
+                browser=target_browser.value,
+                target_url=None,
+                detail=f"Opened blank private window in {target_browser.value}",
+            )
+
+        xdotool = shutil.which("xdotool")
+        if not xdotool:
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Browser hotkey automation on Linux requires xdotool under X11",
+            )
+        proc_name, win_title = await asyncio.to_thread(self._foreground_provider)
+        priv = self._privacy_filter.check_partial_metadata(proc_name, win_title)
+        if not priv.allowed:
+            raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, priv.reason)
+
+        _key_map = {
+            "play_pause": "k",
+            "fullscreen": "f",
+            "theater": "t",
+            "mute": "m",
+            "captions": "c",
+            "skip_forward": "l",
+            "skip_backward": "j",
+            "next_video": "shift+N",
+            "prev_video": "shift+P",
+        }
+        if params.action == BrowserControlAction.YOUTUBE_CONTROL and params.youtube_command:
+            shortcut_combo = _key_map[params.youtube_command.value]
+        elif params.action == BrowserControlAction.REOPEN_CLOSED_TAB:
+            shortcut_combo = "ctrl+shift+T"
+        elif params.action == BrowserControlAction.OPEN_BOOKMARKS:
+            shortcut_combo = "ctrl+shift+O"
+        elif params.action == BrowserControlAction.OPEN_HISTORY:
+            shortcut_combo = "ctrl+h"
+        elif params.tab_index is not None:
+            shortcut_combo = f"ctrl+{params.tab_index}"
+        elif params.tab_direction == TabSwitchDirection.PREV:
+            shortcut_combo = "ctrl+shift+Tab"
+        else:
+            shortcut_combo = "ctrl+Tab"
+
+        proc = await asyncio.create_subprocess_exec(
+            xdotool,
+            "key",
+            "--clearmodifiers",
+            shortcut_combo,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+        return BrowserControlOutput(
+            executed=True,
+            action=params.action.value,
+            browser=target_browser.value,
+            target_url=None,
+            detail=f"Dispatched {shortcut_combo} to {target_browser.value}",
+        )
+
+    async def input_dictate(self, params: InputDictateInput) -> InputDictateOutput:
+        """Type Unicode dictation safely on Linux after terminal/password/privacy checks."""
+        clean_text = sanitize_dictation_text(params.text, max_chars=1000)
+        if not clean_text:
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "Dictation text became empty after control sanitization",
+            )
+        if self._platform_name != "linux":
+            hint_block = (
+                check_dictation_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                raise LinuxToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, hint_block)
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux Unicode dictation requires a Linux host",
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_dictation_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            raise LinuxToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, block_reason)
+
+        wtype_bin = shutil.which("wtype")
+        xdotool_bin = shutil.which("xdotool")
+        if not wtype_bin and not xdotool_bin:
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux dictation requires wtype (Wayland) or xdotool (X11)",
+            )
+        if wtype_bin:
+            proc_type = await asyncio.create_subprocess_exec(
+                wtype_bin,
+                "--",
+                clean_text,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc_type.wait()
+            if params.press_enter:
+                proc_ret = await asyncio.create_subprocess_exec(
+                    wtype_bin,
+                    "-k",
+                    "Return",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc_ret.wait()
+        elif xdotool_bin is not None:
+            proc_type = await asyncio.create_subprocess_exec(
+                xdotool_bin,
+                "type",
+                "--clearmodifiers",
+                "--delay",
+                "2",
+                "--",
+                clean_text,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc_type.wait()
+            if params.press_enter:
+                proc_ret = await asyncio.create_subprocess_exec(
+                    xdotool_bin,
+                    "key",
+                    "--clearmodifiers",
+                    "Return",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc_ret.wait()
+        return InputDictateOutput(
+            typed=True,
+            char_count=len(clean_text),
+            pressed_enter=params.press_enter,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Focused Field", max_chars=200),
+        )
+
+    async def input_shortcut(self, params: InputShortcutInput) -> InputShortcutOutput:
+        """Dispatch universal Linux keyboard shortcut via wtype (Wayland) or xdotool (X11)."""
+        if self._platform_name != "linux":
+            hint_block = (
+                check_shortcut_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    action=params.action,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                code = (
+                    ToolErrorCode.PRIVACY_REDACTED
+                    if "privacy" in hint_block.lower()
+                    else ToolErrorCode.POLICY_TIER_3_BLOCKED
+                )
+                raise LinuxToolError(code, hint_block)
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux OS shortcut injection requires a Linux host",
+            )
+
+        if params.target_app_hint:
+            hint_block = check_shortcut_target_safety(
+                self._privacy_filter,
+                None,
+                None,
+                action=params.action,
+                target_app_hint=params.target_app_hint,
+            )
+            if hint_block is not None:
+                code = (
+                    ToolErrorCode.PRIVACY_REDACTED
+                    if "privacy" in hint_block.lower()
+                    else ToolErrorCode.POLICY_TIER_3_BLOCKED
+                )
+                raise LinuxToolError(code, hint_block)
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_shortcut_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            action=params.action,
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            lowered = block_reason.lower()
+            code = (
+                ToolErrorCode.PRIVACY_REDACTED
+                if ("sensitive window" in lowered or "privacy-protected" in lowered)
+                else ToolErrorCode.POLICY_TIER_3_BLOCKED
+            )
+            raise LinuxToolError(code, block_reason)
+
+        shortcut_map: dict[ShortcutAction, tuple[str, tuple[str, ...], str]] = {
+            ShortcutAction.ALT_TAB: ("Alt+Tab", ("alt",), "Tab"),
+            ShortcutAction.PREV_WINDOW: ("Alt+Shift+Tab", ("alt", "shift"), "Tab"),
+            ShortcutAction.SNAP_LEFT: ("Super+Left", ("super",), "Left"),
+            ShortcutAction.SNAP_RIGHT: ("Super+Right", ("super",), "Right"),
+            ShortcutAction.MAXIMIZE_WINDOW: ("Super+Up", ("super",), "Up"),
+            ShortcutAction.MINIMIZE_WINDOW: ("Super+Down", ("super",), "Down"),
+            ShortcutAction.SHOW_DESKTOP: ("Ctrl+Alt+D", ("ctrl", "alt"), "d"),
+            ShortcutAction.TASK_VIEW: ("Super", (), "Super_L"),
+            ShortcutAction.VIRTUAL_DESKTOP_NEXT: ("Ctrl+Alt+Right", ("ctrl", "alt"), "Right"),
+            ShortcutAction.VIRTUAL_DESKTOP_PREV: ("Ctrl+Alt+Left", ("ctrl", "alt"), "Left"),
+            ShortcutAction.NEW_VIRTUAL_DESKTOP: ("Ctrl+Alt+Down", ("ctrl", "alt"), "Down"),
+            ShortcutAction.COPY: ("Ctrl+C", ("ctrl",), "c"),
+            ShortcutAction.PASTE: ("Ctrl+V", ("ctrl",), "v"),
+            ShortcutAction.CUT: ("Ctrl+X", ("ctrl",), "x"),
+            ShortcutAction.SELECT_ALL: ("Ctrl+A", ("ctrl",), "a"),
+            ShortcutAction.UNDO: ("Ctrl+Z", ("ctrl",), "z"),
+            ShortcutAction.REDO: ("Ctrl+Y", ("ctrl",), "y"),
+            ShortcutAction.FIND: ("Ctrl+F", ("ctrl",), "f"),
+            ShortcutAction.SAVE: ("Ctrl+S", ("ctrl",), "s"),
+            ShortcutAction.ESCAPE: ("Escape", (), "Escape"),
+            ShortcutAction.ENTER: ("Return", (), "Return"),
+            ShortcutAction.DELETE_SELECTION: ("Delete", (), "Delete"),
+            ShortcutAction.PAGE_UP: ("Page_Up", (), "Page_Up"),
+            ShortcutAction.PAGE_DOWN: ("Page_Down", (), "Page_Down"),
+            ShortcutAction.HOME: ("Home", (), "Home"),
+            ShortcutAction.END: ("End", (), "End"),
+            ShortcutAction.BACK: ("Alt+Left", ("alt",), "Left"),
+            ShortcutAction.FORWARD: ("Alt+Right", ("alt",), "Right"),
+            ShortcutAction.ZOOM_IN: ("Ctrl++", ("ctrl",), "plus"),
+            ShortcutAction.ZOOM_OUT: ("Ctrl+-", ("ctrl",), "minus"),
+            ShortcutAction.ZOOM_RESET: ("Ctrl+0", ("ctrl",), "0"),
+        }
+        label, mods, keysym = shortcut_map[params.action]
+        xdotool_bin = shutil.which("xdotool")
+        wtype_bin = shutil.which("wtype")
+
+        if wtype_bin and (not xdotool_bin or bool(os.environ.get("WAYLAND_DISPLAY"))):
+            wtype_mod_map = {"alt": "alt", "ctrl": "ctrl", "shift": "shift", "super": "logo"}
+            wtype_mods = [wtype_mod_map[m] for m in mods if m in wtype_mod_map]
+            cmd_args: list[str] = [wtype_bin]
+            for mod in wtype_mods:
+                cmd_args.extend(["-M", mod])
+            for _ in range(params.repeat):
+                cmd_args.extend(["-k", keysym])
+            for mod in reversed(wtype_mods):
+                cmd_args.extend(["-m", mod])
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+        elif xdotool_bin:
+            if mods and params.repeat > 1:
+                xdotool_mod_keys = {
+                    "alt": "Alt_L",
+                    "ctrl": "Control_L",
+                    "shift": "Shift_L",
+                    "super": "Super_L",
+                }
+                seq_args: list[str] = [xdotool_bin]
+                for mod in mods:
+                    seq_args.extend(["keydown", xdotool_mod_keys[mod]])
+                for _ in range(params.repeat):
+                    seq_args.extend(["key", keysym])
+                for mod in reversed(mods):
+                    seq_args.extend(["keyup", xdotool_mod_keys[mod]])
+                proc = await asyncio.create_subprocess_exec(
+                    *seq_args,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            else:
+                shortcut_combo = "+".join([*mods, keysym]) if mods else keysym
+                proc = await asyncio.create_subprocess_exec(
+                    xdotool_bin,
+                    "key",
+                    "--clearmodifiers",
+                    "--repeat",
+                    str(params.repeat),
+                    shortcut_combo,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            await proc.wait()
+        else:
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux OS shortcut injection requires xdotool (X11) or wtype (Wayland)",
+            )
+
+        return InputShortcutOutput(
+            executed=True,
+            action=params.action.value,
+            shortcut_used=label,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+            repeat_count=params.repeat,
+        )
+
+    async def input_scroll(self, params: InputScrollInput) -> InputScrollOutput:
+        """Dispatch smooth mouse wheel scroll on Linux via xdotool after privacy checks."""
+        if self._platform_name != "linux":
+            hint_block = (
+                check_scroll_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, hint_block)
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux mouse wheel scroll requires a Linux host",
+            )
+
+        if params.target_app_hint:
+            hint_block = check_scroll_target_safety(
+                self._privacy_filter,
+                None,
+                None,
+                target_app_hint=params.target_app_hint,
+            )
+            if hint_block is not None:
+                raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, hint_block)
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_scroll_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, block_reason)
+
+        xdotool_bin = shutil.which("xdotool")
+        if not xdotool_bin:
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux pointer wheel scrolling requires xdotool under X11/XWayland",
+            )
+
+        coords_used: list[int] | None = None
+        if params.coordinates is not None:
+            x, y = int(params.coordinates[0]), int(params.coordinates[1])
+            coords_used = [x, y]
+            move_proc = await asyncio.create_subprocess_exec(
+                xdotool_bin,
+                "mousemove",
+                "--sync",
+                str(x),
+                str(y),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await move_proc.wait()
+
+        button_map = {
+            ScrollDirection.UP: "4",
+            ScrollDirection.DOWN: "5",
+            ScrollDirection.LEFT: "6",
+            ScrollDirection.RIGHT: "7",
+        }
+        proc = await asyncio.create_subprocess_exec(
+            xdotool_bin,
+            "click",
+            "--repeat",
+            str(params.amount),
+            button_map[params.direction],
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+
+        return InputScrollOutput(
+            scrolled=True,
+            direction=params.direction.value,
+            amount=params.amount,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+            coordinates_used=coords_used,
+        )
+
+    async def screen_find_text(self, params: ScreenFindTextInput) -> ScreenFindTextOutput:
+        """Locate visible words on Linux via AT-SPI walk (or tesseract) and optionally click."""
+        has_custom = self._atspi_walker is not None
+        if not has_custom and self._platform_name != "linux":
+            priv_hint = (
+                check_scroll_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if priv_hint is not None:
+                raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, priv_hint)
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux screen text recognition requires a Linux host",
+            )
+
+        if params.target_app_hint:
+            hint_block = check_scroll_target_safety(
+                self._privacy_filter,
+                None,
+                None,
+                target_app_hint=params.target_app_hint,
+            )
+            if hint_block is not None:
+                raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, hint_block)
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        privacy = self._privacy_filter.check_window(proc_name, window_title)
+        if not privacy.allowed:
+            raise LinuxToolError(ToolErrorCode.PRIVACY_REDACTED, privacy.reason)
+
+        nodes = (
+            await asyncio.to_thread(self._atspi_walker, 8, 150, None)
+            if self._atspi_walker is not None
+            else await asyncio.to_thread(self._default_atspi_walk, 8, 150, None)
+        )
+
+        q_clean = " ".join(params.query.strip().split())
+        q_cmp = q_clean if params.match_case else q_clean.lower()
+        raw_hits: list[tuple[int, LinuxUiNodeSnapshot, tuple[int, int, int, int]]] = []
+        for node in nodes:
+            if node.is_password or not node.enabled or len(node.bounds) != 4:
+                continue
+            left, top, right, bottom = node.bounds
+            if right <= left or bottom <= top:
+                continue
+            lbl = " ".join(node.label.strip().split())
+            if not lbl:
+                continue
+            lbl_cmp = lbl if params.match_case else lbl.lower()
+            if q_cmp not in lbl_cmp:
+                continue
+            rank = 0 if lbl_cmp == q_cmp else (1 if lbl_cmp.startswith(q_cmp) else 2)
+            raw_hits.append((rank, node, (left, top, right, bottom)))
+
+        raw_hits.sort(key=lambda item: (item[0], item[2][1], item[2][0]))
+        raw_hits = raw_hits[:10]
+
+        matches = [
+            ScreenTextMatch(
+                matched_text=quarantine_untrusted_text(
+                    "screen:match",
+                    self._privacy_filter.mask_ui_label(n.role, n.label),
+                ),
+                bounds=list(b),
+                center=[(b[0] + b[2]) // 2, (b[1] + b[3]) // 2],
+                source=ScreenTextSource.ACCESSIBILITY_TREE,
+            )
+            for _, n, b in raw_hits
+        ]
+
+        if not raw_hits:
+            if params.click:
+                raise LinuxToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    f"Could not find text '{params.query}' on Linux screen",
+                )
+            return ScreenFindTextOutput(
+                found=False,
+                clicked=False,
+                match_count=0,
+                selected_match=None,
+                matches=[],
+                foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+                window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+            )
+
+        idx = min(params.occurrence - 1, len(raw_hits) - 1)
+        chosen_node = raw_hits[idx][1]
+        chosen_match = matches[idx]
+        did_click = False
+
+        if params.click:
+            for candidate_txt in (params.query, chosen_node.label):
+                if TIER_3_UI_CLICK_RE.search(candidate_txt):
+                    raise LinuxToolError(
+                        ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                        "Blocked Tier-3 financial transfer, crypto signing, or UAC click target",
+                    )
+                if TIER_2_UI_CLICK_RE.search(candidate_txt) and not params.confirmation_nonce:
+                    raise LinuxToolError(
+                        ToolErrorCode.POLICY_TIER_2_REQUIRED,
+                        (
+                            f"Clicking matched screen text '{chosen_node.label[:60]}' "
+                            "requires voice confirmation"
+                        ),
+                        retryable=True,
+                    )
+            clicker = self._coord_clicker or self._default_coord_click
+            cx, cy = chosen_match.center
+            did_click = await asyncio.to_thread(clicker, cx, cy, params.click_type.value)
+            if not did_click:
+                raise LinuxToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    f"Screen click failed at coordinates {chosen_match.center}",
+                )
+
+        return ScreenFindTextOutput(
+            found=True,
+            clicked=did_click,
+            match_count=len(matches),
+            selected_match=chosen_match,
+            matches=matches,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+        )
+
+    async def ui_search(self, params: UiSearchInput) -> UiSearchOutput:
+        """Locate Search input or Find bar in active Linux window and enter search query."""
+        clean_query = sanitize_dictation_text(params.query, max_chars=256)
+        if not clean_query:
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "Search query became empty after control sanitization",
+            )
+        has_custom = self._atspi_walker is not None
+        if not has_custom and self._platform_name != "linux":
+            hint_block = (
+                check_dictation_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                raise LinuxToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, hint_block)
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "Linux in-screen search requires a Linux host",
+            )
+
+        if params.target_app_hint:
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_dictation_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            raise LinuxToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, block_reason)
+
+        strategy = "find_in_page_shortcut"
+        resolved_control: str | None = "Find Bar (Ctrl+F)"
+
+        if params.mode != UiSearchMode.FIND_IN_PAGE:
+            nodes = (
+                await asyncio.to_thread(self._atspi_walker, 8, 150, None)
+                if self._atspi_walker is not None
+                else await asyncio.to_thread(self._default_atspi_walk, 8, 150, None)
+            )
+            search_re = re.compile(r"(?i)\b(?:search|find|filter|lookup)\b")
+            candidates = [
+                n
+                for n in nodes
+                if not n.is_password
+                and n.enabled
+                and len(n.bounds) == 4
+                and n.bounds[2] > n.bounds[0]
+                and (
+                    "text" in n.role.lower()
+                    or "entry" in n.role.lower()
+                    or "search" in n.role.lower()
+                )
+                and search_re.search(n.label)
+            ]
+            if candidates:
+                chosen = candidates[0]
+                cx = (chosen.bounds[0] + chosen.bounds[2]) // 2
+                cy = (chosen.bounds[1] + chosen.bounds[3]) // 2
+                clicker = self._coord_clicker or self._default_coord_click
+                await asyncio.to_thread(clicker, cx, cy, ClickType.SINGLE.value)
+                strategy = "uia_search_input"
+                resolved_control = quarantine_untrusted_text("ui:search", chosen.label)
+            elif params.mode == UiSearchMode.SEARCH_BOX:
+                raise LinuxToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    "No Search input box found in active Linux window",
+                )
+
+        if strategy == "find_in_page_shortcut":
+            await self.input_shortcut(
+                InputShortcutInput(action=ShortcutAction.FIND, repeat=1)
+            )
+        await self.input_dictate(
+            InputDictateInput(text=clean_query, press_enter=params.submit)
+        )
+
+        return UiSearchOutput(
+            searched=True,
+            submitted=params.submit,
+            strategy_used=strategy,
+            resolved_control=resolved_control,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
         )

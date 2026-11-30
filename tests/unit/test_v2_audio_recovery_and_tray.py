@@ -269,3 +269,65 @@ def test_group7_launcher_tray_task_benchmarks_and_hygiene_hardening(
     assert len(gitignore_lines) == len(set(gitignore_lines))
     assert ".geminiignore" in gitignore_lines
 
+    ico_path = tmp_path / "omni_test.ico"
+    tray.export_tray_icon_ico(ico_path)
+    assert ico_path.is_file()
+    assert ico_path.stat().st_size > 100
+
+    env_map = {
+        "GEMINI_API_KEYS": "synthetic_k1",
+        "GOOGLE_API_KEY": "stale",
+        "GOOGLE_GENAI_USE_VERTEXAI": "1",
+    }
+    tray._clear_conflicting_google_env(env_map)
+    assert "GOOGLE_API_KEY" not in env_map
+    assert "GOOGLE_GENAI_USE_VERTEXAI" not in env_map
+
+    opened: list[str] = []
+    stop_ev = tray.threading.Event()
+
+    class _ReadyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch_health(self) -> dict[str, Any] | None:
+            self.calls += 1
+            return None if self.calls == 1 else {"status": "ok"}
+
+    ready_client = _ReadyClient()
+    assert (
+        tray._wait_and_open_console(
+            ready_client,
+            "http://127.0.0.1:8765/",
+            stop_event=stop_ev,
+            browser_opener=opened.append,
+            timeout_s=3.0,
+        )
+        is True
+    )
+    assert opened == ["http://127.0.0.1:8765/"]
+
+    assert "--open-console" in tray_src
+    assert "$InstallStartMenu" in task_text
+    assert "$InstallDesktop" in task_text
+
+    # Ensure windowless pythonw.exe (sys.stdout/stderr is None) logging does not crash structlog
+    try:
+        monkeypatch.setattr(tray.sys, "stdout", None)
+        monkeypatch.setattr(tray.sys, "stderr", None)
+        tray_log = tray._ensure_gui_safe_streams(tmp_path)
+        assert tray_log is not None and tray_log.name == "tray_launcher.log"
+        tray._LOGGER.info("headless_pythonw_unit_check")
+        if tray._GUI_LOG_HANDLER is not None:
+            tray._GUI_LOG_HANDLER.flush()
+            tray._GUI_LOG_HANDLER.close()
+            tray._GUI_LOG_HANDLER = None
+        assert "headless_pythonw_unit_check" in tray_log.read_text(encoding="utf-8")
+    finally:
+        tray.structlog.reset_defaults()
+
+    launcher_cs = (REPO_ROOT / "scripts" / "OmniVoiceLauncher.cs").read_text(encoding="utf-8")
+    assert "LauncherSplashForm" in launcher_cs
+    assert "--port" in launcher_cs
+    assert "/health" in launcher_cs
+

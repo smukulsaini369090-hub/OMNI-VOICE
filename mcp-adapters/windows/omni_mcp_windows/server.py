@@ -1,4 +1,4 @@
-"""Windows native MCP JSON-RPC 2.0 stdio server implementing all 14 SCHEMAS.json tools."""
+"""Windows native MCP JSON-RPC 2.0 stdio server implementing all 20 SCHEMAS.json tools."""
 
 from __future__ import annotations
 
@@ -34,12 +34,17 @@ from shared_contracts.tool_schemas import (
     TOOL_REGISTRY,
     AppFocusInput,
     AppLaunchInput,
+    BrowserControlInput,
     ClipboardManageInput,
     FileSearchInput,
+    InputDictateInput,
+    InputScrollInput,
+    InputShortcutInput,
     NewsBriefingInput,
     NotificationsReadInput,
     NotificationsTriageInput,
     ScreenCaptureSafeInput,
+    ScreenFindTextInput,
     ShellSafeRunInput,
     SystemMediaInput,
     SystemPowerInput,
@@ -47,11 +52,16 @@ from shared_contracts.tool_schemas import (
     ToolSpec,
     UiClickInput,
     UiInspectInput,
+    UiSearchInput,
 )
 from workers.news_briefing import NewsBriefingWorker, SsrfBlockedError
 
+from omni_mcp_windows.browser_control import WindowsBrowserController
+from omni_mcp_windows.dictation import WindowsDictationController
+from omni_mcp_windows.navigation import WindowsNavigationController
 from omni_mcp_windows.notifications import WindowsNotificationObserver
 from omni_mcp_windows.screen_capture import ScreenCaptureService
+from omni_mcp_windows.screen_intelligence import WindowsScreenIntelligenceController
 from omni_mcp_windows.system_control import WindowsSystemController
 from omni_mcp_windows.uia_control import WindowsToolError, WindowsUiaController
 
@@ -100,12 +110,22 @@ class WindowsMcpServer:
         notification_observer: WindowsNotificationObserver | None = None,
         screen_capture_service: ScreenCaptureService | None = None,
         news_worker: NewsBriefingWorker | None = None,
+        browser_controller: WindowsBrowserController | None = None,
+        dictation_controller: WindowsDictationController | None = None,
+        navigation_controller: WindowsNavigationController | None = None,
+        screen_intelligence: WindowsScreenIntelligenceController | None = None,
     ) -> None:
         self._uia = uia_controller or WindowsUiaController()
         self._sys = system_controller or WindowsSystemController()
         self._notifications = notification_observer or WindowsNotificationObserver()
         self._screen = screen_capture_service or ScreenCaptureService()
         self._news = news_worker or NewsBriefingWorker()
+        self._browser = browser_controller or WindowsBrowserController()
+        self._dictation = dictation_controller or WindowsDictationController()
+        self._navigation = navigation_controller or WindowsNavigationController()
+        self._screen_intel = screen_intelligence or WindowsScreenIntelligenceController()
+        if uia_controller is None:
+            self._uia.set_ocr_click_fallback(self._screen_intel.click_unresolved_label_via_ocr)
 
         self._handlers: dict[str, Callable[[Any], Awaitable[BaseModel]]] = {
             "app.launch": self._handle_app_launch,
@@ -122,6 +142,12 @@ class WindowsMcpServer:
             "file.search": self._handle_file_search,
             "screen.capture_safe": self._handle_screen_capture,
             "shell.safe_run": self._handle_shell_safe_run,
+            "browser.control": self._handle_browser_control,
+            "input.dictate": self._handle_input_dictate,
+            "input.shortcut": self._handle_input_shortcut,
+            "input.scroll": self._handle_input_scroll,
+            "screen.find_text": self._handle_screen_find_text,
+            "ui.search": self._handle_ui_search,
         }
         self._mcp_server: Server[Any] = self._build_mcp_server()
 
@@ -171,6 +197,24 @@ class WindowsMcpServer:
     async def _handle_shell_safe_run(self, args: ShellSafeRunInput) -> BaseModel:
         return await self._sys.shell_safe_run(args)
 
+    async def _handle_browser_control(self, args: BrowserControlInput) -> BaseModel:
+        return await self._browser.execute(args)
+
+    async def _handle_input_dictate(self, args: InputDictateInput) -> BaseModel:
+        return await self._dictation.dictate(args)
+
+    async def _handle_input_shortcut(self, args: InputShortcutInput) -> BaseModel:
+        return await self._navigation.input_shortcut(args)
+
+    async def _handle_input_scroll(self, args: InputScrollInput) -> BaseModel:
+        return await self._navigation.input_scroll(args)
+
+    async def _handle_screen_find_text(self, args: ScreenFindTextInput) -> BaseModel:
+        return await self._screen_intel.screen_find_text(args)
+
+    async def _handle_ui_search(self, args: UiSearchInput) -> BaseModel:
+        return await self._screen_intel.ui_search(args)
+
     @property
     def mcp_server(self) -> Server[Any]:
         """Return the underlying mcp.server.lowlevel.Server instance."""
@@ -215,7 +259,7 @@ class WindowsMcpServer:
         )
 
     async def list_tools(self) -> list[dict[str, Any]]:
-        """Return MCP tool descriptors for all 14 canonical OMNI-VOICE tools."""
+        """Return MCP tool descriptors for all 16 canonical OMNI-VOICE tools."""
         result: list[dict[str, Any]] = []
         for spec in TOOL_REGISTRY.values():
             result.append(

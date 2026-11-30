@@ -524,6 +524,7 @@ def create_app(
             "registeredSpokes": [
                 p.value for p in active_orchestrator.mcp_router.registered_platforms()
             ],
+            "toolCount": len(TOOL_REGISTRY),
             "keys": [
                 {
                     "maskedKey": k.masked_key,

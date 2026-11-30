@@ -198,12 +198,14 @@ if (Test-TcpPortListening -TargetHost $BindHost -TargetPort $Port) {
     throw "Port $Port on $BindHost is already in use by another listener."
 }
 
+$probeHost = if ($BindHost -in @("0.0.0.0", "::", "*")) { "127.0.0.1" } else { $BindHost }
 $consoleUrl = if ($useTls) {
     $uvicornArgs += @("--ssl-certfile", $certPath, "--ssl-keyfile", $keyPath)
     "https://${BindHost}:${Port}/"
 } else {
     "http://${BindHost}:${Port}/"
 }
+$healthProbeBaseUrl = if ($useTls) { "https://${probeHost}:${Port}/" } else { "http://${probeHost}:${Port}/" }
 
 function Wait-HubHealthReady {
     param(
@@ -251,8 +253,8 @@ if ($Tray) {
     Write-Host "Starting OMNI-VOICE in Windows System Tray mode ($consoleUrl)..."
     $quotedTrayArgs = Join-QuotedProcessArgs -Values $trayArgs
     $trayProc = Start-Process -FilePath $trayPy -ArgumentList $quotedTrayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -ErrorAction Stop
-    if (-not (Wait-HubHealthReady -TargetUrl $consoleUrl -ChildProcess $trayProc)) {
-        throw "OMNI-VOICE Tray/Hub failed to become healthy at $consoleUrl/health within timeout."
+    if (-not (Wait-HubHealthReady -TargetUrl $healthProbeBaseUrl -ChildProcess $trayProc)) {
+        throw "OMNI-VOICE Tray/Hub failed to become healthy at ${healthProbeBaseUrl}health within timeout."
     }
     exit 0
 }
@@ -261,8 +263,8 @@ if ($Background) {
     Write-Host "Starting OMNI-VOICE Core Hub cleanly in background at $consoleUrl..."
     $quotedUvicornArgs = Join-QuotedProcessArgs -Values $uvicornArgs
     $bgProc = Start-Process -FilePath $venvPython -ArgumentList $quotedUvicornArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -ErrorAction Stop
-    if (-not (Wait-HubHealthReady -TargetUrl $consoleUrl -ChildProcess $bgProc)) {
-        throw "OMNI-VOICE background Core Hub failed /health check at $consoleUrl/health."
+    if (-not (Wait-HubHealthReady -TargetUrl $healthProbeBaseUrl -ChildProcess $bgProc)) {
+        throw "OMNI-VOICE background Core Hub failed /health check at ${healthProbeBaseUrl}health."
     }
     exit 0
 }

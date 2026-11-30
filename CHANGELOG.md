@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to **OMNI-VOICE** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.3.0] - 2026-11-30
+
+### Added
+- **Screen Text OCR & Intelligent Search (20 Universal MCP Tools):**
+  - `screen.find_text`: Deep accessibility tree + on-device built-in WinRT OCR (`win_ocr.py`, `OmniWinOcr.cs`) word/phrase locator with DPI alignment and optional guarded click (`screen_intelligence.py`).
+  - `ui.search`: 4-stage intelligent in-app and webpage search (UIA in-content search input -> Search button -> OCR `"Search"` label -> `Ctrl+F`) with post-focus TOCTOU protection.
+  - **Live Vision & Smart Enter/Send Execution:** Throttled active-window JPEG streaming via `screen.capture_safe` + `stream_vision_jpeg`, Hinglish/English `"Enter daba"` / `"Send kar"` routing, and `privacy_filter` fail-closed protection.
+- **Native Windows GUI Launcher (`OMNI-VOICE.exe`):** Compiled zero-terminal C# Windows Forms launcher (`scripts/OmniVoiceLauncher.cs`, `scripts/build_windows_launcher.ps1`, `assets/omni_voice.ico`) that starts the System Tray + Operator Console without leaving a console window open.
+- **Open-Source Infrastructure & Model Bootstrapper:**
+  - `scripts/setup_models.py` with HTTPS host allowlist validation, `--check`, `--skip-piper`, `--models-dir`, and `--force` flags for fresh-clone ONNX bootstrapping (`silero_vad.onnx`, `openwakeword/`, optional Piper TTS).
+  - Unit tests in `tests/unit/test_setup_models.py`.
+  - GitHub Actions CI workflow (`.github/workflows/ci.yml`) covering `ruff`, `mypy --strict`, `check_zero_stubs.py --strict-dirs`, `pytest` on `windows-latest` and `ubuntu-latest`, plus `gitleaks` secret scanning.
+  - OSS governance & community files: `LICENSE` (MIT), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and `.github/` issue/PR templates.
+- **Cross-Platform Parity & Repo Hygiene:** Updated `SCHEMAS.json`, Windows, macOS, Linux, and Android spokes (`ToolRegistry.kt`, `OmniAccessibilityService.kt`, `ToolParityTest.kt`) to full 20-tool parity; ignored compiled `OMNI-VOICE.exe` in `.gitignore` while keeping launcher source and icon tracked; scrubbed personal user paths from unit test fixtures.
+
+## [2.2.0] - 2026-11-30
+
+### Added
+- **Universal OS Navigation & Window Control (18 Universal MCP Tools):**
+  - `input.shortcut`: OS window snapping, virtual desktops, tab/navigation, and safe editing shortcuts across all 4 OSes (`navigation.py`, `ax_bridge.py`, `input_control.py`, `ToolRegistry.kt`).
+  - `input.scroll`: Smooth directional wheel/pointer scrolling (`up`, `down`, `left`, `right`) on the active window or pane.
+  - Enhanced Focus Guard meeting/fullscreen protection and Operator Console quick actions.
+
+## [2.1.0] - 2026-11-30
+
+### Added
+- **Hands-Free Browser & Unicode Dictation (16 Universal MCP Tools):**
+  - `browser.control` (`omni_mcp_windows/browser_control.py`): Cross-browser (Brave, Chrome, Edge, Firefox) YouTube search & autoplay, playback controls, tab switching, closed-tab recovery, blank private windows, bookmarks, and history.
+  - `input.dictate` (`omni_mcp_windows/dictation.py`): Direct Unicode keyboard typing without overwriting clipboard contents, guarded by Tier-2 confirmation on `pressEnter=true` and Tier-3 hard blocks on shells, terminals, password inputs, and sensitive windows.
+
+## [2.0.0] - 2026-11-29
+
+### Added
+- **Hinglish & English Persona + SQLite Persistent Memory:** Built-in Tier-1 `memory.remember` and `memory.recall` tools (`core_hub/hub_tools.py`), SQLite WAL memory CRUD, and Operator Console memory management panel.
+- **Windows System Tray Daemon (`scripts/tray_app.py`):** Background tray controller with live state icons (`IDLE`, `LISTENING`, `SPEAKING`, `MUTED`, `OFFLINE`), audio profile switching, cloud/offline toggle, and clean shutdown, integrated with `start_omni_voice.ps1 -Tray` and `scripts/install_windows_task.ps1`.
+- **Android QR TLS Pairing (`core_hub/pairing.py`):** 5-minute TTL pairing window, LAN/Tailscale IPv4 discovery, SHA-256 CA fingerprint verification, SVG QR rendering, and `scripts/generate_dev_certs.py` ECDSA P-256 CA/server/mTLS generator.
+- **Resilient Live Reconnection & Audio Recovery:** Automatic WebSocket session resumption handle recovery, ephemeral token rotation, and PortAudio/WASAPI device drop recovery with exponential backoff.
+
+## [1.0.0] - 2026-11-29
+
+### Added
+- **Core Hub & Gemini Live Voice Loop:** FastAPI Core Hub (`core_hub/app.py`, `orchestrator.py`, `live_client.py`) with `gemini-3.8-live` and `gemini-3.8-live-extended-thinking` routing, multi-key pool failover (`key_manager.py`), and `AdaptiveModelRouter`.
+- **Sub-100ms Barge-In Audio Pipeline (`audio-pipeline/`):** `16 kHz` / `20 ms` / `640 B` PCM capture, `24 kHz` lock-free SPSC `RingBufferPCM`, `SileroOnnxVadBackend`, `OpenWakeWordOnnxBackend`, and 7-state `BargeInFsm`.
+- **Offline Fallback Circuit Breaker:** Automatic failover to local `faster-whisper` + `Ollama` + `piper-tts` / Windows SAPI when offline or RTT exceeds `1500 ms`.
+- **3-Tier Security Sandbox (`security-policy/`):** Deterministic `PolicyEngine`, 15-second CSPRNG `NonceManager`, `<untrusted_os_data>` prompt-injection sanitizer, fail-closed `PrivacyFilter`, canonical `path_guard`, and SHA-256 hash-chained `logs/actions.jsonl`.
+- **Universal 4-OS MCP Spokes:** Initial 14 universal MCP tools defined in `SCHEMAS.json` and `shared-contracts/` across Windows (`stdio`), macOS (`stdio`), Linux (`stdio`), and Android (Streamable HTTP `/mcp`).
+- **Dark Operator Console & Verification Suite:** Live `/ws/ui` Operator Console, `scripts/check_zero_stubs.py`, `scripts/benchmark_latency.py`, `scripts/health_check.py`, and adversarial red-team test suite.

@@ -100,7 +100,7 @@ async def _probe_windows_mcp_subprocess() -> dict[str, Any]:
     tools_list = responses[1].get("result", {}).get("tools", [])
     power_resp = responses[2].get("result", {})
     return {
-        "ok": len(tools_list) == 14 and not bool(power_resp.get("isError", False)),
+        "ok": len(tools_list) == 20 and not bool(power_resp.get("isError", False)),
         "server": responses[0].get("result", {}).get("serverInfo", {}).get("name"),
         "toolCount": len(tools_list),
         "protocolVersion": responses[0].get("result", {}).get("protocolVersion"),
@@ -120,7 +120,7 @@ async def _probe_windows_mcp_inprocess() -> dict[str, Any]:
     tools = await server.list_tools()
     power = await server.call_tool("system.power", {"action": "status"})
     return {
-        "ok": len(tools) == 14 and power.ok,
+        "ok": len(tools) == 20 and power.ok,
         "server": "omni-mcp-windows",
         "toolCount": len(tools),
         "mode": "inprocess",

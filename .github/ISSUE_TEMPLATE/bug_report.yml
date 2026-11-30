@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a bug, crash, security issue (non-sensitive), or OS spoke regression in OMNI-VOICE.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! If this is a **security vulnerability**, please do **not** submit a public issue—use Private Vulnerability Reporting under the **Security** tab instead (see `SECURITY.md`).
+  - type: dropdown
+    id: os
+    attributes:
+      label: Host Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Ubuntu / Linux (Wayland)
+        - Ubuntu / Linux (X11)
+        - macOS 14+
+        - Android 14+ Companion Spoke
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Voice Mode
+      options:
+        - Cloud (Gemini Live)
+        - Offline Fallback (Faster-Whisper + Ollama + Piper/SAPI)
+        - Both / Unknown
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `.\start_omni_voice.ps1 -Tray`
+        2. Say "..."
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / Health Check Output
+      description: Paste relevant `uv run python scripts/health_check.py` output. Ensure API keys, Bearer tokens, and personal paths are redacted!
+      render: text

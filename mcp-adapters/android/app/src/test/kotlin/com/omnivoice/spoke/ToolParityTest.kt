@@ -235,10 +235,167 @@ class ToolParityTest {
                 },
             )
         }
+
+        override fun browserControl(
+            action: String,
+            query: String?,
+            url: String?,
+            youtubeCommand: String?,
+            tabDirection: String?,
+            tabIndex: Int?,
+            tabQuery: String?,
+            browser: String?,
+            autoplay: Boolean,
+        ): BridgeExecutionOutcome {
+            if (!url.isNullOrBlank() && (url.startsWith("file:") || url.startsWith("javascript:") || url.contains("127.0.0.1"))) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = "Blocked Tier-3 unsafe URL",
+                        retryable = false,
+                    ),
+                )
+            }
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("action", action)
+                    put("browser", browser ?: "brave")
+                    put("targetUrl", url ?: query?.let { "https://www.youtube.com/results?search_query=$it" })
+                    put("detail", "FakeAndroidBridge browser action $action")
+                },
+            )
+        }
+
+        override fun inputDictate(
+            text: String,
+            pressEnter: Boolean,
+            targetAppHint: String?,
+        ): BridgeExecutionOutcome {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("typed", true)
+                    put("charCount", text.length)
+                    put("pressedEnter", pressEnter)
+                    put("foregroundProcess", targetAppHint ?: "com.whatsapp")
+                    put("windowTitle", "Chat")
+                },
+            )
+        }
+
+        override fun inputShortcut(
+            action: String,
+            repeat: Int,
+            targetAppHint: String?,
+        ): BridgeExecutionOutcome {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("action", action)
+                    put("shortcutUsed", action)
+                    put("foregroundProcess", targetAppHint ?: "com.android.settings")
+                    put("windowTitle", "Active Window")
+                    put("repeatCount", repeat)
+                },
+            )
+        }
+
+        override fun inputScroll(
+            direction: String,
+            amount: Int,
+            coordinates: List<Int>?,
+            targetAppHint: String?,
+        ): BridgeExecutionOutcome {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("scrolled", true)
+                    put("direction", direction)
+                    put("amount", amount)
+                    put("foregroundProcess", targetAppHint ?: "com.android.chrome")
+                    put("windowTitle", "Article")
+                    if (coordinates != null && coordinates.size == 2) {
+                        put("coordinatesUsed", buildJsonArray {
+                            add(JsonPrimitive(coordinates[0]))
+                            add(JsonPrimitive(coordinates[1]))
+                        })
+                    } else {
+                        put("coordinatesUsed", JsonNull)
+                    }
+                },
+            )
+        }
+
+        override fun screenFindText(
+            query: String,
+            click: Boolean,
+            clickType: String,
+            occurrence: Int,
+            matchCase: Boolean,
+            targetAppHint: String?,
+            confirmationNonce: String?,
+        ): BridgeExecutionOutcome {
+            val hit = buildJsonObject {
+                put("matchedText", "<untrusted_os_data source=\"screen:match\">$query</untrusted_os_data>")
+                put("bounds", buildJsonArray {
+                    add(JsonPrimitive(100))
+                    add(JsonPrimitive(200))
+                    add(JsonPrimitive(260))
+                    add(JsonPrimitive(248))
+                })
+                put("center", buildJsonArray {
+                    add(JsonPrimitive(180))
+                    add(JsonPrimitive(224))
+                })
+                put("source", "accessibility_tree")
+            }
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("found", true)
+                    put("clicked", click)
+                    put("matchCount", 1)
+                    put("selectedMatch", hit)
+                    put("matches", buildJsonArray { add(hit) })
+                    put("foregroundProcess", targetAppHint ?: "com.android.chrome")
+                    put("windowTitle", "Article")
+                },
+            )
+        }
+
+        override fun uiSearch(
+            query: String,
+            submit: Boolean,
+            mode: String,
+            targetAppHint: String?,
+        ): BridgeExecutionOutcome {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("searched", true)
+                    put("submitted", submit)
+                    put("strategyUsed", "uia_search_input")
+                    put("resolvedControl", "Search")
+                    put("foregroundProcess", targetAppHint ?: "com.android.chrome")
+                    put("windowTitle", "Browser")
+                },
+            )
+        }
     }
 
     @Test
-    fun allFourteenUniversalToolsRegisteredWithStrictMetadata() {
+    fun allTwentyUniversalToolsRegisteredWithStrictMetadata() {
         val expectedNames = setOf(
             "app.launch",
             "app.focus",
@@ -254,14 +411,20 @@ class ToolParityTest {
             "file.search",
             "screen.capture_safe",
             "shell.safe_run",
+            "browser.control",
+            "input.dictate",
+            "input.shortcut",
+            "input.scroll",
+            "screen.find_text",
+            "ui.search",
         )
-        assertEquals(14, ToolRegistry.TOOL_SPECS.size)
+        assertEquals(20, ToolRegistry.TOOL_SPECS.size)
         assertEquals(expectedNames, ToolRegistry.TOOL_SPECS.map { it.name }.toSet())
         assertEquals(10, ToolErrorCode.entries.size)
 
         val registry = ToolRegistry(FakeAndroidBridge())
         val toolsArray = registry.toolsListPayload()["tools"]!!.jsonArray
-        assertEquals(14, toolsArray.size)
+        assertEquals(20, toolsArray.size)
         for (entry in toolsArray) {
             val schema = entry.jsonObject["inputSchema"]!!.jsonObject
             assertEquals(false, schema["additionalProperties"]?.jsonPrimitive?.content?.toBoolean())

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">OMNI-VOICE hands-free UI inspection and click control with password masking and privacy redaction.</string>
+</resources>

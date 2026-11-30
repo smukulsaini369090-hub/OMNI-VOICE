@@ -4,10 +4,12 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.Bundle
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -209,6 +211,42 @@ class OmniAccessibilityService : AccessibilityService() {
             ?: resolveAppLabel(pkg)
         val flagSecure = activeWindow?.let { isSecureWindowHeuristic(it) } ?: false
         return Triple(pkg, title, flagSecure)
+    }
+
+    fun dictateIntoFocusedNode(text: String, pressEnter: Boolean): Pair<Boolean, String> {
+        val (pkg, title, flagSecure) = currentForegroundMetadata()
+        val priv = PrivacyGuard.checkForeground(pkg, title, flagSecure)
+        if (!priv.allowed) {
+            return Pair(false, "TIER_3:${priv.reason}")
+        }
+        val pkgLow = pkg.lowercase()
+        val titleLow = title.lowercase()
+        if (pkgLow.contains("termux") || pkgLow.contains("androidterm") || pkgLow.contains("terminal") ||
+            titleLow.contains("password") || titleLow.contains("passcode") || titleLow.contains("incognito")
+        ) {
+            return Pair(false, "TIER_3:Blocked dictation in sensitive or terminal app ($pkg)")
+        }
+        val root = rootInActiveWindow ?: return Pair(false, "PERMISSION:No active accessibility window")
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: return Pair(false, "TARGET:No editable input field currently focused")
+        if (focused.isPassword) {
+            return Pair(false, "TIER_3:Blocked dictation inside password input field")
+        }
+        if (!focused.isEditable) {
+            return Pair(false, "TARGET:Focused UI node is not editable")
+        }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val setOk = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (setOk && pressEnter && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return if (setOk) {
+            Pair(true, "$pkg|$title")
+        } else {
+            Pair(false, "TARGET:Accessibility input action was declined by target field")
+        }
     }
 
     fun inspectActiveTree(
@@ -421,6 +459,447 @@ class OmniAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun performUniversalShortcut(action: String, repeat: Int): Pair<Boolean, String> {
+        val (pkg, title, flagSecure) = currentForegroundMetadata()
+        val priv = PrivacyGuard.checkForeground(pkg, title, flagSecure)
+        if (!priv.allowed) {
+            return Pair(false, "PRIVACY:${priv.reason}")
+        }
+
+        val editActions = setOf(
+            "copy",
+            "paste",
+            "cut",
+            "select_all",
+            "undo",
+            "redo",
+            "find",
+            "save",
+            "enter",
+            "delete_selection",
+        )
+        val pkgLow = pkg.lowercase()
+        val titleLow = title.lowercase()
+        if (action in editActions && (
+                pkgLow.contains("termux") ||
+                    pkgLow.contains("androidterm") ||
+                    pkgLow.contains("terminal") ||
+                    titleLow.contains("password") ||
+                    titleLow.contains("passcode") ||
+                    titleLow.contains("incognito")
+                )
+        ) {
+            return Pair(false, "TIER_3:Blocked Tier-3 shortcut '$action' inside restricted app ($pkg)")
+        }
+
+        val count = repeat.coerceIn(1, 5)
+        val root = rootInActiveWindow
+        val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: root?.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        if (action in editActions && focused?.isPassword == true) {
+            return Pair(false, "TIER_3:Blocked Tier-3 shortcut '$action' inside password input field")
+        }
+
+        val outcome: Pair<Boolean, String> = when (action) {
+            "alt_tab", "prev_window", "task_view" -> {
+                var ok = false
+                repeat(count) { ok = performGlobalAction(GLOBAL_ACTION_RECENTS) || ok }
+                ok to "GLOBAL_ACTION_RECENTS"
+            }
+            "show_desktop", "minimize_window" -> {
+                performGlobalAction(GLOBAL_ACTION_HOME) to "GLOBAL_ACTION_HOME"
+            }
+            "snap_left", "snap_right" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN) to "GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN"
+                } else {
+                    return Pair(
+                        false,
+                        "UNSUPPORTED:Split-screen global toggle requires Android 12+ (API 31)",
+                    )
+                }
+            }
+            "escape", "back" -> {
+                var ok = false
+                repeat(count) { ok = performGlobalAction(GLOBAL_ACTION_BACK) || ok }
+                ok to "GLOBAL_ACTION_BACK"
+            }
+            "copy" -> {
+                val target = focused ?: return Pair(false, "TARGET:No focused node available to copy")
+                target.performAction(AccessibilityNodeInfo.ACTION_COPY) to "ACTION_COPY"
+            }
+            "paste" -> {
+                val target = focused ?: return Pair(false, "TARGET:No focused editable node available to paste")
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE) to "ACTION_PASTE"
+            }
+            "cut" -> {
+                val target = focused ?: return Pair(false, "TARGET:No focused node available to cut")
+                target.performAction(AccessibilityNodeInfo.ACTION_CUT) to "ACTION_CUT"
+            }
+            "select_all" -> {
+                val target = focused ?: return Pair(false, "TARGET:No focused node available to select")
+                val len = target.text?.length ?: 0
+                val bundle = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, bundle) to "ACTION_SET_SELECTION"
+            }
+            "enter" -> {
+                val target = focused ?: return Pair(false, "TARGET:No focused input node for Enter action")
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                } else {
+                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                ok to "ACTION_IME_ENTER"
+            }
+            "delete_selection" -> {
+                val target = focused ?: return Pair(false, "TARGET:No focused editable node to delete selection")
+                val clearBundle = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                }
+                val ok = target.performAction(AccessibilityNodeInfo.ACTION_CUT) ||
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearBundle)
+                ok to "ACTION_DELETE_SELECTION"
+            }
+            "page_down" -> {
+                return performViewportScroll("down", 2 * count, null).let { (ok, detail) ->
+                    if (ok) Pair(true, "ACTION_SCROLL_FORWARD|$pkg|$title") else Pair(false, detail)
+                }
+            }
+            "page_up" -> {
+                return performViewportScroll("up", 2 * count, null).let { (ok, detail) ->
+                    if (ok) Pair(true, "ACTION_SCROLL_BACKWARD|$pkg|$title") else Pair(false, detail)
+                }
+            }
+            else -> {
+                return Pair(
+                    false,
+                    "UNSUPPORTED:Android does not expose a native global OS shortcut for '$action'",
+                )
+            }
+        }
+
+        return if (outcome.first) {
+            Pair(true, "${outcome.second}|$pkg|$title")
+        } else {
+            Pair(false, "TARGET:Android Accessibility declined shortcut '${outcome.second}'")
+        }
+    }
+
+    fun performViewportScroll(
+        direction: String,
+        amount: Int,
+        coordinates: List<Int>?,
+    ): Pair<Boolean, String> {
+        val (pkg, title, flagSecure) = currentForegroundMetadata()
+        val priv = PrivacyGuard.checkForeground(pkg, title, flagSecure)
+        if (!priv.allowed) {
+            return Pair(false, "PRIVACY:${priv.reason}")
+        }
+
+        val root = rootInActiveWindow
+        val notches = amount.coerceIn(1, 20)
+        val forward = direction == "down" || direction == "right"
+        val nodeAction = if (forward) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+
+        if (root != null && coordinates == null) {
+            val scrollable = findScrollableNode(root)
+            if (scrollable != null) {
+                val steps = ((notches + 4) / 5).coerceIn(1, 4)
+                var anyOk = false
+                repeat(steps) {
+                    if (scrollable.performAction(nodeAction)) {
+                        anyOk = true
+                    }
+                }
+                if (anyOk) {
+                    return Pair(true, "$pkg|$title")
+                }
+            }
+        }
+
+        val gestureOk = dispatchScrollGesture(direction, notches, coordinates)
+        return if (gestureOk) {
+            Pair(true, "$pkg|$title")
+        } else {
+            Pair(false, "TARGET:No scrollable container or gesture target responded in active window")
+        }
+    }
+
+    private fun findScrollableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_A11Y_TRAVERSAL_NODES) {
+            val current = queue.removeFirst()
+            visited++
+            if (current.isScrollable) {
+                return current
+            }
+            for (i in 0 until current.childCount) {
+                val child = current.getChild(i) ?: continue
+                queue.add(child)
+            }
+        }
+        return null
+    }
+
+    private fun dispatchScrollGesture(
+        direction: String,
+        amount: Int,
+        coordinates: List<Int>?,
+    ): Boolean {
+        val metrics = resources.displayMetrics
+        val cx = (coordinates?.getOrNull(0)?.toFloat() ?: (metrics.widthPixels / 2f))
+            .coerceIn(20f, (metrics.widthPixels - 20).coerceAtLeast(40).toFloat())
+        val cy = (coordinates?.getOrNull(1)?.toFloat() ?: (metrics.heightPixels / 2f))
+            .coerceIn(20f, (metrics.heightPixels - 20).coerceAtLeast(40).toFloat())
+
+        val dist = ((metrics.heightPixels * 0.12f) + (amount * 18f)).coerceIn(140f, metrics.heightPixels * 0.45f)
+        val (endX, endY) = when (direction) {
+            "down" -> cx to (cy - dist).coerceAtLeast(20f)
+            "up" -> cx to (cy + dist).coerceAtMost((metrics.heightPixels - 20).toFloat())
+            "right" -> (cx - dist).coerceAtLeast(20f) to cy
+            else -> (cx + dist).coerceAtMost((metrics.widthPixels - 20).toFloat()) to cy
+        }
+        val path = Path().apply {
+            moveTo(cx, cy)
+            lineTo(endX, endY)
+        }
+        val duration = (180L + (amount * 8L)).coerceIn(180L, 420L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    data class ScreenTextHit(
+        val matchedText: String,
+        val bounds: List<Int>,
+        val center: List<Int>,
+    )
+
+    data class ScreenFindTextResult(
+        val allowed: Boolean,
+        val errorCode: String?,
+        val errorMessage: String?,
+        val pkg: String,
+        val title: String,
+        val hits: List<ScreenTextHit>,
+        val clicked: Boolean,
+    )
+
+    fun findTextOnScreen(
+        query: String,
+        click: Boolean,
+        clickType: String,
+        occurrence: Int,
+        matchCase: Boolean,
+        confirmationNonce: String?,
+    ): ScreenFindTextResult {
+        val (pkg, title, flagSecure) = currentForegroundMetadata()
+        val priv = PrivacyGuard.checkForeground(pkg, title, flagSecure)
+        if (!priv.allowed) {
+            return ScreenFindTextResult(false, "PRIVACY_REDACTED", priv.reason, pkg, title, emptyList(), false)
+        }
+        val root = rootInActiveWindow
+            ?: return ScreenFindTextResult(
+                false,
+                "PERMISSION_REQUIRED",
+                "No active accessibility window",
+                pkg,
+                title,
+                emptyList(),
+                false,
+            )
+
+        val qClean = query.trim()
+        val qCmp = if (matchCase) qClean else qClean.lowercase()
+        val rawMatches = ArrayList<Pair<Int, Pair<ScreenTextHit, AccessibilityNodeInfo>>>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        val rect = Rect()
+
+        while (queue.isNotEmpty() && visited < MAX_A11Y_TRAVERSAL_NODES) {
+            val current = queue.removeFirst()
+            visited++
+            if (!current.isPassword && current.isEnabled) {
+                current.getBoundsInScreen(rect)
+                if (!rect.isEmpty && rect.width() > 0 && rect.height() > 0) {
+                    val hintVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        current.hintText?.toString().orEmpty()
+                    } else {
+                        ""
+                    }
+                    val txt = current.text?.toString()?.takeIf { it.isNotBlank() }
+                        ?: current.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+                        ?: hintVal.takeIf { it.isNotBlank() }
+                        ?: ""
+                    val cleaned = txt.trim()
+                    if (cleaned.isNotEmpty()) {
+                        val cmp = if (matchCase) cleaned else cleaned.lowercase()
+                        if (cmp.contains(qCmp)) {
+                            val rank = when {
+                                cmp == qCmp -> 0
+                                cmp.startsWith(qCmp) -> 1
+                                else -> 2
+                            }
+                            val cx = (rect.left + rect.right) / 2
+                            val cy = (rect.top + rect.bottom) / 2
+                            val hit = ScreenTextHit(
+                                matchedText = cleaned,
+                                bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
+                                center = listOf(cx, cy),
+                            )
+                            rawMatches.add(rank to (hit to current))
+                        }
+                    }
+                }
+            }
+            for (i in 0 until current.childCount) {
+                val child = current.getChild(i) ?: continue
+                queue.add(child)
+            }
+        }
+
+        val sorted = rawMatches
+            .sortedWith(compareBy({ it.first }, { it.second.first.bounds[1] }, { it.second.first.bounds[0] }))
+            .take(10)
+        val hits = sorted.map { it.second.first }
+        if (hits.isEmpty()) {
+            return ScreenFindTextResult(true, null, null, pkg, title, emptyList(), false)
+        }
+
+        var didClick = false
+        if (click) {
+            val targetPair = sorted[(occurrence - 1).coerceIn(0, sorted.lastIndex)].second
+            val hit = targetPair.first
+            val targetNode = targetPair.second
+            if (PrivacyGuard.isTier3ClickLabel(hit.matchedText)) {
+                return ScreenFindTextResult(
+                    false,
+                    "POLICY_TIER_3_BLOCKED",
+                    "Blocked Tier-3 financial/UAC screen text click target '${hit.matchedText}'",
+                    pkg,
+                    title,
+                    hits,
+                    false,
+                )
+            }
+            if (PrivacyGuard.isTier2ClickLabel(hit.matchedText) && confirmationNonce.isNullOrBlank()) {
+                return ScreenFindTextResult(
+                    false,
+                    "POLICY_TIER_2_REQUIRED",
+                    "Clicking matched screen text '${hit.matchedText.take(60)}' requires voice confirmation",
+                    pkg,
+                    title,
+                    hits,
+                    false,
+                )
+            }
+            var clickable: AccessibilityNodeInfo? = targetNode
+            var hops = 0
+            while (clickable != null && !clickable.isClickable && hops < 3) {
+                clickable = clickable.parent
+                hops++
+            }
+            val nodeAction = if (clickType == "right") {
+                AccessibilityNodeInfo.ACTION_LONG_CLICK
+            } else {
+                AccessibilityNodeInfo.ACTION_CLICK
+            }
+            didClick = if (clickable != null && clickable.isClickable) {
+                val ok = clickable.performAction(nodeAction)
+                if (clickType == "double" && ok) {
+                    clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                ok
+            } else {
+                dispatchTapGesture(hit.center[0].toFloat(), hit.center[1].toFloat(), clickType)
+            }
+        }
+        return ScreenFindTextResult(true, null, null, pkg, title, hits, didClick)
+    }
+
+    fun performInAppSearch(query: String, submit: Boolean, mode: String): Pair<Boolean, String> {
+        val (pkg, title, flagSecure) = currentForegroundMetadata()
+        val priv = PrivacyGuard.checkForeground(pkg, title, flagSecure)
+        if (!priv.allowed) {
+            return Pair(false, "PRIVACY:${priv.reason}")
+        }
+        val pkgLow = pkg.lowercase()
+        if (pkgLow.contains("termux") || pkgLow.contains("androidterm") || pkgLow.contains("terminal")) {
+            return Pair(false, "TIER_3:Blocked in-app search inside terminal ($pkg)")
+        }
+        val root = rootInActiveWindow ?: return Pair(false, "PERMISSION:No active accessibility window")
+        val searchRegex = Regex("(?i)\\b(?:search|find|filter|lookup)\\b")
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        var searchInput: AccessibilityNodeInfo? = null
+        var searchButton: AccessibilityNodeInfo? = null
+
+        while (queue.isNotEmpty() && visited < MAX_A11Y_TRAVERSAL_NODES) {
+            val current = queue.removeFirst()
+            visited++
+            val hintVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                current.hintText?.toString().orEmpty()
+            } else {
+                ""
+            }
+            val combinedText = listOfNotNull(
+                current.text?.toString(),
+                current.contentDescription?.toString(),
+                hintVal,
+                current.viewIdResourceName,
+            ).joinToString(" ")
+            if (!current.isPassword && current.isEnabled && searchRegex.containsMatchIn(combinedText)) {
+                if (current.isEditable && searchInput == null) {
+                    searchInput = current
+                    break
+                } else if (current.isClickable && searchButton == null) {
+                    searchButton = current
+                }
+            }
+            for (i in 0 until current.childCount) {
+                val child = current.getChild(i) ?: continue
+                queue.add(child)
+            }
+        }
+
+        if (searchInput == null && searchButton != null && mode != "find_in_page") {
+            searchButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            val updatedRoot = rootInActiveWindow
+            searchInput = updatedRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?.takeIf { !it.isPassword && it.isEditable }
+        }
+
+        val target = searchInput
+            ?: return Pair(false, "TARGET:No editable Search field found in current Android screen")
+        if (target.isPassword) {
+            return Pair(false, "TIER_3:Blocked search typing into password field")
+        }
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query)
+        }
+        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return if (ok) {
+            val strategy = if (searchButton != null) "uia_search_button" else "uia_search_input"
+            Pair(true, "$strategy|$pkg|$title")
+        } else {
+            Pair(false, "TARGET:Android Search field rejected text input")
+        }
+    }
+
     fun captureScreenshotBitmap(onResult: (Bitmap?) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             onResult(null)
@@ -531,7 +1010,11 @@ class OmniAccessibilityService : AccessibilityService() {
             val pm = context.packageManager
             val aliasMap = mapOf(
                 "settings" to "com.android.settings",
+                "brave" to "com.brave.browser",
                 "chrome" to "com.android.chrome",
+                "edge" to "com.microsoft.emmx",
+                "msedge" to "com.microsoft.emmx",
+                "firefox" to "org.mozilla.firefox",
                 "clock" to "com.google.android.deskclock",
                 "calculator" to "com.google.android.calculator",
                 "calendar" to "com.google.android.calendar",
@@ -548,20 +1031,22 @@ class OmniAccessibilityService : AccessibilityService() {
             if (launchIntent != null) {
                 resolvedPackage = directPackage
             } else {
-                val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+                val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0))
                 } else {
                     @Suppress("DEPRECATION")
-                    pm.getInstalledApplications(0)
+                    pm.queryIntentActivities(mainIntent, 0)
                 }
-                for (app in installed) {
-                    val label = pm.getApplicationLabel(app).toString()
+                for (info in resolveInfos) {
+                    val pkgName = info.activityInfo?.packageName ?: continue
+                    val label = info.loadLabel(pm).toString()
                     if (label.equals(appIdentifier, ignoreCase = true) ||
                         label.contains(appIdentifier, ignoreCase = true)
                     ) {
-                        val candidateIntent = pm.getLaunchIntentForPackage(app.packageName)
+                        val candidateIntent = pm.getLaunchIntentForPackage(pkgName)
                         if (candidateIntent != null) {
-                            resolvedPackage = app.packageName
+                            resolvedPackage = pkgName
                             launchIntent = candidateIntent
                             break
                         }

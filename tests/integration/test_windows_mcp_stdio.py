@@ -1,4 +1,4 @@
-"""Integration tests for Windows native MCP stdio server and all 14 SCHEMAS.json tools."""
+"""Integration tests for Windows native MCP stdio server and all 20 SCHEMAS.json tools."""
 
 from __future__ import annotations
 
@@ -301,14 +301,14 @@ def _build_test_server(tmp_path: Path) -> tuple[WindowsMcpServer, dict[str, Any]
     return server, state
 
 
-async def test_windows_mcp_all_14_tools_schema_fidelity_and_security(tmp_path: Path) -> None:
+async def test_windows_mcp_all_20_tools_schema_fidelity_and_security(tmp_path: Path) -> None:
     server, state = _build_test_server(tmp_path)
     raw_schemas = json.loads(SCHEMAS_PATH.read_text(encoding="utf-8"))
     expected_names = {t["name"] for t in raw_schemas["tools"]}
 
     tools = await server.list_tools()
     assert {t["name"] for t in tools} == expected_names
-    assert len(tools) == 14
+    assert len(tools) == 20
 
     async def invoke(name: str, args: dict[str, Any]) -> ToolResultEnvelope:
         env = await server.call_tool(name, args)
@@ -552,7 +552,7 @@ async def test_windows_mcp_jsonrpc_dispatch_and_live_subprocess_stdio(tmp_path: 
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
     )
     assert list_resp is not None
-    assert len(list_resp["result"]["tools"]) == 14
+    assert len(list_resp["result"]["tools"]) == 20
 
     call_resp = await server.handle_jsonrpc_request(
         {
@@ -624,7 +624,7 @@ async def test_windows_mcp_jsonrpc_dispatch_and_live_subprocess_stdio(tmp_path: 
         assert parsed[0]["id"] == 10
         assert parsed[0]["result"]["protocolVersion"] == "2025-03-26"
         assert parsed[1]["id"] == 11
-        assert len(parsed[1]["result"]["tools"]) == 14
+        assert len(parsed[1]["result"]["tools"]) == 20
         assert parsed[2]["id"] == 12
         shell_env = json.loads(parsed[2]["result"]["content"][0]["text"])
         assert shell_env["ok"] is True
@@ -654,7 +654,7 @@ async def test_windows_mcp_official_sdk_stdio_client() -> None:
         init_res = await session.initialize()
         assert init_res.server_info.name == "omni-mcp-windows"
         listed = await session.list_tools()
-        assert len(listed.tools) == 14
+        assert len(listed.tools) == 20
         call_res = await session.call_tool("system.power", {"action": "status"})
         assert call_res.is_error is False
         first = call_res.content[0]

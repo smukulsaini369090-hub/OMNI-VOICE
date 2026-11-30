@@ -81,9 +81,10 @@ _CATEGORY_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "private_browsers",
         re.compile(
-            r"(?i)(?:\b(?:inprivate|incognito|private\s+(?:browsing|tab|window|mode)|"
-            r"tor\s+browser|inkognito)\b|\(private\)|[-–—]\s*private\b|"
-            r"^\s*private\s*[-–—])"
+            r"(?i)(?:\b(?:inprivate|incognito|new\s+private|"
+            r"private\s+(?:browsing|tab|window|mode)|tor\s+browser|inkognito)\b|"
+            r"\(private\)|[-–—]\s*private\b|^\s*private\s*[-–—]|"
+            r"\bprivate\s*[-–—]\s*(?:brave|chrome|edge|firefox|browser)\b)"
         ),
     ),
     (

@@ -197,10 +197,27 @@ class HubSettings(BaseModel):
     auto_connect_live: bool = Field(default=False)
     enable_background_triage: bool = Field(default=False)
     enable_hotkeys: bool = Field(default=False)
+    allow_safe_unlisted_app_launch: bool = Field(default=True)
     audio_profile: AudioProfile = Field(default=AudioProfile.HEADPHONES_FULL_DUPLEX)
     listening_mode: ListeningMode = Field(default=ListeningMode.WAKE_WORD)
     input_device: str | None = Field(default=None)
     output_device: str | None = Field(default=None)
+    default_browser: str = Field(default="brave", min_length=1, max_length=32)
+    youtube_autoplay_top_result: bool = Field(default=True)
+    allow_incognito_launch: bool = Field(default=True)
+    dictation_preserve_clipboard: bool = Field(default=True)
+    dictation_max_chars: int = Field(default=1000, ge=100, le=2000)
+    enable_hinglish_tier2_voice_confirm: bool = Field(default=True)
+
+    @field_validator("default_browser")
+    @classmethod
+    def _validate_default_browser(cls, value: str) -> str:
+        norm = value.strip().lower()
+        if norm not in {"brave", "chrome", "msedge", "firefox"}:
+            raise ValueError(
+                f"Unsupported default_browser {value!r}; expected brave|chrome|msedge|firefox"
+            )
+        return norm
 
     @field_validator("primary_model", "escalation_model")
     @classmethod
@@ -272,6 +289,9 @@ class HubSettings(BaseModel):
         auto_live = _parse_bool_env(os.environ.get("OMNI_AUTO_CONNECT_LIVE"), False)
         bg_triage = _parse_bool_env(os.environ.get("OMNI_ENABLE_BACKGROUND_TRIAGE"), False)
         hotkeys = _parse_bool_env(os.environ.get("OMNI_ENABLE_HOTKEYS"), False)
+        allow_dynamic_launch = _parse_bool_env(
+            os.environ.get("OMNI_ALLOW_DYNAMIC_APP_LAUNCH"), True
+        )
         audio_prof_raw = (
             os.environ.get("OMNI_AUDIO_PROFILE") or AudioProfile.HEADPHONES_FULL_DUPLEX.value
         ).strip()
@@ -280,6 +300,14 @@ class HubSettings(BaseModel):
         ).strip()
         in_dev = (os.environ.get("OMNI_INPUT_DEVICE") or "").strip() or None
         out_dev = (os.environ.get("OMNI_OUTPUT_DEVICE") or "").strip() or None
+        def_browser = _env_or_default("OMNI_DEFAULT_BROWSER", "brave").lower()
+        yt_autoplay = _parse_bool_env(os.environ.get("OMNI_YOUTUBE_AUTOPLAY_TOP_RESULT"), True)
+        incog_launch = _parse_bool_env(os.environ.get("OMNI_ALLOW_INCOGNITO_LAUNCH"), True)
+        preserve_clip = _parse_bool_env(os.environ.get("OMNI_DICTATION_PRESERVE_CLIPBOARD"), True)
+        dict_max = int(_env_or_default("OMNI_DICTATION_MAX_CHARS", "1000"))
+        hinglish_t2 = _parse_bool_env(
+            os.environ.get("OMNI_ENABLE_HINGLISH_TIER2_CONFIRM"), True
+        )
 
         return cls(
             primary_model=primary,
@@ -305,8 +333,15 @@ class HubSettings(BaseModel):
             auto_connect_live=auto_live,
             enable_background_triage=bg_triage,
             enable_hotkeys=hotkeys,
+            allow_safe_unlisted_app_launch=allow_dynamic_launch,
             audio_profile=AudioProfile(audio_prof_raw),
             listening_mode=ListeningMode(listen_mode_raw),
             input_device=in_dev,
             output_device=out_dev,
+            default_browser=def_browser,
+            youtube_autoplay_top_result=yt_autoplay,
+            allow_incognito_launch=incog_launch,
+            dictation_preserve_clipboard=preserve_clip,
+            dictation_max_chars=dict_max,
+            enable_hinglish_tier2_voice_confirm=hinglish_t2,
         )

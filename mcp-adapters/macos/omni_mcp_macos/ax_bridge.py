@@ -6,12 +6,24 @@ import asyncio
 import re
 import shutil
 import sys
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from security_policy import PrivacyFilter, quarantine_untrusted_text
+from security_policy import (
+    TIER_2_UI_CLICK_RE,
+    TIER_3_UI_CLICK_RE,
+    PrivacyFilter,
+    check_dictation_target_safety,
+    check_scroll_target_safety,
+    check_shortcut_target_safety,
+    quarantine_untrusted_text,
+    sanitize_dictation_text,
+    sanitize_plain_text,
+    validate_youtube_url,
+)
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.tool_schemas import (
     AppFocusAction,
@@ -19,13 +31,33 @@ from shared_contracts.tool_schemas import (
     AppFocusOutput,
     AppLaunchInput,
     AppLaunchOutput,
+    BrowserControlAction,
+    BrowserControlInput,
+    BrowserControlOutput,
+    BrowserTarget,
     ClickType,
+    InputDictateInput,
+    InputDictateOutput,
+    InputScrollInput,
+    InputScrollOutput,
+    InputShortcutInput,
+    InputShortcutOutput,
+    ScreenFindTextInput,
+    ScreenFindTextOutput,
+    ScreenTextMatch,
+    ScreenTextSource,
+    ScrollDirection,
+    ShortcutAction,
+    TabSwitchDirection,
     UiClickInput,
     UiClickMethod,
     UiClickOutput,
     UiElementNode,
     UiInspectInput,
     UiInspectOutput,
+    UiSearchInput,
+    UiSearchMode,
+    UiSearchOutput,
 )
 
 _LOGGER = structlog.get_logger(__name__)
@@ -78,6 +110,8 @@ _UNSAVED_STATE_PROCESS_STEMS: frozenset[str] = frozenset(
         "numbers",
         "keynote",
         "safari",
+        "brave",
+        "brave browser",
         "google chrome",
         "chrome",
         "firefox",
@@ -106,6 +140,9 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "vscode": ("Visual Studio Code", "code"),
     "code": ("Visual Studio Code", "code"),
     "chrome": ("Google Chrome",),
+    "brave": ("Brave Browser",),
+    "msedge": ("Microsoft Edge",),
+    "edge": ("Microsoft Edge",),
     "firefox": ("Firefox",),
     "spotify": ("Spotify",),
     "slack": ("Slack",),
@@ -970,4 +1007,671 @@ class MacosAxController:
         raise MacosToolError(
             ToolErrorCode.TARGET_NOT_FOUND,
             "Target accessibility element could not be resolved",
+        )
+
+    async def browser_control(self, params: BrowserControlInput) -> BrowserControlOutput:
+        """Execute validated browser.control actions natively on macOS."""
+        target_browser = params.browser or BrowserTarget.BRAVE
+        if params.url is not None and params.url.strip():
+            if params.action == BrowserControlAction.NEW_PRIVATE_WINDOW:
+                raise MacosToolError(
+                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                    "Blocked Tier-3 non-blank URL target in new_private_window",
+                )
+            try:
+                validate_youtube_url(params.url)
+            except ValueError as exc:
+                raise MacosToolError(
+                    ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                    f"Blocked Tier-3 unsafe browser URL: {exc}",
+                ) from exc
+
+        if params.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY and not (
+            (params.url and params.url.strip()) or (params.query and params.query.strip())
+        ):
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "youtube_search_play requires 'query' or 'url'",
+            )
+        if params.action == BrowserControlAction.YOUTUBE_CONTROL and params.youtube_command is None:
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "youtube_control requires 'youtubeCommand'",
+            )
+        if params.action == BrowserControlAction.SWITCH_TAB and (
+            params.tab_query is None
+            and params.tab_index is None
+            and params.tab_direction is None
+        ):
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "switch_tab requires 'tabQuery', 'tabIndex', or 'tabDirection'",
+            )
+
+        if self._platform_name != "darwin":
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS browser automation requires a darwin host",
+            )
+
+        app_map = {
+            BrowserTarget.BRAVE: "Brave Browser",
+            BrowserTarget.CHROME: "Google Chrome",
+            BrowserTarget.MSEDGE: "Microsoft Edge",
+            BrowserTarget.FIREFOX: "Firefox",
+        }
+        app_name = app_map[target_browser]
+        target_url: str | None = None
+
+        if params.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY:
+            if params.url and params.url.strip():
+                target_url = validate_youtube_url(params.url)
+            else:
+                q_enc = urllib.parse.quote_plus(str(params.query or "").strip())
+                target_url = f"https://www.youtube.com/results?search_query={q_enc}"
+            await asyncio.create_subprocess_exec(
+                "open",
+                "-a",
+                app_name,
+                target_url,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return BrowserControlOutput(
+                executed=True,
+                action=params.action.value,
+                browser=target_browser.value,
+                target_url=target_url,
+                detail=f"Opened YouTube in {app_name}",
+            )
+
+        if params.action == BrowserControlAction.NEW_PRIVATE_WINDOW:
+            flag_map = {
+                BrowserTarget.BRAVE: "--incognito",
+                BrowserTarget.CHROME: "--incognito",
+                BrowserTarget.MSEDGE: "--inprivate",
+                BrowserTarget.FIREFOX: "-private-window",
+            }
+            await asyncio.create_subprocess_exec(
+                "open",
+                "-na",
+                app_name,
+                "--args",
+                flag_map[target_browser],
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return BrowserControlOutput(
+                executed=True,
+                action=params.action.value,
+                browser=target_browser.value,
+                target_url=None,
+                detail=f"Opened blank private window in {app_name}",
+            )
+
+        quartz = _load_darwin_module("Quartz")
+        if quartz is None:
+            raise MacosToolError(
+                ToolErrorCode.PERMISSION_REQUIRED,
+                "macOS Quartz framework is unavailable for hotkey dispatch",
+            )
+        await self._check_accessibility_or_platform(require_custom_driver=False)
+        proc_name, win_title = await asyncio.to_thread(self._foreground_provider)
+        priv = self._privacy_filter.check_partial_metadata(proc_name, win_title)
+        if not priv.allowed:
+            raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, priv.reason)
+
+        _key_map = {
+            "play_pause": (0x28, 0),
+            "fullscreen": (0x03, 0),
+            "theater": (0x11, 0),
+            "mute": (0x2E, 0),
+            "captions": (0x08, 0),
+            "skip_forward": (0x25, 0),
+            "skip_backward": (0x26, 0),
+            "next_video": (0x2D, getattr(quartz, "kCGEventFlagMaskShift", 0)),
+            "prev_video": (0x23, getattr(quartz, "kCGEventFlagMaskShift", 0)),
+        }
+        cmd_mask = getattr(quartz, "kCGEventFlagMaskCommand", 0)
+        shift_mask = getattr(quartz, "kCGEventFlagMaskShift", 0)
+        if params.action == BrowserControlAction.YOUTUBE_CONTROL and params.youtube_command:
+            vkey, flags = _key_map[params.youtube_command.value]
+        elif params.action == BrowserControlAction.REOPEN_CLOSED_TAB:
+            vkey, flags = 0x11, cmd_mask | shift_mask
+        elif params.action == BrowserControlAction.OPEN_BOOKMARKS:
+            vkey, flags = 0x0B, cmd_mask | getattr(quartz, "kCGEventFlagMaskAlternate", 0)
+        elif params.action == BrowserControlAction.OPEN_HISTORY:
+            vkey, flags = 0x22, cmd_mask
+        else:
+            vkey = 0x30
+            flags = getattr(quartz, "kCGEventFlagMaskControl", 0) | (
+                shift_mask if params.tab_direction == TabSwitchDirection.PREV else 0
+            )
+        down = quartz.CGEventCreateKeyboardEvent(None, vkey, True)
+        up = quartz.CGEventCreateKeyboardEvent(None, vkey, False)
+        if flags:
+            quartz.CGEventSetFlags(down, flags)
+            quartz.CGEventSetFlags(up, flags)
+        tap = getattr(quartz, "kCGHIDEventTap", 0)
+        quartz.CGEventPost(tap, down)
+        quartz.CGEventPost(tap, up)
+        return BrowserControlOutput(
+            executed=True,
+            action=params.action.value,
+            browser=target_browser.value,
+            target_url=target_url,
+            detail=f"Dispatched {params.action.value} to {app_name}",
+        )
+
+    async def input_dictate(self, params: InputDictateInput) -> InputDictateOutput:
+        """Type Unicode dictation safely on macOS after terminal/password/privacy checks."""
+        clean_text = sanitize_dictation_text(params.text, max_chars=1000)
+        if not clean_text:
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "Dictation text became empty after control sanitization",
+            )
+        if self._platform_name != "darwin":
+            hint_block = (
+                check_dictation_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                raise MacosToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, hint_block)
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS Unicode dictation requires a darwin host",
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_dictation_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            raise MacosToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, block_reason)
+
+        await self._check_accessibility_or_platform(require_custom_driver=False)
+        quartz = _load_darwin_module("Quartz")
+        if quartz is None:
+            raise MacosToolError(
+                ToolErrorCode.PERMISSION_REQUIRED,
+                "macOS Quartz framework is unavailable for dictation",
+            )
+        tap = getattr(quartz, "kCGHIDEventTap", 0)
+        utf16_units = clean_text.encode("utf-16-le")
+        for idx in range(0, len(utf16_units), 2):
+            code_unit = int.from_bytes(utf16_units[idx : idx + 2], "little")
+            ev_down = quartz.CGEventCreateKeyboardEvent(None, 0, True)
+            quartz.CGEventKeyboardSetUnicodeString(ev_down, 1, chr(code_unit))
+            quartz.CGEventPost(tap, ev_down)
+            ev_up = quartz.CGEventCreateKeyboardEvent(None, 0, False)
+            quartz.CGEventKeyboardSetUnicodeString(ev_up, 1, chr(code_unit))
+            quartz.CGEventPost(tap, ev_up)
+        if params.press_enter:
+            ret_down = quartz.CGEventCreateKeyboardEvent(None, 0x24, True)
+            ret_up = quartz.CGEventCreateKeyboardEvent(None, 0x24, False)
+            quartz.CGEventPost(tap, ret_down)
+            quartz.CGEventPost(tap, ret_up)
+        return InputDictateOutput(
+            typed=True,
+            char_count=len(clean_text),
+            pressed_enter=params.press_enter,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Focused Field", max_chars=200),
+        )
+
+    async def input_shortcut(self, params: InputShortcutInput) -> InputShortcutOutput:
+        """Dispatch universal macOS Quartz keyboard shortcut after Tier-3/privacy safety checks."""
+        if self._platform_name != "darwin":
+            hint_block = (
+                check_shortcut_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    action=params.action,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                code = (
+                    ToolErrorCode.PRIVACY_REDACTED
+                    if "privacy" in hint_block.lower()
+                    else ToolErrorCode.POLICY_TIER_3_BLOCKED
+                )
+                raise MacosToolError(code, hint_block)
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS OS shortcut dispatch requires a darwin host",
+            )
+
+        if params.action == ShortcutAction.NEW_VIRTUAL_DESKTOP:
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS does not expose a global hotkey to add a Space without Mission Control",
+                remediation_hint="Use 'task_view' to open Mission Control on macOS.",
+            )
+
+        if params.target_app_hint:
+            hint_block = check_shortcut_target_safety(
+                self._privacy_filter,
+                None,
+                None,
+                action=params.action,
+                target_app_hint=params.target_app_hint,
+            )
+            if hint_block is not None:
+                code = (
+                    ToolErrorCode.PRIVACY_REDACTED
+                    if "privacy" in hint_block.lower()
+                    else ToolErrorCode.POLICY_TIER_3_BLOCKED
+                )
+                raise MacosToolError(code, hint_block)
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_shortcut_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            action=params.action,
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            lowered = block_reason.lower()
+            code = (
+                ToolErrorCode.PRIVACY_REDACTED
+                if ("sensitive window" in lowered or "privacy-protected" in lowered)
+                else ToolErrorCode.POLICY_TIER_3_BLOCKED
+            )
+            raise MacosToolError(code, block_reason)
+
+        await self._check_accessibility_or_platform(require_custom_driver=False)
+        quartz = _load_darwin_module("Quartz")
+        if quartz is None:
+            raise MacosToolError(
+                ToolErrorCode.PERMISSION_REQUIRED,
+                "macOS Quartz framework is unavailable for shortcut dispatch",
+            )
+
+        cmd_m = getattr(quartz, "kCGEventFlagMaskCommand", 0)
+        alt_m = getattr(quartz, "kCGEventFlagMaskAlternate", 0)
+        ctrl_m = getattr(quartz, "kCGEventFlagMaskControl", 0)
+        shift_m = getattr(quartz, "kCGEventFlagMaskShift", 0)
+
+        shortcut_map: dict[ShortcutAction, tuple[str, int, int]] = {
+            ShortcutAction.ALT_TAB: ("Cmd+Tab", 0x30, cmd_m),
+            ShortcutAction.PREV_WINDOW: ("Cmd+Shift+Tab", 0x30, cmd_m | shift_m),
+            ShortcutAction.SNAP_LEFT: ("Ctrl+Option+Left", 0x7B, ctrl_m | alt_m),
+            ShortcutAction.SNAP_RIGHT: ("Ctrl+Option+Right", 0x7C, ctrl_m | alt_m),
+            ShortcutAction.MAXIMIZE_WINDOW: ("Ctrl+Option+Return", 0x24, ctrl_m | alt_m),
+            ShortcutAction.MINIMIZE_WINDOW: ("Cmd+M", 0x2E, cmd_m),
+            ShortcutAction.SHOW_DESKTOP: ("F11", 0x67, 0),
+            ShortcutAction.TASK_VIEW: ("Ctrl+Up", 0x7E, ctrl_m),
+            ShortcutAction.VIRTUAL_DESKTOP_NEXT: ("Ctrl+Right", 0x7C, ctrl_m),
+            ShortcutAction.VIRTUAL_DESKTOP_PREV: ("Ctrl+Left", 0x7B, ctrl_m),
+            ShortcutAction.COPY: ("Cmd+C", 0x08, cmd_m),
+            ShortcutAction.PASTE: ("Cmd+V", 0x09, cmd_m),
+            ShortcutAction.CUT: ("Cmd+X", 0x07, cmd_m),
+            ShortcutAction.SELECT_ALL: ("Cmd+A", 0x00, cmd_m),
+            ShortcutAction.UNDO: ("Cmd+Z", 0x06, cmd_m),
+            ShortcutAction.REDO: ("Cmd+Shift+Z", 0x06, cmd_m | shift_m),
+            ShortcutAction.FIND: ("Cmd+F", 0x03, cmd_m),
+            ShortcutAction.SAVE: ("Cmd+S", 0x01, cmd_m),
+            ShortcutAction.ESCAPE: ("Escape", 0x35, 0),
+            ShortcutAction.ENTER: ("Return", 0x24, 0),
+            ShortcutAction.DELETE_SELECTION: ("ForwardDelete", 0x75, 0),
+            ShortcutAction.PAGE_UP: ("PageUp", 0x74, 0),
+            ShortcutAction.PAGE_DOWN: ("PageDown", 0x79, 0),
+            ShortcutAction.HOME: ("Home", 0x73, 0),
+            ShortcutAction.END: ("End", 0x77, 0),
+            ShortcutAction.BACK: ("Cmd+[", 0x21, cmd_m),
+            ShortcutAction.FORWARD: ("Cmd+]", 0x1E, cmd_m),
+            ShortcutAction.ZOOM_IN: ("Cmd++", 0x18, cmd_m),
+            ShortcutAction.ZOOM_OUT: ("Cmd+-", 0x1B, cmd_m),
+            ShortcutAction.ZOOM_RESET: ("Cmd+0", 0x1D, cmd_m),
+        }
+        label, vkey, flags = shortcut_map[params.action]
+        tap = getattr(quartz, "kCGHIDEventTap", 0)
+        for _ in range(params.repeat):
+            down = quartz.CGEventCreateKeyboardEvent(None, vkey, True)
+            up = quartz.CGEventCreateKeyboardEvent(None, vkey, False)
+            if flags:
+                quartz.CGEventSetFlags(down, flags)
+                quartz.CGEventSetFlags(up, flags)
+            quartz.CGEventPost(tap, down)
+            quartz.CGEventPost(tap, up)
+
+        return InputShortcutOutput(
+            executed=True,
+            action=params.action.value,
+            shortcut_used=label,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+            repeat_count=params.repeat,
+        )
+
+    async def input_scroll(self, params: InputScrollInput) -> InputScrollOutput:
+        """Scroll smoothly via Quartz CGEventCreateScrollWheelEvent on macOS."""
+        if self._platform_name != "darwin":
+            hint_block = (
+                check_scroll_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, hint_block)
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS Quartz scrolling requires a darwin host",
+            )
+
+        if params.target_app_hint:
+            hint_block = check_scroll_target_safety(
+                self._privacy_filter,
+                None,
+                None,
+                target_app_hint=params.target_app_hint,
+            )
+            if hint_block is not None:
+                raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, hint_block)
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_scroll_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, block_reason)
+
+        await self._check_accessibility_or_platform(require_custom_driver=False)
+        quartz = _load_darwin_module("Quartz")
+        if quartz is None:
+            raise MacosToolError(
+                ToolErrorCode.PERMISSION_REQUIRED,
+                "macOS Quartz framework is unavailable for scroll dispatch",
+            )
+
+        coords_used: list[int] | None = None
+        if params.coordinates is not None:
+            coords_used = [int(params.coordinates[0]), int(params.coordinates[1])]
+            quartz.CGWarpMouseCursorPosition((float(coords_used[0]), float(coords_used[1])))
+
+        line_unit = getattr(quartz, "kCGScrollEventUnitLine", 1)
+        tap = getattr(quartz, "kCGHIDEventTap", 0)
+        dy = 0
+        dx = 0
+        if params.direction == ScrollDirection.UP:
+            dy = params.amount
+        elif params.direction == ScrollDirection.DOWN:
+            dy = -params.amount
+        elif params.direction == ScrollDirection.LEFT:
+            dx = params.amount
+        else:
+            dx = -params.amount
+
+        scroll_ev = quartz.CGEventCreateScrollWheelEvent(None, line_unit, 2, dy, dx)
+        quartz.CGEventPost(tap, scroll_ev)
+
+        return InputScrollOutput(
+            scrolled=True,
+            direction=params.direction.value,
+            amount=params.amount,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+            coordinates_used=coords_used,
+        )
+
+    async def screen_find_text(self, params: ScreenFindTextInput) -> ScreenFindTextOutput:
+        """Locate visible words on macOS via AXUIElement walk and optional Vision click."""
+        has_custom = self._ax_walker is not None
+        if not has_custom and self._platform_name != "darwin":
+            priv_hint = (
+                check_scroll_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if priv_hint is not None:
+                raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, priv_hint)
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS screen text recognition requires a darwin host",
+            )
+
+        if params.target_app_hint:
+            hint_block = check_scroll_target_safety(
+                self._privacy_filter,
+                None,
+                None,
+                target_app_hint=params.target_app_hint,
+            )
+            if hint_block is not None:
+                raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, hint_block)
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        privacy = self._privacy_filter.check_window(proc_name, window_title)
+        if not privacy.allowed:
+            raise MacosToolError(ToolErrorCode.PRIVACY_REDACTED, privacy.reason)
+
+        await self._check_accessibility_or_platform(require_custom_driver=False)
+        nodes = (
+            await asyncio.to_thread(self._ax_walker, 8, 150, None)
+            if self._ax_walker is not None
+            else await asyncio.to_thread(self._default_ax_walk, 8, 150, None)
+        )
+
+        q_clean = " ".join(params.query.strip().split())
+        q_cmp = q_clean if params.match_case else q_clean.lower()
+        raw_hits: list[tuple[int, MacosUiNodeSnapshot, tuple[int, int, int, int]]] = []
+        for node in nodes:
+            if node.is_password or not node.enabled or len(node.bounds) != 4:
+                continue
+            left, top, right, bottom = node.bounds
+            if right <= left or bottom <= top:
+                continue
+            lbl = " ".join(node.label.strip().split())
+            if not lbl:
+                continue
+            lbl_cmp = lbl if params.match_case else lbl.lower()
+            if q_cmp not in lbl_cmp:
+                continue
+            rank = 0 if lbl_cmp == q_cmp else (1 if lbl_cmp.startswith(q_cmp) else 2)
+            raw_hits.append((rank, node, (left, top, right, bottom)))
+
+        raw_hits.sort(key=lambda item: (item[0], item[2][1], item[2][0]))
+        raw_hits = raw_hits[:10]
+
+        matches = [
+            ScreenTextMatch(
+                matched_text=quarantine_untrusted_text(
+                    "screen:match",
+                    self._privacy_filter.mask_ui_label(n.role, n.label),
+                ),
+                bounds=list(b),
+                center=[(b[0] + b[2]) // 2, (b[1] + b[3]) // 2],
+                source=ScreenTextSource.ACCESSIBILITY_TREE,
+            )
+            for _, n, b in raw_hits
+        ]
+
+        if not raw_hits:
+            if params.click:
+                raise MacosToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    f"Could not find text '{params.query}' on macOS screen",
+                )
+            return ScreenFindTextOutput(
+                found=False,
+                clicked=False,
+                match_count=0,
+                selected_match=None,
+                matches=[],
+                foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+                window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+            )
+
+        idx = min(params.occurrence - 1, len(raw_hits) - 1)
+        chosen_node = raw_hits[idx][1]
+        chosen_match = matches[idx]
+        did_click = False
+
+        if params.click:
+            for candidate_txt in (params.query, chosen_node.label):
+                if TIER_3_UI_CLICK_RE.search(candidate_txt):
+                    raise MacosToolError(
+                        ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                        "Blocked Tier-3 financial transfer, crypto signing, or UAC click target",
+                    )
+                if TIER_2_UI_CLICK_RE.search(candidate_txt) and not params.confirmation_nonce:
+                    raise MacosToolError(
+                        ToolErrorCode.POLICY_TIER_2_REQUIRED,
+                        (
+                            f"Clicking matched screen text '{chosen_node.label[:60]}' "
+                            "requires voice confirmation"
+                        ),
+                        retryable=True,
+                    )
+            clicker = self._coord_clicker or self._default_coord_click
+            cx, cy = chosen_match.center
+            did_click = await asyncio.to_thread(clicker, cx, cy, params.click_type.value)
+            if not did_click:
+                raise MacosToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    f"Screen click failed at coordinates {chosen_match.center}",
+                )
+
+        return ScreenFindTextOutput(
+            found=True,
+            clicked=did_click,
+            match_count=len(matches),
+            selected_match=chosen_match,
+            matches=matches,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
+        )
+
+    async def ui_search(self, params: UiSearchInput) -> UiSearchOutput:
+        """Locate Search input or Find bar in active macOS window and enter search query."""
+        clean_query = sanitize_dictation_text(params.query, max_chars=256)
+        if not clean_query:
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                "Search query became empty after control sanitization",
+            )
+        has_custom = self._ax_walker is not None
+        if not has_custom and self._platform_name != "darwin":
+            hint_block = (
+                check_dictation_target_safety(
+                    self._privacy_filter,
+                    None,
+                    None,
+                    target_app_hint=params.target_app_hint,
+                )
+                if params.target_app_hint
+                else None
+            )
+            if hint_block is not None:
+                raise MacosToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, hint_block)
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                "macOS in-screen search requires a darwin host",
+            )
+
+        if params.target_app_hint:
+            await self.app_focus(
+                AppFocusInput(target_query=params.target_app_hint, action=AppFocusAction.FOCUS)
+            )
+
+        proc_name, window_title = await asyncio.to_thread(self._foreground_provider)
+        block_reason = check_dictation_target_safety(
+            self._privacy_filter,
+            proc_name or "",
+            window_title or "",
+            target_app_hint=params.target_app_hint,
+        )
+        if block_reason is not None:
+            raise MacosToolError(ToolErrorCode.POLICY_TIER_3_BLOCKED, block_reason)
+
+        await self._check_accessibility_or_platform(require_custom_driver=False)
+        strategy = "find_in_page_shortcut"
+        resolved_control: str | None = "Find Bar (Cmd+F)"
+
+        if params.mode != UiSearchMode.FIND_IN_PAGE:
+            nodes = (
+                await asyncio.to_thread(self._ax_walker, 8, 150, None)
+                if self._ax_walker is not None
+                else await asyncio.to_thread(self._default_ax_walk, 8, 150, None)
+            )
+            search_re = re.compile(r"(?i)\b(?:search|find|filter|lookup)\b")
+            candidates = [
+                n
+                for n in nodes
+                if not n.is_password
+                and n.enabled
+                and len(n.bounds) == 4
+                and n.bounds[2] > n.bounds[0]
+                and ("search" in n.role.lower() or "textfield" in n.role.lower())
+                and search_re.search(n.label)
+            ]
+            if candidates:
+                chosen = candidates[0]
+                cx = (chosen.bounds[0] + chosen.bounds[2]) // 2
+                cy = (chosen.bounds[1] + chosen.bounds[3]) // 2
+                clicker = self._coord_clicker or self._default_coord_click
+                await asyncio.to_thread(clicker, cx, cy, ClickType.SINGLE.value)
+                strategy = "uia_search_input"
+                resolved_control = quarantine_untrusted_text("ui:search", chosen.label)
+            elif params.mode == UiSearchMode.SEARCH_BOX:
+                raise MacosToolError(
+                    ToolErrorCode.TARGET_NOT_FOUND,
+                    "No Search input box found in active macOS window",
+                )
+
+        if strategy == "find_in_page_shortcut":
+            await self.input_shortcut(
+                InputShortcutInput(action=ShortcutAction.FIND, repeat=1)
+            )
+        await self.input_dictate(
+            InputDictateInput(text=clean_query, press_enter=params.submit)
+        )
+
+        return UiSearchOutput(
+            searched=True,
+            submitted=params.submit,
+            strategy_used=strategy,
+            resolved_control=resolved_control,
+            foreground_process=sanitize_plain_text(proc_name or "unknown", max_chars=128),
+            window_title=sanitize_plain_text(window_title or "Active Window", max_chars=200),
         )

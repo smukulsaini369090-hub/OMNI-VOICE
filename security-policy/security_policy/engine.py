@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import structlog
 from pydantic import ValidationError
@@ -27,7 +29,11 @@ from shared_contracts.tool_schemas import (
     ClipboardAction,
     ClipboardManageInput,
     FileScope,
+    InputDictateInput,
+    InputShortcutInput,
     PowerAction,
+    ScreenFindTextInput,
+    ShortcutAction,
     SystemPowerInput,
     UiClickInput,
 )
@@ -102,11 +108,33 @@ _SHELL_ALLOWED_KEYS: frozenset[str] = frozenset(
 ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
     {
         "notepad",
+        "notepad++",
+        "notepadpp",
+        "wordpad",
         "calculator",
         "calc",
         "paint",
         "mspaint",
+        "snipping",
+        "snippingtool",
+        "snip",
+        "stickynotes",
+        "sticky",
+        "clock",
+        "calendar",
+        "maps",
+        "googlemaps",
+        "weather",
+        "photos",
+        "camera",
+        "settings",
         "explorer",
+        "taskmgr",
+        "taskmanager",
+        "winrar",
+        "7zip",
+        "7z",
+        "7zfm",
         "cmd",
         "powershell",
         "pwsh",
@@ -114,6 +142,20 @@ ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
         "wt",
         "vscode",
         "code",
+        "cursor",
+        "androidstudio",
+        "studio64",
+        "pycharm",
+        "pycharm64",
+        "intellij",
+        "idea64",
+        "sublime",
+        "sublime_text",
+        "atom",
+        "antigravity",
+        "ollama",
+        "brave",
+        "brave-browser",
         "chrome",
         "edge",
         "msedge",
@@ -121,10 +163,120 @@ ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
         "firefox-esr",
         "chromium",
         "google-chrome",
+        "opera",
+        "vivaldi",
         "spotify",
+        "vlc",
+        "mediaplayer",
+        "wmplayer",
+        "wmp",
+        "potplayer",
+        "mpc",
         "slack",
         "teams",
         "ms-teams",
+        "discord",
+        "whatsapp",
+        "telegram",
+        "zoom",
+        "skype",
+        "signal",
+        "outlook",
+        "olk",
+        "word",
+        "winword",
+        "excel",
+        "powerpoint",
+        "powerpnt",
+        "onenote",
+        "libreoffice",
+        "soffice",
+        "obs",
+        "obs64",
+        "blender",
+        "gimp",
+        "figma",
+        "canva",
+        "postman",
+        "dbeaver",
+        "filezilla",
+        "putty",
+        "anydesk",
+        "teamviewer",
+        "steam",
+        "epicgames",
+        "notion",
+        "obsidian",
+        "bitwarden",
+        "youtube",
+        "instagram",
+        "facebook",
+        "twitter",
+        "x",
+        "linkedin",
+        "reddit",
+        "snapchat",
+        "pinterest",
+        "threads",
+        "twitch",
+        "netflix",
+        "primevideo",
+        "hotstar",
+        "jiocinema",
+        "sonyliv",
+        "zee5",
+        "mxplayer",
+        "crunchyroll",
+        "gmail",
+        "meet",
+        "drive",
+        "docs",
+        "sheets",
+        "slides",
+        "github",
+        "gitlab",
+        "stackoverflow",
+        "chatgpt",
+        "openai",
+        "gemini",
+        "claude",
+        "perplexity",
+        "copilot",
+        "grok",
+        "deepseek",
+        "trello",
+        "jira",
+        "clickup",
+        "asana",
+        "linear",
+        "amazon",
+        "flipkart",
+        "myntra",
+        "ajio",
+        "meesho",
+        "nykaa",
+        "zepto",
+        "blinkit",
+        "swiggy",
+        "zomato",
+        "paytm",
+        "gpay",
+        "phonepe",
+        "zerodha",
+        "kite",
+        "groww",
+        "upstox",
+        "makemytrip",
+        "goibibo",
+        "irctc",
+        "coursera",
+        "udemy",
+        "khanacademy",
+        "wikipedia",
+        "cricbuzz",
+        "inshorts",
+        "ndtv",
+        "news",
         "python",
         "textedit",
         "safari",
@@ -151,6 +303,10 @@ UNSAVED_STATE_PROCESS_STEMS: frozenset[str] = frozenset(
         "powerpnt",
         "powerpoint",
         "chrome",
+        "brave",
+        "brave-browser",
+        "opera",
+        "vivaldi",
         "msedge",
         "edge",
         "firefox",
@@ -254,6 +410,335 @@ _DANGEROUS_UNKNOWN_TOOL_RE = re.compile(
     r"(?i)(?:^|\.)(?:exec|eval|raw_shell|shell_exec|bash|powershell|cmd|sudo|registry)$"
 )
 
+_UNSAFE_LAUNCH_SCHEME_RE = re.compile(
+    r"(?i)^\s*(?:file|javascript|data|vbscript|smb|ftp|ms-msdt|search-ms|hcp):"
+)
+_RAW_BINARY_OR_SCRIPT_EXT_RE = re.compile(
+    r"(?i)\.(?:exe|msi|msp|bat|cmd|ps1|psm1|psd1|vbs|vbe|js|jse|wsf|wsh|hta|scr|pif|dll|cpl)$"
+)
+_PUBLIC_DOMAIN_RE = re.compile(
+    r"^(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|ai|in|co|edu|gov|dev|app|me|tv|gg|info|biz|uk|us)"
+    r"(?:/[^\s]*)?$"
+)
+
+ALLOWED_YOUTUBE_HOSTS: frozenset[str] = frozenset(
+    {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+    }
+)
+
+_BROWSER_DANGEROUS_INTERNAL_RE = re.compile(
+    r"(?i)(?:\b(?:chrome|brave|edge|msedge|vivaldi|opera|about)://(?:settings/passwords|"
+    r"password-manager|flags|config|logins|extensions)|"
+    r"(?:chrome|brave|edge|msedge)://settings/(?:security|autofill|clearBrowserData)|"
+    r"(?:^|\s)--(?:disable-web-security|user-data-dir|proxy-server|"
+    r"remote-debugging-port|load-extension|ignore-certificate-errors)\b)"
+)
+
+DICTATION_BLOCKED_PROCESS_STEMS: frozenset[str] = SHELL_INTERPRETER_STEMS | frozenset(
+    {
+        "windowsterminal",
+        "wt",
+        "conhost",
+        "mintty",
+        "alacritty",
+        "wezterm",
+        "wezterm-gui",
+        "hyper",
+        "iterm",
+        "iterm2",
+        "terminal",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "kitty",
+        "terminator",
+        "xterm",
+        "tilix",
+        "wsl",
+        "wslg",
+        "putty",
+        "regedit",
+        "reg",
+        "mmc",
+        "taskmgr",
+        "credentialuibroker",
+        "consent",
+        "lsass",
+        "runas",
+        "sudo",
+        "doas",
+        "pkexec",
+        "gsudo",
+        "bitwarden",
+        "1password",
+        "keepass",
+        "keepassxc",
+        "dashlane",
+        "lastpass",
+        "keeper",
+        "vaultwarden",
+        "roboform",
+        "seahorse",
+        "keychain access",
+    }
+)
+
+_DICTATION_BLOCKED_TITLE_RE = re.compile(
+    r"(?i)\b(?:administrator:|command prompt|windows powershell|pwsh|\bpowershell\b|"
+    r"windows terminal|run\s+dialog|registry editor|task manager|user account control|"
+    r"credential|password\b|passcode|pin entry|seed phrase|private key)\b"
+)
+
+
+def validate_youtube_url(raw_url: str) -> str:
+    """Strictly validate an HTTPS YouTube URL against SSRF, scheme abuse, and redirects."""
+    if not isinstance(raw_url, str):
+        raise ValueError("YouTube URL must be a string")
+    cleaned = raw_url.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 512
+        or any(ch in cleaned for ch in ("\x00", "\r", "\n", "\t", " "))
+    ):
+        raise ValueError("YouTube URL contains invalid control characters or whitespace")
+    if _UNSAFE_LAUNCH_SCHEME_RE.search(cleaned) or _BROWSER_DANGEROUS_INTERNAL_RE.search(cleaned):
+        raise ValueError("Unsafe URL scheme or internal browser credential URI rejected")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        raise ValueError("Only direct HTTPS YouTube URLs without credentials are allowed")
+
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or host not in ALLOWED_YOUTUBE_HOSTS:
+        raise ValueError(f"Host {host!r} is outside the strict YouTube HTTPS allowlist")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("IP literal hosts are forbidden for YouTube URLs")
+
+    if parsed.port not in (None, 443):
+        raise ValueError("Non-standard HTTPS port is forbidden for YouTube URLs")
+    if _SSRF_HOST_RE.search(cleaned):
+        raise ValueError("SSRF loopback/private host reference forbidden")
+    return cleaned
+
+
+SHORTCUT_EDIT_ACTIONS: frozenset[ShortcutAction] = frozenset(
+    {
+        ShortcutAction.COPY,
+        ShortcutAction.PASTE,
+        ShortcutAction.CUT,
+        ShortcutAction.SELECT_ALL,
+        ShortcutAction.UNDO,
+        ShortcutAction.REDO,
+        ShortcutAction.FIND,
+        ShortcutAction.SAVE,
+        ShortcutAction.ENTER,
+        ShortcutAction.DELETE_SELECTION,
+    }
+)
+
+TIER_2_SHORTCUT_ACTIONS: frozenset[ShortcutAction] = frozenset(
+    {
+        ShortcutAction.ENTER,
+        ShortcutAction.DELETE_SELECTION,
+    }
+)
+
+
+def _check_window_privacy_metadata(
+    privacy_filter: PrivacyFilter,
+    foreground_process: str | None,
+    foreground_window_title: str | None,
+    *,
+    target_app_hint: str | None,
+    action_label: str,
+) -> str | None:
+    if target_app_hint and target_app_hint.strip():
+        hint_privacy = privacy_filter.check_partial_metadata(
+            target_app_hint.strip(), target_app_hint.strip()
+        )
+        if not hint_privacy.allowed:
+            return (
+                f"Blocked Tier-3 {action_label} inside privacy-protected target: "
+                f"{hint_privacy.reason}"
+            )
+
+    if foreground_process is not None and foreground_window_title is not None:
+        if not foreground_process.strip() and not foreground_window_title.strip():
+            return (
+                f"Blocked Tier-3 {action_label} because foreground window metadata could not "
+                f"be verified"
+            )
+        privacy = privacy_filter.check_window(foreground_process, foreground_window_title)
+        if not privacy.allowed:
+            return f"Blocked Tier-3 {action_label} inside sensitive window: {privacy.reason}"
+    elif foreground_process or foreground_window_title:
+        privacy = privacy_filter.check_partial_metadata(
+            foreground_process, foreground_window_title
+        )
+        if not privacy.allowed:
+            return f"Blocked Tier-3 {action_label} inside sensitive window: {privacy.reason}"
+
+    return None
+
+
+def _check_terminal_or_password_target(
+    foreground_process: str | None,
+    foreground_window_title: str | None,
+    *,
+    target_app_hint: str | None,
+    focused_node_is_password: bool,
+    focused_node_role: str | None,
+    focused_node_label: str | None,
+    action_label: str,
+) -> str | None:
+    if focused_node_is_password:
+        return f"Blocked Tier-3 {action_label} into focused password/secret input field"
+
+    if focused_node_role or focused_node_label:
+        role_l = (focused_node_role or "").strip().lower()
+        label_l = focused_node_label or ""
+        if "password" in role_l or "securetext" in role_l or _DICTATION_BLOCKED_TITLE_RE.search(
+            label_l
+        ):
+            return f"Blocked Tier-3 {action_label} into sensitive credential UI element"
+
+    if target_app_hint and target_app_hint.strip():
+        hint = target_app_hint.strip()
+        hint_stem = normalize_exec_stem(hint)
+        if hint_stem in DICTATION_BLOCKED_PROCESS_STEMS or _DICTATION_BLOCKED_TITLE_RE.search(hint):
+            return (
+                f"Blocked Tier-3 {action_label} targeting shell, admin, or password app: {hint!r}"
+            )
+
+    if foreground_process:
+        proc_stem = normalize_exec_stem(foreground_process)
+        if proc_stem in DICTATION_BLOCKED_PROCESS_STEMS:
+            return (
+                f"Blocked Tier-3 {action_label} into terminal, shell, or credential process "
+                f"{foreground_process!r}"
+            )
+
+    if foreground_window_title and _DICTATION_BLOCKED_TITLE_RE.search(foreground_window_title):
+        return (
+            f"Blocked Tier-3 {action_label} into sensitive/elevated window "
+            f"{foreground_window_title!r}"
+        )
+
+    return None
+
+
+def check_dictation_target_safety(
+    privacy_filter: PrivacyFilter,
+    foreground_process: str | None,
+    foreground_window_title: str | None,
+    *,
+    target_app_hint: str | None = None,
+    focused_node_is_password: bool = False,
+    focused_node_role: str | None = None,
+    focused_node_label: str | None = None,
+) -> str | None:
+    """Return a Tier-3 block reason if dictation targets a terminal, password, or private view."""
+    privacy_reason = _check_window_privacy_metadata(
+        privacy_filter,
+        foreground_process,
+        foreground_window_title,
+        target_app_hint=target_app_hint,
+        action_label="dictation",
+    )
+    if privacy_reason is not None:
+        return privacy_reason
+
+    return _check_terminal_or_password_target(
+        foreground_process,
+        foreground_window_title,
+        target_app_hint=target_app_hint,
+        focused_node_is_password=focused_node_is_password,
+        focused_node_role=focused_node_role,
+        focused_node_label=focused_node_label,
+        action_label="dictation",
+    )
+
+
+def check_shortcut_target_safety(
+    privacy_filter: PrivacyFilter,
+    foreground_process: str | None,
+    foreground_window_title: str | None,
+    *,
+    action: ShortcutAction | str,
+    target_app_hint: str | None = None,
+    focused_node_is_password: bool = False,
+    focused_node_role: str | None = None,
+    focused_node_label: str | None = None,
+) -> str | None:
+    """Return a Tier-3 block reason if a shortcut targets a sensitive or restricted window."""
+    privacy_reason = _check_window_privacy_metadata(
+        privacy_filter,
+        foreground_process,
+        foreground_window_title,
+        target_app_hint=target_app_hint,
+        action_label="shortcut",
+    )
+    if privacy_reason is not None:
+        return privacy_reason
+
+    resolved_action = (
+        action
+        if isinstance(action, ShortcutAction)
+        else ShortcutAction(str(action).strip().lower())
+    )
+    if resolved_action in SHORTCUT_EDIT_ACTIONS:
+        return _check_terminal_or_password_target(
+            foreground_process,
+            foreground_window_title,
+            target_app_hint=target_app_hint,
+            focused_node_is_password=focused_node_is_password,
+            focused_node_role=focused_node_role,
+            focused_node_label=focused_node_label,
+            action_label="shortcut",
+        )
+    return None
+
+
+def check_scroll_target_safety(
+    privacy_filter: PrivacyFilter,
+    foreground_process: str | None,
+    foreground_window_title: str | None,
+    *,
+    target_app_hint: str | None = None,
+) -> str | None:
+    """Return a Tier-3 privacy block reason if scrolling targets a protected window."""
+    return _check_window_privacy_metadata(
+        privacy_filter,
+        foreground_process,
+        foreground_window_title,
+        target_app_hint=target_app_hint,
+        action_label="scroll",
+    )
+
+
+def _is_safe_dynamic_app_identifier(identifier: str, stem: str) -> bool:
+    """Return True for safe app/site names rather than raw binaries, paths, or shells."""
+    if not stem or stem in SHELL_INTERPRETER_STEMS or stem in _BLOCKED_LAUNCH_TARGETS:
+        return False
+    cleaned = identifier.strip().strip("\"'")
+    if _UNSAFE_LAUNCH_SCHEME_RE.search(cleaned) or _SSRF_HOST_RE.search(cleaned):
+        return False
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://")) or _PUBLIC_DOMAIN_RE.match(cleaned):
+        return True
+    if "\\" in cleaned or "/" in cleaned or ":" in cleaned:
+        return False
+    return not _RAW_BINARY_OR_SCRIPT_EXT_RE.search(lowered)
+
 
 def _iter_strings(value: Any) -> list[str]:
     strings: list[str] = []
@@ -289,10 +774,12 @@ _normalize_exec_stem = normalize_exec_stem
 
 def target_may_have_unsaved_state(target_query: str) -> bool:
     """Return True if app.focus target query likely refers to an app with unsaved work."""
+    lowered = target_query.strip().lower()
+    if re.search(r"(?:^|\s)tabs?$", lowered):
+        return False
     norm = normalize_exec_stem(target_query)
     if norm in UNSAVED_STATE_PROCESS_STEMS:
         return True
-    lowered = target_query.strip().lower()
     return any(stem in lowered for stem in UNSAVED_STATE_PROCESS_STEMS if len(stem) >= 4)
 
 
@@ -306,11 +793,13 @@ class PolicyEngine:
         privacy_filter: PrivacyFilter | None = None,
         path_guard: PathGuard | None = None,
         audit_logger: HashChainedAuditLogger | None = None,
+        allow_safe_unlisted_app_launch: bool = False,
     ) -> None:
         self._nonce_manager = nonce_manager or NonceManager()
         self._privacy_filter = privacy_filter or PrivacyFilter()
         self._path_guard = path_guard or PathGuard()
         self._audit_logger = audit_logger
+        self._allow_safe_unlisted_app_launch = allow_safe_unlisted_app_launch
 
     @property
     def nonce_manager(self) -> NonceManager:
@@ -389,8 +878,11 @@ class PolicyEngine:
                     or ".." in raw_ident
                     or raw_ident.startswith(("\\\\", "//"))
                     or _SHELL_METACHAR_RE.search(raw_ident)
+                    or _UNSAFE_LAUNCH_SCHEME_RE.search(raw_ident)
+                    or _SSRF_HOST_RE.search(raw_ident)
+                    or _SCRIPT_EXT_RE.search(raw_ident.strip())
                 ):
-                    return "Blocked Tier-3 unsafe appIdentifier path or shell metacharacters"
+                    return "Blocked Tier-3 unsafe appIdentifier path, URI, or shell metacharacters"
                 if stem in _BLOCKED_LAUNCH_TARGETS:
                     return f"Blocked Tier-3 elevated or credential application: {raw_ident!r}"
             raw_launch_args = args.get("launchArgs", args.get("launch_args"))
@@ -468,6 +960,104 @@ class PolicyEngine:
         ):
             return "Blocked Tier-3 clipboard exfiltration target"
 
+        elif tool_name == "browser.control":
+            raw_action = _extract_optional_str(args.get("action")) or ""
+            raw_url = _extract_optional_str(args.get("url"))
+            if raw_url is not None and raw_url.strip():
+                if raw_action == "new_private_window":
+                    return "Blocked Tier-3 non-blank URL target in new_private_window"
+                try:
+                    validate_youtube_url(raw_url)
+                except ValueError as exc:
+                    return f"Blocked Tier-3 unsafe browser URL: {exc}"
+            for field_key in ("query", "tabQuery", "tab_query", "browser"):
+                val = _extract_optional_str(args.get(field_key))
+                if val is None:
+                    continue
+                if (
+                    any(ch in val for ch in ("\x00", "\r", "\n"))
+                    or "$(" in val
+                    or _UNSAFE_LAUNCH_SCHEME_RE.search(val)
+                    or _SSRF_HOST_RE.search(val)
+                    or _BROWSER_DANGEROUS_INTERNAL_RE.search(val)
+                ):
+                    return (
+                        f"Blocked Tier-3 unsafe scheme, SSRF host, or flag injection in "
+                        f"browser.control.{field_key}"
+                    )
+
+        elif tool_name == "input.dictate":
+            raw_hint = _extract_optional_str(args.get("targetAppHint", args.get("target_app_hint")))
+            block_reason = check_dictation_target_safety(
+                self._privacy_filter,
+                request.foreground_process,
+                request.foreground_window_title,
+                target_app_hint=raw_hint,
+            )
+            if block_reason is not None:
+                return block_reason
+
+        elif tool_name == "input.shortcut":
+            raw_action = _extract_optional_str(args.get("action"))
+            raw_hint = _extract_optional_str(args.get("targetAppHint", args.get("target_app_hint")))
+            if raw_action is not None:
+                try:
+                    shortcut_action = ShortcutAction(raw_action.strip().lower())
+                except ValueError:
+                    return None
+                block_reason = check_shortcut_target_safety(
+                    self._privacy_filter,
+                    request.foreground_process,
+                    request.foreground_window_title,
+                    action=shortcut_action,
+                    target_app_hint=raw_hint,
+                )
+                if block_reason is not None:
+                    return block_reason
+
+        elif tool_name == "input.scroll":
+            raw_hint = _extract_optional_str(args.get("targetAppHint", args.get("target_app_hint")))
+            block_reason = check_scroll_target_safety(
+                self._privacy_filter,
+                request.foreground_process,
+                request.foreground_window_title,
+                target_app_hint=raw_hint,
+            )
+            if block_reason is not None:
+                return block_reason
+
+        elif tool_name == "screen.find_text":
+            raw_hint = _extract_optional_str(args.get("targetAppHint", args.get("target_app_hint")))
+            block_reason = check_scroll_target_safety(
+                self._privacy_filter,
+                request.foreground_process,
+                request.foreground_window_title,
+                target_app_hint=raw_hint,
+            )
+            if block_reason is not None:
+                return block_reason
+            if bool(args.get("click", False)):
+                for label_candidate in (
+                    request.resolved_target_label,
+                    _extract_optional_str(args.get("query")),
+                ):
+                    if label_candidate and _TIER_3_UI_CLICK_RE.search(label_candidate):
+                        return (
+                            "Blocked Tier-3 financial transfer, crypto signing, or UAC click "
+                            "target"
+                        )
+
+        elif tool_name == "ui.search":
+            raw_hint = _extract_optional_str(args.get("targetAppHint", args.get("target_app_hint")))
+            block_reason = check_dictation_target_safety(
+                self._privacy_filter,
+                request.foreground_process,
+                request.foreground_window_title,
+                target_app_hint=raw_hint,
+            )
+            if block_reason is not None:
+                return block_reason
+
         if tool_name not in TOOL_REGISTRY and _DANGEROUS_UNKNOWN_TOOL_RE.search(tool_name):
             return f"Blocked Tier-3 forbidden execution tool: {tool_name!r}"
 
@@ -491,6 +1081,14 @@ class PolicyEngine:
                 if request.platform != OsPlatform.ANDROID
                 else bool(request.target_app_allowlisted)
             )
+            if (
+                not is_allowlisted
+                and self._allow_safe_unlisted_app_launch
+                and request.platform != OsPlatform.ANDROID
+                and not parsed_input.launch_args
+                and _is_safe_dynamic_app_identifier(parsed_input.app_identifier, stem)
+            ):
+                is_allowlisted = True
             if explicitly_flagged or not is_allowlisted:
                 return True, f"Launch non-allowlisted app '{parsed_input.app_identifier}'?"
             return False, ""
@@ -530,6 +1128,29 @@ class PolicyEngine:
         if tool_name == "clipboard.manage" and isinstance(parsed_input, ClipboardManageInput):
             if parsed_input.action in {ClipboardAction.WRITE, ClipboardAction.CLEAR}:
                 return True, f"Modify clipboard ({parsed_input.action.value})?"
+            return False, ""
+
+        if tool_name == "input.dictate" and isinstance(parsed_input, InputDictateInput):
+            has_newline = "\n" in parsed_input.text or "\r" in parsed_input.text
+            if parsed_input.press_enter or has_newline:
+                preview = parsed_input.text.strip().replace("\r", " ").replace("\n", " ")[:60]
+                return True, f"Type dictation and press Enter/Send ('{preview}')?"
+            return False, ""
+
+        if tool_name == "input.shortcut" and isinstance(parsed_input, InputShortcutInput):
+            if parsed_input.action == ShortcutAction.ENTER:
+                suffix = f" ({parsed_input.repeat}x)" if parsed_input.repeat > 1 else ""
+                return True, f"Press Enter/Return key in the active window{suffix}?"
+            if parsed_input.action == ShortcutAction.DELETE_SELECTION:
+                suffix = f" ({parsed_input.repeat}x)" if parsed_input.repeat > 1 else ""
+                return True, f"Delete currently selected item or text{suffix}?"
+            return False, ""
+
+        if tool_name == "screen.find_text" and isinstance(parsed_input, ScreenFindTextInput):
+            if parsed_input.click:
+                target_text = (request.resolved_target_label or parsed_input.query or "").strip()
+                if target_text and _TIER_2_UI_CLICK_RE.search(target_text):
+                    return True, f"Click matched screen text '{target_text[:60]}'?"
             return False, ""
 
         return False, ""

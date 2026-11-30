@@ -1,0 +1,43 @@
+name: Feature Request
+description: Propose a new capability, OS spoke enhancement, or voice workflow for OMNI-VOICE.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & Proposed Feature
+      description: What problem does this solve, and how should OMNI-VOICE handle it?
+    validations:
+      required: true
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Target Platform(s)
+      multiple: true
+      options:
+        - Core Hub (Python / FastAPI)
+        - Audio Pipeline
+        - Windows Spoke
+        - Android Spoke
+        - macOS Spoke
+        - Linux Spoke
+        - Operator Console UI
+    validations:
+      required: true
+  - type: dropdown
+    id: security_tier
+    attributes:
+      label: Expected Security Tier
+      description: Every tool invocation passes through the 3-tier sandbox (`SECURITY_MATRIX.md`).
+      options:
+        - Tier 1 (Auto-Execute — read-only or benign reversible action)
+        - Tier 2 (Cryptographic Voice Nonce — 15s TTL user speech confirmation)
+        - Tier 3 (Out-of-scope / Should remain blocked)
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives & Constraints
+      description: Any latency (<800ms), privacy filter, or cross-platform parity considerations.

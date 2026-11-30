@@ -208,7 +208,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       min-width: 0;
     }
     .input { font-family: var(--font-mono); font-size: 12px; flex: 1 1 220px; }
-    .select:focus, .input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .select:focus-visible, .input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
     @media (pointer: coarse), (max-width: 900px) {
       .nav-item, .btn, .btn-sm, .select, .input, a.btn {
         min-height: 44px;
@@ -446,6 +452,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       color: var(--text-secondary);
     }
     .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .demo-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .kv-list { display: flex; flex-direction: column; gap: 10px; }
     .kv-row {
       display: flex;
@@ -554,7 +561,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <path d="M5 15V9M10 19V5M15 17V7M20 14v-4"/>
         </svg>
         <span class="brand-name">OMNI-VOICE</span>
-        <span class="brand-version">v2.0.0</span>
+        <span class="brand-version">v2.1.0</span>
       </div>
       <div>
         <div class="nav-group-label">Workspace</div>
@@ -586,6 +593,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="sidebar-footer">
         <div>MCP Protocol <span class="mono" id="sb-proto">-</span></div>
         <div>Host Spoke <span class="mono" id="sb-spoke">-</span></div>
+        <div>MCP Tools <span class="mono" id="sb-tools">20</span></div>
         <div>Hotkeys <span class="mono">Ctrl+Shift+M / Space</span></div>
       </div>
     </aside>
@@ -667,9 +675,19 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="form-row">
           <input class="input" id="quick-command-input" type="text"
                  aria-label="Quick text command"
-                 placeholder='Try "set volume to 35%", "open notepad", or "what is my battery status?"'
+                 placeholder='Try "YouTube pe Lo-Fi songs chala", "set volume to 35%", or "type Namaste in Notepad"'
                  autocomplete="off">
           <button class="btn btn-primary" id="quick-command-btn" type="button">Send Command</button>
+        </div>
+        <div class="demo-chips" aria-label="Quick command demos">
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="YouTube pe lofi beats chala">YouTube Lo-Fi</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Reopen closed tab in Brave">Reopen Tab</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Open a new private Brave window">Private Window</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Type Hello team and press Enter">Dictate &amp; Send</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Scroll down kar">Scroll Down</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Left side snap kar">Snap Left</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Screen pe Downloads likha hai click kar">Find &amp; Click Word</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Is screen pe search box me Settings search kar">Search Screen</button>
         </div>
       </section>
 
@@ -1243,6 +1261,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         document.getElementById("sb-proto").textContent = String(data.mcpProtocolVersion || "2025-03-26");
         const spokes = Array.isArray(data.registeredSpokes) ? data.registeredSpokes : [];
         document.getElementById("sb-spoke").textContent = spokes.length ? spokes.join(", ") : "none";
+        if (data.toolCount !== undefined) {
+          document.getElementById("sb-tools").textContent = String(data.toolCount);
+        }
 
         document.getElementById("val-model").textContent = String(data.activeModel || data.primaryModel || "-");
         document.getElementById("meta-model").textContent = "Primary: " + String(data.primaryModel || "-");
@@ -1572,6 +1593,16 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("quick-command-btn").addEventListener("click", submitQuickCommand);
       document.getElementById("quick-command-input").addEventListener("keydown", (e) => {
         if (e.key === "Enter") submitQuickCommand();
+      });
+      document.querySelectorAll(".demo-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const cmd = chip.getAttribute("data-quick-cmd") || "";
+          const input = document.getElementById("quick-command-input");
+          if (input && cmd) {
+            input.value = cmd;
+            submitQuickCommand();
+          }
+        });
       });
 
       document.getElementById("export-transcript-btn").addEventListener("click", () => {

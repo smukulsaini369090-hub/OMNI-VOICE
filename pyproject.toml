@@ -1,8 +1,20 @@
 [project]
 name = "omni-voice"
-version = "0.1.0"
-description = "OMNI-VOICE cross-platform low-latency hands-free voice OS controller"
+version = "2.3.0"
+description = "Sub-800ms cross-platform hands-free voice OS controller powered by Gemini Live, MCP 2025-03-26 spokes, and a 3-tier security sandbox"
 readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Mukul Saini" }]
+keywords = [
+    "voice-assistant",
+    "gemini-live",
+    "mcp",
+    "model-context-protocol",
+    "os-automation",
+    "fastapi",
+    "windows",
+    "android",
+]
 requires-python = ">=3.11"
 dependencies = [
     "aiosqlite>=0.20.0",
@@ -52,6 +64,13 @@ macos = [
 linux = [
     "dbus-next>=0.2.3; sys_platform == 'linux'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/smukulsaini369090-hub/OMNI-VOICE"
+Repository = "https://github.com/smukulsaini369090-hub/OMNI-VOICE"
+Documentation = "https://github.com/smukulsaini369090-hub/OMNI-VOICE/blob/main/ARCHITECTURE.md"
+Issues = "https://github.com/smukulsaini369090-hub/OMNI-VOICE/issues"
+Changelog = "https://github.com/smukulsaini369090-hub/OMNI-VOICE/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

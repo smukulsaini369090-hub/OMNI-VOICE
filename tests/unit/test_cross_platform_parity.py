@@ -636,7 +636,7 @@ async def test_four_platform_100_percent_contract_parity_against_schemas_json() 
     canonical = json.loads(SCHEMAS_PATH.read_text(encoding="utf-8"))
     canonical_tools: dict[str, dict[str, Any]] = {t["name"]: t for t in canonical["tools"]}
     assert set(TOOL_REGISTRY.keys()) == set(canonical_tools.keys())
-    assert len(canonical_tools) == 14
+    assert len(canonical_tools) == 20
 
     win_tools = {t["name"]: t for t in await WindowsMcpServer().list_tools()}
     mac_tools = {t["name"]: t for t in await MacosMcpServer().list_tools()}
@@ -1123,7 +1123,7 @@ async def test_macos_and_linux_stdio_jsonrpc_and_official_sdk_client(
         parsed = [json.loads(line) for line in lines]
         assert parsed[0]["result"]["protocolVersion"] == "2025-03-26"
         assert parsed[0]["result"]["serverInfo"]["name"] == server_name
-        assert len(parsed[1]["result"]["tools"]) == 14
+        assert len(parsed[1]["result"]["tools"]) == 20
         shell_env = json.loads(parsed[2]["result"]["content"][0]["text"])
         assert shell_env["ok"] is True
         assert shell_env["platform"] == expected_platform
@@ -1150,7 +1150,7 @@ async def test_macos_and_linux_stdio_jsonrpc_and_official_sdk_client(
         init_res = await session.initialize()
         assert init_res.server_info.name == server_name
         listed = await session.list_tools()
-        assert len(listed.tools) == 14
+        assert len(listed.tools) == 20
         call_res = await session.call_tool("system.power", {"action": "status"})
         assert call_res.is_error is False
         first = call_res.content[0]

@@ -661,6 +661,330 @@
           "truncated": { "type": "boolean" }
         }
       }
+    },
+    {
+      "name": "browser.control",
+      "description": "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: YouTube search & direct play, player controls, tab switching, closed tab recovery, private windows, bookmarks, and history.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_3 HARD-BLOCKED for non-HTTPS URLs, file://, javascript:, data:, private/SSRF hosts, or browser password/credential internals; private window launches blank only.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 5000,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "youtube_search_play",
+              "youtube_control",
+              "reopen_closed_tab",
+              "switch_tab",
+              "new_private_window",
+              "open_bookmarks",
+              "open_history"
+            ]
+          },
+          "query": { "type": ["string", "null"], "minLength": 1, "maxLength": 256, "default": null },
+          "url": { "type": ["string", "null"], "minLength": 1, "maxLength": 512, "default": null },
+          "youtubeCommand": {
+            "type": ["string", "null"],
+            "enum": [
+              "play_pause",
+              "fullscreen",
+              "theater",
+              "mute",
+              "captions",
+              "skip_forward",
+              "skip_backward",
+              "next_video",
+              "prev_video",
+              null
+            ],
+            "default": null
+          },
+          "tabDirection": {
+            "type": ["string", "null"],
+            "enum": ["next", "prev", null],
+            "default": null
+          },
+          "tabIndex": { "type": ["integer", "null"], "minimum": 1, "maximum": 9, "default": null },
+          "tabQuery": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "default": null },
+          "browser": {
+            "type": ["string", "null"],
+            "enum": ["brave", "chrome", "msedge", "firefox", null],
+            "default": null
+          },
+          "autoplay": { "type": "boolean", "default": true },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["executed", "action", "browser", "targetUrl", "detail"],
+        "properties": {
+          "executed": { "type": "boolean" },
+          "action": { "type": "string" },
+          "browser": { "type": "string" },
+          "targetUrl": { "type": ["string", "null"] },
+          "detail": { "type": ["string", "null"] }
+        }
+      }
+    },
+    {
+      "name": "input.dictate",
+      "description": "Type spoken text directly into the focused non-sensitive field via Unicode keyboard input without modifying the clipboard.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_2 mandatory 15s confirmation when pressEnter=true (or newline submit); TIER_3 HARD-BLOCKED on terminals, shells, password inputs, incognito windows, and banking/credential windows.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 4000,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "pressEnter": { "type": "boolean", "default": false },
+          "targetAppHint": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["typed", "charCount", "pressedEnter", "foregroundProcess", "windowTitle"],
+        "properties": {
+          "typed": { "type": "boolean" },
+          "charCount": { "type": "integer", "minimum": 0, "maximum": 1000 },
+          "pressedEnter": { "type": "boolean" },
+          "foregroundProcess": { "type": "string" },
+          "windowTitle": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "input.shortcut",
+      "description": "Execute safe universal OS window, virtual desktop, navigation, or editing keyboard shortcuts (Alt+Tab, snap left/right, virtual desktops, copy/paste/undo/save, page/zoom/back/escape) across the active workspace.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_2 mandatory 15s confirmation when action is 'enter' or 'delete_selection'; TIER_3 HARD-BLOCKED for editing/submit actions on terminals, shells, password inputs, incognito windows, and all actions inside banking/credential windows.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 2500,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "alt_tab",
+              "prev_window",
+              "snap_left",
+              "snap_right",
+              "maximize_window",
+              "minimize_window",
+              "show_desktop",
+              "task_view",
+              "virtual_desktop_next",
+              "virtual_desktop_prev",
+              "new_virtual_desktop",
+              "copy",
+              "paste",
+              "cut",
+              "select_all",
+              "undo",
+              "redo",
+              "find",
+              "save",
+              "escape",
+              "enter",
+              "delete_selection",
+              "page_up",
+              "page_down",
+              "home",
+              "end",
+              "back",
+              "forward",
+              "zoom_in",
+              "zoom_out",
+              "zoom_reset"
+            ]
+          },
+          "repeat": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
+          "targetAppHint": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["executed", "action", "shortcutUsed", "foregroundProcess", "windowTitle", "repeatCount"],
+        "properties": {
+          "executed": { "type": "boolean" },
+          "action": { "type": "string" },
+          "shortcutUsed": { "type": "string" },
+          "foregroundProcess": { "type": "string" },
+          "windowTitle": { "type": "string" },
+          "repeatCount": { "type": "integer", "minimum": 1, "maximum": 5 }
+        }
+      }
+    },
+    {
+      "name": "input.scroll",
+      "description": "Scroll the active window or target pane up, down, left, or right smoothly via OS wheel/pointer scroll without requiring manual mouse interaction.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_3 HARD-BLOCKED inside privacy-redacted banking, password manager, or incognito windows.",
+      "nonBlocking": true,
+      "defaultScheduling": "SILENT",
+      "timeoutMs": 2000,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["direction"],
+        "properties": {
+          "direction": {
+            "type": "string",
+            "enum": ["up", "down", "left", "right"]
+          },
+          "amount": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+          "coordinates": {
+            "type": ["array", "null"],
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer", "minimum": 0 },
+            "default": null
+          },
+          "targetAppHint": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scrolled", "direction", "amount", "foregroundProcess", "windowTitle", "coordinatesUsed"],
+        "properties": {
+          "scrolled": { "type": "boolean" },
+          "direction": { "type": "string" },
+          "amount": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "foregroundProcess": { "type": "string" },
+          "windowTitle": { "type": "string" },
+          "coordinatesUsed": {
+            "type": ["array", "null"],
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    {
+      "name": "screen.find_text",
+      "description": "Find visible words or phrases anywhere on the active screen/window via deep accessibility text and on-device OCR, returning bounding boxes and optionally clicking the matched word.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_2 mandatory 15s confirmation when click=true and matched text contains send/submit/pay/buy/checkout/delete/transfer/confirm; TIER_3 HARD-BLOCKED inside privacy-redacted banking, password manager, credential, or incognito windows.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 4500,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "click": { "type": "boolean", "default": false },
+          "clickType": { "type": "string", "enum": ["single", "double", "right"], "default": "single" },
+          "occurrence": { "type": "integer", "minimum": 1, "maximum": 10, "default": 1 },
+          "matchCase": { "type": "boolean", "default": false },
+          "targetAppHint": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["found", "clicked", "matchCount", "selectedMatch", "matches", "foregroundProcess", "windowTitle"],
+        "properties": {
+          "found": { "type": "boolean" },
+          "clicked": { "type": "boolean" },
+          "matchCount": { "type": "integer", "minimum": 0 },
+          "selectedMatch": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["matchedText", "bounds", "center", "source"],
+                "properties": {
+                  "matchedText": { "type": "string" },
+                  "bounds": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "integer" } },
+                  "center": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" } },
+                  "source": { "type": "string", "enum": ["accessibility_tree", "screen_ocr"] }
+                }
+              },
+              { "type": "null" }
+            ]
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["matchedText", "bounds", "center", "source"],
+              "properties": {
+                "matchedText": { "type": "string" },
+                "bounds": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "integer" } },
+                "center": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" } },
+                "source": { "type": "string", "enum": ["accessibility_tree", "screen_ocr"] }
+              }
+            }
+          },
+          "foregroundProcess": { "type": "string" },
+          "windowTitle": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "ui.search",
+      "description": "Intelligently locate the Search box or Find input inside the currently active app or webpage (via UIA/Accessibility/OCR or find hotkey), type a search query, and submit the search.",
+      "securityTier": "TIER_1",
+      "conditionalTierRules": "TIER_3 HARD-BLOCKED inside terminals, shells, password inputs, incognito windows, and banking/credential windows.",
+      "nonBlocking": true,
+      "defaultScheduling": "WHEN_IDLE",
+      "timeoutMs": 4500,
+      "idempotent": false,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "submit": { "type": "boolean", "default": true },
+          "mode": { "type": "string", "enum": ["auto", "search_box", "find_in_page"], "default": "auto" },
+          "targetAppHint": { "type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null },
+          "confirmationNonce": { "type": ["string", "null"], "default": null }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["searched", "submitted", "strategyUsed", "resolvedControl", "foregroundProcess", "windowTitle"],
+        "properties": {
+          "searched": { "type": "boolean" },
+          "submitted": { "type": "boolean" },
+          "strategyUsed": { "type": "string" },
+          "resolvedControl": { "type": ["string", "null"] },
+          "foregroundProcess": { "type": "string" },
+          "windowTitle": { "type": "string" }
+        }
+      }
     }
   ]
 }

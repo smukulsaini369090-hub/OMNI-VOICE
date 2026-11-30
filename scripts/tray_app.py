@@ -5,19 +5,23 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import io
 import ipaddress
+import logging
 import os
 import secrets
+import shutil
 import ssl
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import httpx
 import pystray
@@ -26,6 +30,66 @@ from dotenv import load_dotenv
 from PIL import Image, ImageDraw
 
 _LOGGER = structlog.get_logger(__name__)
+_GUI_LOG_HANDLER: logging.FileHandler | None = None
+_GUI_FALLBACK_STREAM: TextIO | None = None
+
+
+def _ensure_gui_safe_streams(repo_root: Path | None = None) -> Path | None:
+    """Bind non-None stdout/stderr and structlog targets for windowless pythonw.exe runs."""
+    global _GUI_LOG_HANDLER, _GUI_FALLBACK_STREAM
+    log_path: Path | None = None
+    needs_stream = sys.stdout is None or sys.stderr is None
+    if not needs_stream and repo_root is None:
+        return None
+
+    stream: TextIO | None = None
+    if repo_root is not None:
+        log_dir = repo_root / "logs"
+        with contextlib.suppress(OSError):
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / "tray_launcher.log"
+            handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+            if _GUI_LOG_HANDLER is not None:
+                with contextlib.suppress(Exception):
+                    _GUI_LOG_HANDLER.close()
+            _GUI_LOG_HANDLER = handler
+            stream = handler.stream
+
+    if stream is None and needs_stream:
+        if _GUI_FALLBACK_STREAM is None:
+            _GUI_FALLBACK_STREAM = io.StringIO()
+        stream = _GUI_FALLBACK_STREAM
+
+    if stream is not None:
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
+
+    target_stream: TextIO | None = (
+        sys.stderr if sys.stderr is not None else (sys.stdout if sys.stdout is not None else stream)
+    )
+    if target_stream is not None and (needs_stream or repo_root is not None):
+        logging.basicConfig(
+            format="%(message)s",
+            stream=target_stream,
+            level=logging.INFO,
+            force=True,
+        )
+        structlog.configure(
+            processors=[
+                structlog.processors.add_log_level,
+                structlog.processors.TimeStamper(fmt="iso", utc=True),
+                structlog.processors.JSONRenderer(),
+            ],
+            logger_factory=structlog.PrintLoggerFactory(file=target_stream),
+            cache_logger_on_first_use=False,
+        )
+    return log_path
+
+
+if sys.stdout is None or sys.stderr is None:
+    _ensure_gui_safe_streams(None)
 
 
 class TrayVisualState(StrEnum):
@@ -148,6 +212,22 @@ def render_tray_icon(state: TrayVisualState, *, size: int = 64) -> Image.Image:
         )
 
     return img
+
+
+def export_tray_icon_ico(
+    output_path: Path,
+    *,
+    state: TrayVisualState = TrayVisualState.LISTENING,
+) -> Path:
+    """Export a multi-resolution Windows .ico asset rendered from the tray waveform icon."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    img = render_tray_icon(state, size=256)
+    img.save(
+        str(output_path),
+        format="ICO",
+        sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)],
+    )
+    return output_path
 
 
 class TrayHubClient:
@@ -369,14 +449,14 @@ class OmniTrayApplication:
             self._client.close()
 
 
-def _acquire_single_instance_lock() -> Any:
-    """Create a named Windows mutex preventing duplicate tray icons across launches."""
+def _acquire_single_instance_lock(port: int = 8765) -> Any:
+    """Create a named Windows mutex preventing duplicate tray icons per port."""
     if sys.platform != "win32":
         return None
     kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
     if kernel32 is None:
         return None
-    handle = kernel32.CreateMutexW(None, False, "Local\\OMNI_VOICE_TRAY_SINGLETON")
+    handle = kernel32.CreateMutexW(None, False, f"Local\\OMNI_VOICE_TRAY_SINGLETON_{port}")
     last_error = kernel32.GetLastError()
     if last_error == 183:  # ERROR_ALREADY_EXISTS
         if handle:
@@ -409,6 +489,88 @@ def _resolve_or_generate_launch_token(cli_token: str, *, launch_hub: bool) -> st
     return ""
 
 
+def _clear_conflicting_google_env(env: dict[str, str]) -> None:
+    """Drop conflicting GOOGLE_API_KEY / Vertex overrides when GEMINI_API_KEY(S) are configured."""
+    if (env.get("GEMINI_API_KEYS") or "").strip() or (env.get("GEMINI_API_KEY") or "").strip():
+        env.pop("GOOGLE_API_KEY", None)
+        env.pop("GOOGLE_GENAI_USE_VERTEXAI", None)
+
+
+def _spawn_detached_process(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    log_path: Path | None = None,
+) -> subprocess.Popen[bytes]:
+    creation_flags = (
+        (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        if sys.platform == "win32"
+        else 0
+    )
+    if log_path is not None:
+        with contextlib.suppress(OSError):
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("wb") as log_file:
+                return subprocess.Popen(  # noqa: S603
+                    cmd,
+                    cwd=str(cwd) if cwd is not None else None,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=creation_flags,
+                )
+    return subprocess.Popen(  # noqa: S603
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+    )
+
+
+def _ensure_ollama_running(ollama_url: str = "http://127.0.0.1:11434") -> None:
+    """Best-effort hidden Ollama daemon start when installed and not yet listening."""
+    try:
+        resp = httpx.get(f"{ollama_url.rstrip('/')}/api/tags", timeout=1.2)
+        if resp.status_code == 200:
+            return
+    except Exception as exc:
+        _LOGGER.debug("tray.ollama_probe_missed", error=type(exc).__name__)
+    ollama_exe = shutil.which("ollama")
+    if not ollama_exe:
+        return
+    try:
+        _spawn_detached_process([ollama_exe, "serve"])
+    except Exception as exc:
+        _LOGGER.debug("tray.ollama_start_failed", error=type(exc).__name__)
+
+
+def _wait_and_open_console(
+    client: TrayHubClient,
+    console_url: str,
+    *,
+    stop_event: threading.Event,
+    browser_opener: Callable[[str], Any] = webbrowser.open,
+    timeout_s: float = 45.0,
+) -> bool:
+    """Wait until /health reports ok and open the Operator Console URL in default browser."""
+    deadline = time.monotonic() + max(1.0, timeout_s)
+    while not stop_event.is_set() and time.monotonic() < deadline:
+        health = client.fetch_health()
+        if health and health.get("status") == "ok":
+            browser_opener(console_url)
+            return True
+        stop_event.wait(0.25)
+    return False
+
+
 def _spawn_hidden_hub(
     *,
     repo_root: Path,
@@ -435,12 +597,13 @@ def _spawn_hidden_hub(
         )
     ]
     env["PYTHONPATH"] = os.pathsep.join(members)
+    _clear_conflicting_google_env(env)
     if bearer_token:
         env["OMNI_MCP_BEARER_TOKEN"] = bearer_token
     env["OMNI_AUTO_REGISTER_HOST_SPOKE"] = "true"
+    env.setdefault("OMNI_AUTO_CONNECT_LIVE", "true")
     if not no_audio:
         env.setdefault("OMNI_ENABLE_DESKTOP_AUDIO", "true")
-        env.setdefault("OMNI_AUTO_CONNECT_LIVE", "true")
         env.setdefault("OMNI_ENABLE_BACKGROUND_TRIAGE", "true")
         env.setdefault("OMNI_ENABLE_HOTKEYS", "true")
         env.setdefault("OMNI_LISTENING_MODE", "direct_talk")
@@ -468,22 +631,8 @@ def _spawn_hidden_hub(
     if enable_tls and cert_file.is_file() and key_file.is_file():
         cmd.extend(["--ssl-certfile", str(cert_file), "--ssl-keyfile", str(key_file)])
 
-    creation_flags = (
-        (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-        if sys.platform == "win32"
-        else 0
-    )
-    return subprocess.Popen(  # noqa: S603
-        cmd,
-        cwd=str(repo_root),
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creation_flags,
-    )
+    hub_log = repo_root / "logs" / "hub_tray.log"
+    return _spawn_detached_process(cmd, cwd=repo_root, env=env, log_path=hub_log)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -497,9 +646,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-audio", action="store_true")
     parser.add_argument("--enable-tls", action="store_true")
+    parser.add_argument("--open-console", action="store_true")
+    parser.add_argument("--export-icon", default="")
     args = parser.parse_args(argv)
 
+    if args.export_icon:
+        export_tray_icon_ico(Path(args.export_icon))
+        return 0
+
     repo_root = Path(__file__).resolve().parents[1]
+    _ensure_gui_safe_streams(repo_root)
     env_file = repo_root / ".env"
     if env_file.is_file():
         load_dotenv(env_file, override=False)
@@ -516,25 +672,43 @@ def main(argv: list[str] | None = None) -> int:
         else (Path(env_ca) if env_ca else (default_ca if default_ca.is_file() else None))
     )
 
-    lock = _acquire_single_instance_lock()
+    lock = _acquire_single_instance_lock(port=args.port)
     if lock is False:
-        _LOGGER.info("tray.already_running")
+        _LOGGER.info("tray.already_running", port=args.port)
+        if args.open_console:
+            webbrowser.open(f"{hub_url}/")
         return 0
 
+    client = TrayHubClient(hub_url=hub_url, bearer_token=token, ca_cert_path=ca_path)
     child: subprocess.Popen[bytes] | None = None
     if args.launch_hub:
-        child = _spawn_hidden_hub(
-            repo_root=repo_root,
-            bind_host=args.bind_host,
-            port=args.port,
-            no_audio=args.no_audio,
-            enable_tls=args.enable_tls,
-            bearer_token=token,
-        )
-        time.sleep(0.6)
+        existing_health = client.fetch_health()
+        if existing_health and existing_health.get("status") == "ok":
+            _LOGGER.info("tray.attached_to_existing_hub", hub_url=hub_url)
+        else:
+            _ensure_ollama_running()
+            child = _spawn_hidden_hub(
+                repo_root=repo_root,
+                bind_host=args.bind_host,
+                port=args.port,
+                no_audio=args.no_audio,
+                enable_tls=args.enable_tls,
+                bearer_token=token,
+            )
+            time.sleep(0.6)
+            if child.poll() is not None:
+                _LOGGER.error("tray.hub_exited_early", returncode=child.returncode)
+                client.close()
+                return 1
 
-    client = TrayHubClient(hub_url=hub_url, bearer_token=token, ca_cert_path=ca_path)
     app = OmniTrayApplication(hub_url=hub_url, client=client, child_process=child)
+    if args.open_console:
+        threading.Thread(
+            target=_wait_and_open_console,
+            args=(client, f"{hub_url}/"),
+            kwargs={"stop_event": app._stop_event},
+            daemon=True,
+        ).start()
     app.run()
     return 0
 

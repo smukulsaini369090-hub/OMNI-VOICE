@@ -190,9 +190,30 @@ def test_android_manifest_permissions_services_and_security_configs() -> None:
         "android.permission.INTERNET",
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.WAKE_LOCK",
-        "android.permission.QUERY_ALL_PACKAGES",
     }
     assert required_permissions.issubset(declared_permissions)
+
+    has_query_all = "android.permission.QUERY_ALL_PACKAGES" in declared_permissions
+    queries_elem = manifest_root.find("queries")
+    has_launcher_queries = False
+    if queries_elem is not None:
+        for intent_elem in queries_elem.findall("intent"):
+            actions = {
+                a.attrib.get(f"{ANDROID_NS}name") for a in intent_elem.findall("action")
+            }
+            cats = {
+                c.attrib.get(f"{ANDROID_NS}name") for c in intent_elem.findall("category")
+            }
+            if (
+                "android.intent.action.MAIN" in actions
+                and "android.intent.category.LAUNCHER" in cats
+            ):
+                has_launcher_queries = True
+                break
+    assert has_query_all or has_launcher_queries, (
+        "AndroidManifest.xml must declare either <queries> MAIN/LAUNCHER intent visibility "
+        "or QUERY_ALL_PACKAGES for app discovery"
+    )
 
     application = manifest_root.find("application")
     assert application is not None
@@ -255,7 +276,7 @@ def test_tool_registry_100_percent_parity_with_schemas_json() -> None:
     android_specs = _parse_android_tool_specs(registry_src)
 
     assert set(android_specs.keys()) == set(canonical_tools.keys())
-    assert len(android_specs) == 14
+    assert len(android_specs) == 20
 
     for tool_name, c_tool in canonical_tools.items():
         a_tool = android_specs[tool_name]

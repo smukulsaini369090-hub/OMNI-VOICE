@@ -1,6 +1,6 @@
 [Unit]
 Description=OMNI-VOICE Core Hub & Linux Control Service
-Documentation=https://github.com/omni-voice/omni-voice
+Documentation=https://github.com/smukulsaini369090-hub/OMNI-VOICE
 After=graphical-session.target pipewire.service dbus.service
 Wants=graphical-session.target
 

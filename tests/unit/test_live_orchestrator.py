@@ -243,10 +243,10 @@ async def test_session_manager_config_and_token_refresh(tmp_path: Path) -> None:
     assert cfg.proactivity.proactive_audio is True
     assert cfg.thinking_config is not None
     assert cfg.tools is not None
-    # Tool 0 has 14 NON_BLOCKING FunctionDeclarations, Tool 1 has GoogleSearch
+    # Tool 0 has 20 NON_BLOCKING FunctionDeclarations, Tool 1 has GoogleSearch
     fn_decls = cfg.tools[0].function_declarations
     assert fn_decls is not None
-    assert len(fn_decls) == 14
+    assert len(fn_decls) == 20
     for decl in fn_decls:
         assert decl.behavior == types.Behavior.NON_BLOCKING
     assert cfg.tools[1].google_search is not None
@@ -1088,4 +1088,136 @@ async def test_cancelled_tier2_challenge_is_cleared_and_never_dispatched(
 
     await orchestrator.close()
     await store.close()
+
+
+async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
+    tmp_path: Path,
+) -> None:
+    settings = HubSettings(
+        sqlite_db_path=tmp_path / "loop_guard.db",
+        audit_log_path=tmp_path / "loop_guard_actions.jsonl",
+    )
+    store = AsyncSQLiteMemoryStore(settings.sqlite_db_path)
+    await store.initialize()
+
+    focus_calls = 0
+    router = McpRouter()
+    transport = LocalInProcessTransport(platform=OsPlatform.WINDOWS)
+
+    async def _always_missing_focus(_args: dict[str, Any]) -> ToolResultEnvelope:
+        nonlocal focus_calls
+        focus_calls += 1
+        return _envelope(
+            "app.focus",
+            ok=False,
+            error=ToolError(
+                code=ToolErrorCode.TARGET_NOT_FOUND,
+                message="No visible window matched 'Instagram'",
+                retryable=False,
+            ),
+        )
+
+    transport.register_tool("app.focus", _always_missing_focus)
+    transport.register_tool(
+        "input.dictate",
+        lambda _args: asyncio.sleep(
+            0,
+            result=_envelope("input.dictate", ok=True, data={"executed": True}),
+        ),
+    )
+    router.register_spoke(OsPlatform.WINDOWS, transport)
+
+    fake_session = FakeAsyncLiveSession()
+
+    @contextlib.asynccontextmanager
+    async def _connector(
+        model: str, config: types.LiveConnectConfig
+    ) -> AsyncIterator[FakeAsyncLiveSession]:
+        yield fake_session
+
+    mgr = SessionResilienceManager(settings, memory_store=store)
+    live_client = LiveSessionClient(settings, session_manager=mgr, connector_factory=_connector)
+    await live_client.connect(session_id="sess_loop")
+
+    orchestrator = OmniOrchestrator(
+        settings=settings,
+        memory_store=store,
+        session_manager=mgr,
+        live_client=live_client,
+        mcp_router=router,
+        policy_engine=PolicyEngine(audit_logger=HashChainedAuditLogger(settings.audit_log_path)),
+    )
+
+    try:
+        # Gemini retries failing app.focus 5 times in one turn -> spoke invoked at most twice
+        for idx in range(5):
+            await orchestrator.handle_live_message(
+                types.LiveServerMessage(
+                    tool_call=types.LiveServerToolCall(
+                        function_calls=[
+                            types.FunctionCall(
+                                id=f"call_loop_{idx}",
+                                name="app.focus",
+                                args={"action": "close", "targetQuery": "Instagram"},
+                            )
+                        ]
+                    )
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        assert focus_calls == 2
+        fifth_resp = next(
+            r[0].response
+            for r in fake_session.tool_responses
+            if r[0].id == "call_loop_4"
+        )
+        assert fifth_resp["ok"] is False
+        assert "Loop guard stopped repeating" in fifth_resp["error"]["message"]
+
+        # New user text command resets the per-turn loop guard cleanly
+        await orchestrator.handle_text_command("Retry Instagram now")
+        await orchestrator.handle_live_message(
+            types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(
+                    function_calls=[
+                        types.FunctionCall(
+                            id="call_loop_reset",
+                            name="app.focus",
+                            args={"action": "close", "targetQuery": "Instagram"},
+                        )
+                    ]
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert focus_calls == 3
+
+        # Tier-2 cryptographic nonce is redacted from outbound Gemini FunctionResponse
+        await orchestrator.handle_live_message(
+            types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(
+                    function_calls=[
+                        types.FunctionCall(
+                            id="call_t2_redact",
+                            name="input.dictate",
+                            args={"text": "Hello team", "pressEnter": True},
+                        )
+                    ]
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert orchestrator.pending_challenge is not None
+        real_nonce = orchestrator.pending_challenge.challenge.nonce
+        t2_resp = next(
+            r[0].response
+            for r in fake_session.tool_responses
+            if r[0].id == "call_t2_redact"
+        )
+        assert t2_resp["confirmationChallenge"]["nonce"] == "[USER_VOICE_OR_UI_ONLY]"
+        assert t2_resp["confirmationChallenge"]["nonce"] != real_nonce
+    finally:
+        await orchestrator.close()
+        await store.close()
 

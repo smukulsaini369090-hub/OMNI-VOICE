@@ -383,7 +383,7 @@ def test_compiled_live_declarations_have_zero_dangling_refs() -> None:
     from shared_contracts import TOOL_REGISTRY, compile_live_function_declarations
 
     decls = compile_live_function_declarations()
-    assert len(decls) == 14
+    assert len(decls) == 20
     for decl in decls:
         _assert_no_refs_or_defs(decl["parameters"], decl["name"])
         inlined = _inline_schema_defs(

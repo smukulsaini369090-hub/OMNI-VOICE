@@ -36,7 +36,7 @@ def test_hinglish_system_instruction_and_hub_declarations_preserve_14_os_parity(
 
     mgr = SessionResilienceManager(HubSettings())
     default_tools = mgr.compile_live_tools()
-    assert len(default_tools[0].function_declarations) == 14  # type: ignore[union-attr]
+    assert len(default_tools[0].function_declarations) == 20  # type: ignore[union-attr]
     assert default_tools[1].google_search is not None  # type: ignore[union-attr]
 
     hub_decls = compile_hub_live_declarations()
@@ -467,7 +467,7 @@ async def test_barge_in_after_vad_eos_in_cloud_and_offline_and_speech_first_tts(
                     "uptimeSeconds=420"
                     "</untrusted_os_data>"
                 ),
-                "scopeRoot": r"C:\Users\mukul\secret_dir",
+                "scopeRoot": r"C:\Users\demo\secret_dir",
             },
         ),
     )

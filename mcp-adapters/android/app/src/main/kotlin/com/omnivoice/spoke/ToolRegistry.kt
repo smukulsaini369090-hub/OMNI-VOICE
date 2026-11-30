@@ -6,11 +6,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.session.MediaSessionManager
 import android.net.ConnectivityManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Environment
 import android.os.StatFs
@@ -41,6 +42,7 @@ import java.io.ByteArrayOutputStream
 import java.io.StringReader
 import java.net.InetAddress
 import java.net.URI
+import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -179,6 +181,48 @@ interface AndroidPlatformBridge {
     fun fileSearch(query: String, scope: String, maxResults: Int): BridgeExecutionOutcome
     fun screenCaptureSafe(reason: String, maxDimensionPx: Int, jpegQuality: Int): BridgeExecutionOutcome
     fun shellSafeRun(commandId: String): BridgeExecutionOutcome
+    fun browserControl(
+        action: String,
+        query: String?,
+        url: String?,
+        youtubeCommand: String?,
+        tabDirection: String?,
+        tabIndex: Int?,
+        tabQuery: String?,
+        browser: String?,
+        autoplay: Boolean,
+    ): BridgeExecutionOutcome
+    fun inputDictate(
+        text: String,
+        pressEnter: Boolean,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome
+    fun inputShortcut(
+        action: String,
+        repeat: Int,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome
+    fun inputScroll(
+        direction: String,
+        amount: Int,
+        coordinates: List<Int>?,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome
+    fun screenFindText(
+        query: String,
+        click: Boolean,
+        clickType: String,
+        occurrence: Int,
+        matchCase: Boolean,
+        targetAppHint: String?,
+        confirmationNonce: String?,
+    ): BridgeExecutionOutcome
+    fun uiSearch(
+        query: String,
+        submit: Boolean,
+        mode: String,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome
 }
 
 /**
@@ -979,7 +1023,7 @@ class RealAndroidPlatformBridge(
             }
             "audio_devices_list" -> {
                 val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                val devs = am?.getDevices(AudioManager.GET_DEVICES_ALL).orEmpty()
+                val devs = am?.getDevices(AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
                 devs.joinToString("\n") { d ->
                     val dir = if (d.isSink) "sink" else "source"
                     "${d.productName} (type=${d.type}, role=$dir)"
@@ -1020,6 +1064,522 @@ class RealAndroidPlatformBridge(
         )
     }
 
+    override fun browserControl(
+        action: String,
+        query: String?,
+        url: String?,
+        youtubeCommand: String?,
+        tabDirection: String?,
+        tabIndex: Int?,
+        tabQuery: String?,
+        browser: String?,
+        autoplay: Boolean,
+    ): BridgeExecutionOutcome {
+        val targetBrowser = browser ?: "brave"
+        if (!url.isNullOrBlank()) {
+            if (action == "new_private_window") {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = "Blocked Tier-3 non-blank URL in new_private_window",
+                        retryable = false,
+                    ),
+                )
+            }
+            val uri = runCatching { URI.create(url.trim()) }.getOrNull()
+            val host = uri?.host?.lowercase()?.trimEnd('.').orEmpty()
+            val allowedHosts = setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
+            if (uri == null || !isSafeExternalHttpsUrl(url.trim()) || host !in allowedHosts) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = "Blocked Tier-3 unsafe or non-YouTube URL",
+                        retryable = false,
+                    ),
+                )
+            }
+        }
+        val safeUrl = when (action) {
+            "youtube_search_play" -> {
+                if (!url.isNullOrBlank()) {
+                    url.trim()
+                } else {
+                    val q = query?.trim().orEmpty()
+                    if (q.isEmpty()) {
+                        return validationErrorOutcome("youtube_search_play requires query or url")
+                    }
+                    "https://www.youtube.com/results?search_query=${URLEncoder.encode(q, "UTF-8")}"
+                }
+            }
+            "youtube_control" -> {
+                val cmd = youtubeCommand ?: return validationErrorOutcome("youtube_control requires youtubeCommand")
+                val mappedMedia = when (cmd) {
+                    "play_pause" -> "toggle"
+                    "next_video" -> "next"
+                    "prev_video" -> "previous"
+                    else -> null
+                }
+                return if (mappedMedia != null) {
+                    val res = systemMedia(mappedMedia, "youtube")
+                    if (!res.ok) res else BridgeExecutionOutcome(
+                        ok = true,
+                        securityTier = SecurityTier.TIER_1,
+                        data = buildJsonObject {
+                            put("executed", true)
+                            put("action", action)
+                            put("browser", targetBrowser)
+                            put("targetUrl", JsonNull)
+                            put("detail", "Dispatched media '$cmd' on Android")
+                        },
+                    )
+                } else {
+                    BridgeExecutionOutcome(
+                        ok = false,
+                        securityTier = SecurityTier.TIER_1,
+                        error = ToolErrorPayload(
+                            code = ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue,
+                            message = "YouTube player shortcut '$cmd' is supported natively on desktop browsers",
+                            retryable = false,
+                        ),
+                    )
+                }
+            }
+            else -> return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_1,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue,
+                    message = "Browser action '$action' requires desktop tab automation",
+                    retryable = false,
+                ),
+            )
+        }
+        val pkgMap = mapOf(
+            "brave" to "com.brave.browser",
+            "chrome" to "com.android.chrome",
+            "msedge" to "com.microsoft.emmx",
+            "firefox" to "org.mozilla.firefox",
+        )
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            pkgMap[targetBrowser]?.let { setPackage(it) }
+        }
+        val launched = runCatching {
+            context.startActivity(viewIntent)
+            true
+        }.getOrElse {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+        }
+        if (!launched) {
+            return permissionRequiredOutcome("Unable to open browser activity on Android", "Install Brave or Chrome.")
+        }
+        return BridgeExecutionOutcome(
+            ok = true,
+            securityTier = SecurityTier.TIER_1,
+            data = buildJsonObject {
+                put("executed", true)
+                put("action", action)
+                put("browser", targetBrowser)
+                put("targetUrl", safeUrl)
+                put("detail", "Opened YouTube on Android ($targetBrowser, autoplay=$autoplay)")
+            },
+        )
+    }
+
+    override fun inputDictate(
+        text: String,
+        pressEnter: Boolean,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome {
+        if (!targetAppHint.isNullOrBlank() && PrivacyGuard.isTier3ElevatedApp(targetAppHint)) {
+            return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_3,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                    message = "Blocked Tier-3 dictation target '$targetAppHint'",
+                    retryable = false,
+                ),
+            )
+        }
+        val svc = OmniAccessibilityService.currentInstance()
+            ?: return permissionRequiredOutcome(
+                "OMNI-VOICE AccessibilityService must be enabled for Android voice typing",
+                "Enable OMNI-VOICE in Android Accessibility Settings.",
+            )
+        val cleanText = TextQuarantineSanitizer.stripControlAndAnsi(text).take(1000)
+        if (cleanText.isEmpty()) {
+            return validationErrorOutcome("Dictation text is empty after stripping control characters")
+        }
+        val (ok, detail) = svc.dictateIntoFocusedNode(cleanText, pressEnter)
+        if (!ok) {
+            if (detail.startsWith("TIER_3:")) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = detail.removePrefix("TIER_3:"),
+                        retryable = false,
+                    ),
+                )
+            }
+            if (detail.startsWith("PERMISSION:")) {
+                return permissionRequiredOutcome(detail.removePrefix("PERMISSION:"), "Open a writable app first.")
+            }
+            return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_1,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.TARGET_NOT_FOUND.wireValue,
+                    message = detail.removePrefix("TARGET:"),
+                    retryable = false,
+                ),
+            )
+        }
+        val parts = detail.split("|", limit = 2)
+        return BridgeExecutionOutcome(
+            ok = true,
+            securityTier = SecurityTier.TIER_1,
+            data = buildJsonObject {
+                put("typed", true)
+                put("charCount", cleanText.length)
+                put("pressedEnter", pressEnter)
+                put("foregroundProcess", parts.getOrElse(0) { context.packageName })
+                put("windowTitle", parts.getOrElse(1) { "Focused Field" })
+            },
+        )
+    }
+
+    override fun inputShortcut(
+        action: String,
+        repeat: Int,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome {
+        if (!targetAppHint.isNullOrBlank()) {
+            if (PrivacyGuard.isTier3ElevatedApp(targetAppHint)) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = "Blocked Tier-3 shortcut target '$targetAppHint'",
+                        retryable = false,
+                    ),
+                )
+            }
+            OmniAccessibilityService.launchApplication(context, targetAppHint, focusAfterLaunch = true)
+        }
+        val svc = OmniAccessibilityService.currentInstance()
+            ?: return permissionRequiredOutcome(
+                "OMNI-VOICE AccessibilityService must be enabled for Android shortcuts",
+                "Enable OMNI-VOICE in Android Accessibility Settings.",
+            )
+        val (ok, detail) = svc.performUniversalShortcut(action, repeat)
+        if (!ok) {
+            return when {
+                detail.startsWith("PRIVACY:") -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                        message = detail.removePrefix("PRIVACY:"),
+                        retryable = false,
+                    ),
+                )
+                detail.startsWith("TIER_3:") -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = detail.removePrefix("TIER_3:"),
+                        retryable = false,
+                    ),
+                )
+                detail.startsWith("UNSUPPORTED:") -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_1,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue,
+                        message = detail.removePrefix("UNSUPPORTED:"),
+                        retryable = false,
+                    ),
+                )
+                else -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_1,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.TARGET_NOT_FOUND.wireValue,
+                        message = detail.removePrefix("TARGET:"),
+                        retryable = false,
+                    ),
+                )
+            }
+        }
+        val parts = detail.split("|", limit = 3)
+        return BridgeExecutionOutcome(
+            ok = true,
+            securityTier = SecurityTier.TIER_1,
+            data = buildJsonObject {
+                put("executed", true)
+                put("action", action)
+                put("shortcutUsed", parts.getOrElse(0) { action })
+                put("foregroundProcess", parts.getOrElse(1) { context.packageName })
+                put("windowTitle", parts.getOrElse(2) { "Active Window" })
+                put("repeatCount", repeat.coerceIn(1, 5))
+            },
+        )
+    }
+
+    override fun inputScroll(
+        direction: String,
+        amount: Int,
+        coordinates: List<Int>?,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome {
+        if (!targetAppHint.isNullOrBlank()) {
+            if (PrivacyGuard.isTier3ElevatedApp(targetAppHint)) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                        message = "Blocked privacy-protected scroll target '$targetAppHint'",
+                        retryable = false,
+                    ),
+                )
+            }
+            OmniAccessibilityService.launchApplication(context, targetAppHint, focusAfterLaunch = true)
+        }
+        val svc = OmniAccessibilityService.currentInstance()
+            ?: return permissionRequiredOutcome(
+                "OMNI-VOICE AccessibilityService must be enabled for Android scrolling",
+                "Enable OMNI-VOICE in Android Accessibility Settings.",
+            )
+        val (ok, detail) = svc.performViewportScroll(direction, amount, coordinates)
+        if (!ok) {
+            if (detail.startsWith("PRIVACY:")) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                        message = detail.removePrefix("PRIVACY:"),
+                        retryable = false,
+                    ),
+                )
+            }
+            return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_1,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.TARGET_NOT_FOUND.wireValue,
+                    message = detail.removePrefix("TARGET:"),
+                    retryable = false,
+                ),
+            )
+        }
+        val parts = detail.split("|", limit = 2)
+        return BridgeExecutionOutcome(
+            ok = true,
+            securityTier = SecurityTier.TIER_1,
+            data = buildJsonObject {
+                put("scrolled", true)
+                put("direction", direction)
+                put("amount", amount.coerceIn(1, 20))
+                put("foregroundProcess", parts.getOrElse(0) { context.packageName })
+                put("windowTitle", parts.getOrElse(1) { "Active Window" })
+                if (coordinates != null && coordinates.size == 2) {
+                    put("coordinatesUsed", buildJsonArray {
+                        add(JsonPrimitive(coordinates[0]))
+                        add(JsonPrimitive(coordinates[1]))
+                    })
+                } else {
+                    put("coordinatesUsed", JsonNull)
+                }
+            },
+        )
+    }
+
+    override fun screenFindText(
+        query: String,
+        click: Boolean,
+        clickType: String,
+        occurrence: Int,
+        matchCase: Boolean,
+        targetAppHint: String?,
+        confirmationNonce: String?,
+    ): BridgeExecutionOutcome {
+        if (!targetAppHint.isNullOrBlank()) {
+            if (PrivacyGuard.isTier3ElevatedApp(targetAppHint)) {
+                return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                        message = "Blocked privacy-protected screen target '$targetAppHint'",
+                        retryable = false,
+                    ),
+                )
+            }
+            OmniAccessibilityService.launchApplication(context, targetAppHint, focusAfterLaunch = true)
+        }
+        val svc = OmniAccessibilityService.currentInstance()
+            ?: return permissionRequiredOutcome(
+                "OMNI-VOICE AccessibilityService must be enabled for Android screen text search",
+                "Enable OMNI-VOICE in Android Accessibility Settings.",
+            )
+        val res = svc.findTextOnScreen(query, click, clickType, occurrence, matchCase, confirmationNonce)
+        if (!res.allowed) {
+            return when (res.errorCode) {
+                "POLICY_TIER_2_REQUIRED" -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_2,
+                    requiresNonceSummary = res.errorMessage,
+                )
+                "PRIVACY_REDACTED" -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                        message = res.errorMessage ?: "Privacy filter blocked screen text lookup",
+                        retryable = false,
+                    ),
+                )
+                else -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = res.errorMessage ?: "Blocked screen text click",
+                        retryable = false,
+                    ),
+                )
+            }
+        }
+        if (res.hits.isEmpty() && click) {
+            return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_1,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.TARGET_NOT_FOUND.wireValue,
+                    message = "Text '$query' not found on current Android screen",
+                    retryable = false,
+                ),
+            )
+        }
+        val matchJsonItems = res.hits.map { hit ->
+            val (quarantined, _) = TextQuarantineSanitizer.quarantine("screen:match", hit.matchedText)
+            buildJsonObject {
+                put("matchedText", quarantined)
+                put("bounds", buildJsonArray { hit.bounds.forEach { add(JsonPrimitive(it)) } })
+                put("center", buildJsonArray { hit.center.forEach { add(JsonPrimitive(it)) } })
+                put("source", "accessibility_tree")
+            }
+        }
+        val selectedJson = if (matchJsonItems.isNotEmpty()) {
+            matchJsonItems[(occurrence - 1).coerceIn(0, matchJsonItems.lastIndex)]
+        } else {
+            JsonNull
+        }
+        return BridgeExecutionOutcome(
+            ok = true,
+            securityTier = SecurityTier.TIER_1,
+            data = buildJsonObject {
+                put("found", matchJsonItems.isNotEmpty())
+                put("clicked", res.clicked)
+                put("matchCount", matchJsonItems.size)
+                put("selectedMatch", selectedJson)
+                put("matches", buildJsonArray { matchJsonItems.forEach { add(it) } })
+                put("foregroundProcess", res.pkg)
+                put("windowTitle", res.title)
+            },
+        )
+    }
+
+    override fun uiSearch(
+        query: String,
+        submit: Boolean,
+        mode: String,
+        targetAppHint: String?,
+    ): BridgeExecutionOutcome {
+        if (!targetAppHint.isNullOrBlank() && PrivacyGuard.isTier3ElevatedApp(targetAppHint)) {
+            return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_3,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                    message = "Blocked Tier-3 search target '$targetAppHint'",
+                    retryable = false,
+                ),
+            )
+        }
+        val cleanQuery = TextQuarantineSanitizer.stripControlAndAnsi(query).take(256)
+        if (cleanQuery.isEmpty()) {
+            return validationErrorOutcome("Search query is empty after control sanitization")
+        }
+        val svc = OmniAccessibilityService.currentInstance()
+            ?: return permissionRequiredOutcome(
+                "OMNI-VOICE AccessibilityService must be enabled for Android in-app search",
+                "Enable OMNI-VOICE in Android Accessibility Settings.",
+            )
+        if (!targetAppHint.isNullOrBlank()) {
+            OmniAccessibilityService.launchApplication(context, targetAppHint, focusAfterLaunch = true)
+        }
+        val (ok, detail) = svc.performInAppSearch(cleanQuery, submit, mode)
+        if (!ok) {
+            return when {
+                detail.startsWith("PRIVACY:") -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                        message = detail.removePrefix("PRIVACY:"),
+                        retryable = false,
+                    ),
+                )
+                detail.startsWith("TIER_3:") -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_3,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue,
+                        message = detail.removePrefix("TIER_3:"),
+                        retryable = false,
+                    ),
+                )
+                else -> BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_1,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.TARGET_NOT_FOUND.wireValue,
+                        message = detail.removePrefix("TARGET:"),
+                        retryable = false,
+                    ),
+                )
+            }
+        }
+        val parts = detail.split("|", limit = 3)
+        return BridgeExecutionOutcome(
+            ok = true,
+            securityTier = SecurityTier.TIER_1,
+            data = buildJsonObject {
+                put("searched", true)
+                put("submitted", submit)
+                put("strategyUsed", parts.getOrElse(0) { "uia_search_input" })
+                put("resolvedControl", "Search")
+                put("foregroundProcess", parts.getOrElse(1) { context.packageName })
+                put("windowTitle", parts.getOrElse(2) { "Active Window" })
+            },
+        )
+    }
+
     private fun queryActiveMediaTrack(): String? {
         if (!OmniNotificationListener.isConnected()) return null
         return runCatching {
@@ -1047,13 +1607,15 @@ class RealAndroidPlatformBridge(
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(
-                Dns { hostname ->
-                    val addrs = Dns.SYSTEM.lookup(hostname)
-                    val safe = addrs.filter { !isUnsafeNetworkAddress(it) }
-                    if (safe.isEmpty() || safe.size != addrs.size) {
-                        throw java.net.UnknownHostException("Blocked non-public DNS address for $hostname")
+                object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        val addrs = Dns.SYSTEM.lookup(hostname)
+                        val safe = addrs.filter { !isUnsafeNetworkAddress(it) }
+                        if (safe.isEmpty() || safe.size != addrs.size) {
+                            throw java.net.UnknownHostException("Blocked non-public DNS address for $hostname")
+                        }
+                        return safe
                     }
-                    safe
                 },
             )
             .build()
@@ -1645,6 +2207,34 @@ class ToolRegistry(
                     null
                 }
             }
+            "input.dictate" -> {
+                val pressEnter = boolOrDefault(args, "pressEnter", false)
+                val txt = strOrNull(args, "text").orEmpty()
+                if (pressEnter || txt.contains('\n') || txt.contains('\r')) {
+                    "Tier-2 confirmation required before dictating with Enter/Send."
+                } else {
+                    null
+                }
+            }
+            "input.shortcut" -> {
+                val action = strOrNull(args, "action")
+                if (action == "enter") {
+                    "Tier-2 confirmation required before pressing Enter/Return key."
+                } else if (action == "delete_selection") {
+                    "Tier-2 confirmation required before deleting current selection."
+                } else {
+                    null
+                }
+            }
+            "screen.find_text" -> {
+                val click = boolOrDefault(args, "click", false)
+                val q = strOrNull(args, "query")
+                if (click && PrivacyGuard.isTier2ClickLabel(q)) {
+                    "Tier-2 confirmation required before clicking matched screen text '$q'."
+                } else {
+                    null
+                }
+            }
             else -> null
         }
     }
@@ -1709,6 +2299,48 @@ class ToolRegistry(
             )
             "shell.safe_run" -> bridge.shellSafeRun(
                 commandId = strOrNull(args, "commandId").orEmpty(),
+            )
+            "browser.control" -> bridge.browserControl(
+                action = strOrNull(args, "action").orEmpty(),
+                query = strOrNull(args, "query"),
+                url = strOrNull(args, "url"),
+                youtubeCommand = strOrNull(args, "youtubeCommand"),
+                tabDirection = strOrNull(args, "tabDirection"),
+                tabIndex = intOrNull(args, "tabIndex"),
+                tabQuery = strOrNull(args, "tabQuery"),
+                browser = strOrNull(args, "browser"),
+                autoplay = boolOrDefault(args, "autoplay", true),
+            )
+            "input.dictate" -> bridge.inputDictate(
+                text = strOrNull(args, "text").orEmpty(),
+                pressEnter = boolOrDefault(args, "pressEnter", false),
+                targetAppHint = strOrNull(args, "targetAppHint"),
+            )
+            "input.shortcut" -> bridge.inputShortcut(
+                action = strOrNull(args, "action").orEmpty(),
+                repeat = intOrNull(args, "repeat") ?: 1,
+                targetAppHint = strOrNull(args, "targetAppHint"),
+            )
+            "input.scroll" -> bridge.inputScroll(
+                direction = strOrNull(args, "direction").orEmpty(),
+                amount = intOrNull(args, "amount") ?: 5,
+                coordinates = intListOrNull(args, "coordinates"),
+                targetAppHint = strOrNull(args, "targetAppHint"),
+            )
+            "screen.find_text" -> bridge.screenFindText(
+                query = strOrNull(args, "query").orEmpty(),
+                click = boolOrDefault(args, "click", false),
+                clickType = strOrNull(args, "clickType") ?: "single",
+                occurrence = intOrNull(args, "occurrence") ?: 1,
+                matchCase = boolOrDefault(args, "matchCase", false),
+                targetAppHint = strOrNull(args, "targetAppHint"),
+                confirmationNonce = strOrNull(args, "confirmationNonce"),
+            )
+            "ui.search" -> bridge.uiSearch(
+                query = strOrNull(args, "query").orEmpty(),
+                submit = boolOrDefault(args, "submit", true),
+                mode = strOrNull(args, "mode") ?: "auto",
+                targetAppHint = strOrNull(args, "targetAppHint"),
             )
             else -> BridgeExecutionOutcome(
                 ok = false,
@@ -2140,6 +2772,211 @@ class ToolRegistry(
                 ),
                 requiredOutputFields = listOf("commandId", "exitCode", "quarantinedStdout", "truncated"),
                 outputFields = listOf("commandId", "exitCode", "quarantinedStdout", "truncated"),
+            ),
+            ToolSpec(
+                name = "browser.control",
+                description = "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: YouTube search & direct play, player controls, tab switching, closed tab recovery, private windows, bookmarks, and history.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.WHEN_IDLE,
+                timeoutMs = 5000,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(
+                        name = "action",
+                        jsonType = "string",
+                        required = true,
+                        enumValues = listOf(
+                            "youtube_search_play",
+                            "youtube_control",
+                            "reopen_closed_tab",
+                            "switch_tab",
+                            "new_private_window",
+                            "open_bookmarks",
+                            "open_history",
+                        ),
+                    ),
+                    ToolParamSpec(name = "query", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 256),
+                    ToolParamSpec(name = "url", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 512),
+                    ToolParamSpec(
+                        name = "youtubeCommand",
+                        jsonType = "string",
+                        required = false,
+                        nullable = true,
+                        enumValues = listOf(
+                            "play_pause",
+                            "fullscreen",
+                            "theater",
+                            "mute",
+                            "captions",
+                            "skip_forward",
+                            "skip_backward",
+                            "next_video",
+                            "prev_video",
+                        ),
+                    ),
+                    ToolParamSpec(
+                        name = "tabDirection",
+                        jsonType = "string",
+                        required = false,
+                        nullable = true,
+                        enumValues = listOf("next", "prev"),
+                    ),
+                    ToolParamSpec(name = "tabIndex", jsonType = "integer", required = false, nullable = true, minimum = 1.0, maximum = 9.0),
+                    ToolParamSpec(name = "tabQuery", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 128),
+                    ToolParamSpec(
+                        name = "browser",
+                        jsonType = "string",
+                        required = false,
+                        nullable = true,
+                        enumValues = listOf("brave", "chrome", "msedge", "firefox"),
+                    ),
+                    ToolParamSpec(name = "autoplay", jsonType = "boolean", required = false),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                ),
+                requiredOutputFields = listOf("executed", "action", "browser", "targetUrl", "detail"),
+                outputFields = listOf("executed", "action", "browser", "targetUrl", "detail"),
+            ),
+            ToolSpec(
+                name = "input.dictate",
+                description = "Type spoken text directly into the focused non-sensitive field via Unicode keyboard input without modifying the clipboard.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.WHEN_IDLE,
+                timeoutMs = 4000,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(name = "text", jsonType = "string", required = true, minLength = 1, maxLength = 1000),
+                    ToolParamSpec(name = "pressEnter", jsonType = "boolean", required = false),
+                    ToolParamSpec(name = "targetAppHint", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 64),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                ),
+                requiredOutputFields = listOf("typed", "charCount", "pressedEnter", "foregroundProcess", "windowTitle"),
+                outputFields = listOf("typed", "charCount", "pressedEnter", "foregroundProcess", "windowTitle"),
+            ),
+            ToolSpec(
+                name = "input.shortcut",
+                description = "Execute safe universal OS window, virtual desktop, navigation, or editing keyboard shortcuts (Alt+Tab, snap left/right, virtual desktops, copy/paste/undo/save, page/zoom/back/escape) across the active workspace.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.WHEN_IDLE,
+                timeoutMs = 2500,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(
+                        name = "action",
+                        jsonType = "string",
+                        required = true,
+                        enumValues = listOf(
+                            "alt_tab",
+                            "prev_window",
+                            "snap_left",
+                            "snap_right",
+                            "maximize_window",
+                            "minimize_window",
+                            "show_desktop",
+                            "task_view",
+                            "virtual_desktop_next",
+                            "virtual_desktop_prev",
+                            "new_virtual_desktop",
+                            "copy",
+                            "paste",
+                            "cut",
+                            "select_all",
+                            "undo",
+                            "redo",
+                            "find",
+                            "save",
+                            "escape",
+                            "enter",
+                            "delete_selection",
+                            "page_up",
+                            "page_down",
+                            "home",
+                            "end",
+                            "back",
+                            "forward",
+                            "zoom_in",
+                            "zoom_out",
+                            "zoom_reset",
+                        ),
+                    ),
+                    ToolParamSpec(name = "repeat", jsonType = "integer", required = false, minimum = 1.0, maximum = 5.0),
+                    ToolParamSpec(name = "targetAppHint", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 64),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                ),
+                requiredOutputFields = listOf("executed", "action", "shortcutUsed", "foregroundProcess", "windowTitle", "repeatCount"),
+                outputFields = listOf("executed", "action", "shortcutUsed", "foregroundProcess", "windowTitle", "repeatCount"),
+            ),
+            ToolSpec(
+                name = "input.scroll",
+                description = "Scroll the active window or target pane up, down, left, or right smoothly via OS wheel/pointer scroll without requiring manual mouse interaction.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.SILENT,
+                timeoutMs = 2000,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(
+                        name = "direction",
+                        jsonType = "string",
+                        required = true,
+                        enumValues = listOf("up", "down", "left", "right"),
+                    ),
+                    ToolParamSpec(name = "amount", jsonType = "integer", required = false, minimum = 1.0, maximum = 20.0),
+                    ToolParamSpec(name = "coordinates", jsonType = "array", required = false, nullable = true, minItems = 2, maxItems = 2),
+                    ToolParamSpec(name = "targetAppHint", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 64),
+                ),
+                requiredOutputFields = listOf("scrolled", "direction", "amount", "foregroundProcess", "windowTitle", "coordinatesUsed"),
+                outputFields = listOf("scrolled", "direction", "amount", "foregroundProcess", "windowTitle", "coordinatesUsed"),
+            ),
+            ToolSpec(
+                name = "screen.find_text",
+                description = "Find visible words or phrases anywhere on the active screen/window via deep accessibility text and on-device OCR, returning bounding boxes and optionally clicking the matched word.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.WHEN_IDLE,
+                timeoutMs = 4500,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(name = "query", jsonType = "string", required = true, minLength = 1, maxLength = 128),
+                    ToolParamSpec(name = "click", jsonType = "boolean", required = false),
+                    ToolParamSpec(
+                        name = "clickType",
+                        jsonType = "string",
+                        required = false,
+                        enumValues = listOf("single", "double", "right"),
+                    ),
+                    ToolParamSpec(name = "occurrence", jsonType = "integer", required = false, minimum = 1.0, maximum = 10.0),
+                    ToolParamSpec(name = "matchCase", jsonType = "boolean", required = false),
+                    ToolParamSpec(name = "targetAppHint", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 64),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                ),
+                requiredOutputFields = listOf("found", "clicked", "matchCount", "selectedMatch", "matches", "foregroundProcess", "windowTitle"),
+                outputFields = listOf("found", "clicked", "matchCount", "selectedMatch", "matches", "foregroundProcess", "windowTitle"),
+            ),
+            ToolSpec(
+                name = "ui.search",
+                description = "Intelligently locate the Search box or Find input inside the currently active app or webpage (via UIA/Accessibility/OCR or find hotkey), type a search query, and submit the search.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.WHEN_IDLE,
+                timeoutMs = 4500,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(name = "query", jsonType = "string", required = true, minLength = 1, maxLength = 256),
+                    ToolParamSpec(name = "submit", jsonType = "boolean", required = false),
+                    ToolParamSpec(
+                        name = "mode",
+                        jsonType = "string",
+                        required = false,
+                        enumValues = listOf("auto", "search_box", "find_in_page"),
+                    ),
+                    ToolParamSpec(name = "targetAppHint", jsonType = "string", required = false, nullable = true, minLength = 1, maxLength = 64),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                ),
+                requiredOutputFields = listOf("searched", "submitted", "strategyUsed", "resolvedControl", "foregroundProcess", "windowTitle"),
+                outputFields = listOf("searched", "submitted", "strategyUsed", "resolvedControl", "foregroundProcess", "windowTitle"),
             ),
         )
 

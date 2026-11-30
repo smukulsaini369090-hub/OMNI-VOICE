@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 input/output schemas and registry for all 14 universal OMNI-VOICE tools."""
+"""Strict Pydantic v2 input/output schemas and registry for all 16 universal OMNI-VOICE tools."""
 
 from __future__ import annotations
 
@@ -119,6 +119,92 @@ class AllowedShellCommandId(StrEnum):
     DISK_FREE_SUMMARY = "disk_free_summary"
     AUDIO_DEVICES_LIST = "audio_devices_list"
     ACTIVE_PROCESSES_SUMMARY = "active_processes_summary"
+
+
+class BrowserControlAction(StrEnum):
+    YOUTUBE_SEARCH_PLAY = "youtube_search_play"
+    YOUTUBE_CONTROL = "youtube_control"
+    REOPEN_CLOSED_TAB = "reopen_closed_tab"
+    SWITCH_TAB = "switch_tab"
+    NEW_PRIVATE_WINDOW = "new_private_window"
+    OPEN_BOOKMARKS = "open_bookmarks"
+    OPEN_HISTORY = "open_history"
+
+
+class BrowserTarget(StrEnum):
+    BRAVE = "brave"
+    CHROME = "chrome"
+    MSEDGE = "msedge"
+    FIREFOX = "firefox"
+
+
+class YouTubeControlCommand(StrEnum):
+    PLAY_PAUSE = "play_pause"
+    FULLSCREEN = "fullscreen"
+    THEATER = "theater"
+    MUTE = "mute"
+    CAPTIONS = "captions"
+    SKIP_FORWARD = "skip_forward"
+    SKIP_BACKWARD = "skip_backward"
+    NEXT_VIDEO = "next_video"
+    PREV_VIDEO = "prev_video"
+
+
+class TabSwitchDirection(StrEnum):
+    NEXT = "next"
+    PREV = "prev"
+
+
+class ShortcutAction(StrEnum):
+    ALT_TAB = "alt_tab"
+    PREV_WINDOW = "prev_window"
+    SNAP_LEFT = "snap_left"
+    SNAP_RIGHT = "snap_right"
+    MAXIMIZE_WINDOW = "maximize_window"
+    MINIMIZE_WINDOW = "minimize_window"
+    SHOW_DESKTOP = "show_desktop"
+    TASK_VIEW = "task_view"
+    VIRTUAL_DESKTOP_NEXT = "virtual_desktop_next"
+    VIRTUAL_DESKTOP_PREV = "virtual_desktop_prev"
+    NEW_VIRTUAL_DESKTOP = "new_virtual_desktop"
+    COPY = "copy"
+    PASTE = "paste"
+    CUT = "cut"
+    SELECT_ALL = "select_all"
+    UNDO = "undo"
+    REDO = "redo"
+    FIND = "find"
+    SAVE = "save"
+    ESCAPE = "escape"
+    ENTER = "enter"
+    DELETE_SELECTION = "delete_selection"
+    PAGE_UP = "page_up"
+    PAGE_DOWN = "page_down"
+    HOME = "home"
+    END = "end"
+    BACK = "back"
+    FORWARD = "forward"
+    ZOOM_IN = "zoom_in"
+    ZOOM_OUT = "zoom_out"
+    ZOOM_RESET = "zoom_reset"
+
+
+class ScrollDirection(StrEnum):
+    UP = "up"
+    DOWN = "down"
+    LEFT = "left"
+    RIGHT = "right"
+
+
+class ScreenTextSource(StrEnum):
+    ACCESSIBILITY_TREE = "accessibility_tree"
+    SCREEN_OCR = "screen_ocr"
+
+
+class UiSearchMode(StrEnum):
+    AUTO = "auto"
+    SEARCH_BOX = "search_box"
+    FIND_IN_PAGE = "find_in_page"
 
 
 class AppLaunchInput(StrictBaseModel):
@@ -364,6 +450,164 @@ class ShellSafeRunOutput(StrictBaseModel):
     truncated: bool
 
 
+class BrowserControlInput(StrictBaseModel):
+    action: Annotated[
+        BrowserControlAction,
+        BeforeValidator(strict_enum_validator(BrowserControlAction)),
+    ]
+    query: str | None = Field(default=None, min_length=1, max_length=256)
+    url: str | None = Field(default=None, min_length=1, max_length=512)
+    youtube_command: (
+        Annotated[
+            YouTubeControlCommand,
+            BeforeValidator(strict_enum_validator(YouTubeControlCommand)),
+        ]
+        | None
+    ) = Field(alias="youtubeCommand", default=None)
+    tab_direction: (
+        Annotated[
+            TabSwitchDirection,
+            BeforeValidator(strict_enum_validator(TabSwitchDirection)),
+        ]
+        | None
+    ) = Field(alias="tabDirection", default=None)
+    tab_index: int | None = Field(alias="tabIndex", default=None, ge=1, le=9)
+    tab_query: str | None = Field(alias="tabQuery", default=None, min_length=1, max_length=128)
+    browser: (
+        Annotated[BrowserTarget, BeforeValidator(strict_enum_validator(BrowserTarget))] | None
+    ) = Field(default=None)
+    autoplay: bool = Field(default=True)
+    confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
+
+
+class BrowserControlOutput(StrictBaseModel):
+    executed: bool
+    action: str
+    browser: str
+    target_url: str | None = Field(alias="targetUrl")
+    detail: str | None
+
+
+class InputDictateInput(StrictBaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    press_enter: bool = Field(alias="pressEnter", default=False)
+    target_app_hint: str | None = Field(
+        alias="targetAppHint", default=None, min_length=1, max_length=64
+    )
+    confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
+
+
+class InputDictateOutput(StrictBaseModel):
+    typed: bool
+    char_count: int = Field(alias="charCount", ge=0, le=1000)
+    pressed_enter: bool = Field(alias="pressedEnter")
+    foreground_process: str = Field(alias="foregroundProcess")
+    window_title: str = Field(alias="windowTitle")
+
+
+class InputShortcutInput(StrictBaseModel):
+    action: Annotated[
+        ShortcutAction,
+        BeforeValidator(strict_enum_validator(ShortcutAction)),
+    ]
+    repeat: int = Field(default=1, ge=1, le=5)
+    target_app_hint: str | None = Field(
+        alias="targetAppHint", default=None, min_length=1, max_length=64
+    )
+    confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
+
+
+class InputShortcutOutput(StrictBaseModel):
+    executed: bool
+    action: str
+    shortcut_used: str = Field(alias="shortcutUsed")
+    foreground_process: str = Field(alias="foregroundProcess")
+    window_title: str = Field(alias="windowTitle")
+    repeat_count: int = Field(alias="repeatCount", ge=1, le=5)
+
+
+class InputScrollInput(StrictBaseModel):
+    direction: Annotated[
+        ScrollDirection,
+        BeforeValidator(strict_enum_validator(ScrollDirection)),
+    ]
+    amount: int = Field(default=5, ge=1, le=20)
+    coordinates: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
+    target_app_hint: str | None = Field(
+        alias="targetAppHint", default=None, min_length=1, max_length=64
+    )
+
+
+class InputScrollOutput(StrictBaseModel):
+    scrolled: bool
+    direction: str
+    amount: int = Field(ge=1, le=20)
+    foreground_process: str = Field(alias="foregroundProcess")
+    window_title: str = Field(alias="windowTitle")
+    coordinates_used: list[Annotated[int, Field(ge=0)]] | None = Field(
+        alias="coordinatesUsed", min_length=2, max_length=2
+    )
+
+
+class ScreenFindTextInput(StrictBaseModel):
+    query: str = Field(min_length=1, max_length=128)
+    click: bool = Field(default=False)
+    click_type: Annotated[ClickType, BeforeValidator(strict_enum_validator(ClickType))] = Field(
+        alias="clickType",
+        default=ClickType.SINGLE,
+    )
+    occurrence: int = Field(default=1, ge=1, le=10)
+    match_case: bool = Field(alias="matchCase", default=False)
+    target_app_hint: str | None = Field(
+        alias="targetAppHint", default=None, min_length=1, max_length=64
+    )
+    confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
+
+
+class ScreenTextMatch(StrictBaseModel):
+    matched_text: str = Field(alias="matchedText")
+    bounds: list[int] = Field(min_length=4, max_length=4)
+    center: list[int] = Field(min_length=2, max_length=2)
+    source: Annotated[
+        ScreenTextSource,
+        BeforeValidator(strict_enum_validator(ScreenTextSource)),
+    ]
+
+
+class ScreenFindTextOutput(StrictBaseModel):
+    found: bool
+    clicked: bool
+    match_count: int = Field(alias="matchCount", ge=0)
+    selected_match: ScreenTextMatch | None = Field(alias="selectedMatch")
+    matches: list[ScreenTextMatch]
+    foreground_process: str = Field(alias="foregroundProcess")
+    window_title: str = Field(alias="windowTitle")
+
+
+class UiSearchInput(StrictBaseModel):
+    query: str = Field(min_length=1, max_length=256)
+    submit: bool = Field(default=True)
+    mode: Annotated[
+        UiSearchMode,
+        BeforeValidator(strict_enum_validator(UiSearchMode)),
+    ] = Field(default=UiSearchMode.AUTO)
+    target_app_hint: str | None = Field(
+        alias="targetAppHint", default=None, min_length=1, max_length=64
+    )
+    confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
+
+
+class UiSearchOutput(StrictBaseModel):
+    searched: bool
+    submitted: bool
+    strategy_used: str = Field(alias="strategyUsed")
+    resolved_control: str | None = Field(alias="resolvedControl")
+    foreground_process: str = Field(alias="foregroundProcess")
+    window_title: str = Field(alias="windowTitle")
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """Canonical specification entry for a universal OMNI-VOICE MCP tool."""
@@ -591,6 +835,115 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
         idempotent=True,
         input_model=ShellSafeRunInput,
         output_model=ShellSafeRunOutput,
+    ),
+    ToolSpec(
+        name="browser.control",
+        description=(
+            "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: "
+            "YouTube search & direct play, player controls, tab switching, closed tab recovery, "
+            "private windows, bookmarks, and history."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "TIER_3 HARD-BLOCKED for non-HTTPS URLs, file://, javascript:, data:, private/SSRF "
+            "hosts, or browser password/credential internals; private window launches blank only."
+        ),
+        default_scheduling=SchedulingPolicy.WHEN_IDLE,
+        timeout_ms=5000,
+        idempotent=False,
+        input_model=BrowserControlInput,
+        output_model=BrowserControlOutput,
+    ),
+    ToolSpec(
+        name="input.dictate",
+        description=(
+            "Type spoken text directly into the focused non-sensitive field via Unicode "
+            "keyboard input without modifying the clipboard."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "TIER_2 mandatory 15s confirmation when pressEnter=true (or newline submit); "
+            "TIER_3 HARD-BLOCKED on terminals, shells, password inputs, incognito windows, "
+            "and banking/credential windows."
+        ),
+        default_scheduling=SchedulingPolicy.WHEN_IDLE,
+        timeout_ms=4000,
+        idempotent=False,
+        input_model=InputDictateInput,
+        output_model=InputDictateOutput,
+    ),
+    ToolSpec(
+        name="input.shortcut",
+        description=(
+            "Execute safe universal OS window, virtual desktop, navigation, or editing keyboard "
+            "shortcuts (Alt+Tab, snap left/right, virtual desktops, copy/paste/undo/save, "
+            "page/zoom/back/escape) across the active workspace."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "TIER_2 mandatory 15s confirmation when action is 'enter' or 'delete_selection'; "
+            "TIER_3 HARD-BLOCKED for editing/submit actions on terminals, shells, password "
+            "inputs, incognito windows, and all actions inside banking/credential windows."
+        ),
+        default_scheduling=SchedulingPolicy.WHEN_IDLE,
+        timeout_ms=2500,
+        idempotent=False,
+        input_model=InputShortcutInput,
+        output_model=InputShortcutOutput,
+    ),
+    ToolSpec(
+        name="input.scroll",
+        description=(
+            "Scroll the active window or target pane up, down, left, or right smoothly via "
+            "OS wheel/pointer scroll without requiring manual mouse interaction."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "TIER_3 HARD-BLOCKED inside privacy-redacted banking, password manager, or "
+            "incognito windows."
+        ),
+        default_scheduling=SchedulingPolicy.SILENT,
+        timeout_ms=2000,
+        idempotent=False,
+        input_model=InputScrollInput,
+        output_model=InputScrollOutput,
+    ),
+    ToolSpec(
+        name="screen.find_text",
+        description=(
+            "Find visible words or phrases anywhere on the active screen/window via deep "
+            "accessibility text and on-device OCR, returning bounding boxes and optionally "
+            "clicking the matched word."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "TIER_2 mandatory 15s confirmation when click=true and matched text contains "
+            "send/submit/pay/buy/checkout/delete/transfer/confirm; TIER_3 HARD-BLOCKED inside "
+            "privacy-redacted banking, password manager, credential, or incognito windows."
+        ),
+        default_scheduling=SchedulingPolicy.WHEN_IDLE,
+        timeout_ms=4500,
+        idempotent=False,
+        input_model=ScreenFindTextInput,
+        output_model=ScreenFindTextOutput,
+    ),
+    ToolSpec(
+        name="ui.search",
+        description=(
+            "Intelligently locate the Search box or Find input inside the currently active app "
+            "or webpage (via UIA/Accessibility/OCR or find hotkey), type a search query, and "
+            "submit the search."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "TIER_3 HARD-BLOCKED inside terminals, shells, password inputs, incognito windows, "
+            "and banking/credential windows."
+        ),
+        default_scheduling=SchedulingPolicy.WHEN_IDLE,
+        timeout_ms=4500,
+        idempotent=False,
+        input_model=UiSearchInput,
+        output_model=UiSearchOutput,
     ),
 )
 

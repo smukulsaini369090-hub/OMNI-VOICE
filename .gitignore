@@ -10,6 +10,9 @@ __pycache__/
 dist/
 build/
 
+# Compiled Windows launcher binary (source & icon remain tracked)
+OMNI-VOICE.exe
+
 # Secrets, certs & runtime state (pairs with ANTIGRAVITY SECURITY SHIELD below)
 *.crt
 certs/

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import ipaddress
 import json
@@ -214,22 +215,12 @@ def test_env_example_parses_cleanly_with_allowed_models_only(
     assert settings.local_only_mode is False
 
 
-def test_install_windows_task_ps1_parses_cleanly_with_powershell_parser() -> None:
-    ps1_path = REPO_ROOT / "scripts" / "install_windows_task.ps1"
-    assert ps1_path.is_file(), "scripts/install_windows_task.ps1 must exist"
-
-    script_text = ps1_path.read_text(encoding="utf-8")
-    for required_param in ("$Uninstall", "$TaskName", "$RepoRoot", "$PythonExe"):
-        assert required_param in script_text
-    assert "-ErrorAction Stop" in script_text
-    assert "-EncodedCommand" not in script_text
-    assert "Invoke-Expression" not in script_text
-    for pattern in _SECRET_PATTERNS:
-        assert not pattern.search(script_text)
-
+def _assert_ps1_parses_cleanly(ps1_path: Path, *, required: bool = True) -> None:
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if ps_exe is None:
-        pytest.skip("PowerShell executable not installed on host")
+        if required:
+            pytest.skip("PowerShell executable not installed on host")
+        return
 
     parse_cmd = (
         "$errors = $null; $tokens = $null; "
@@ -248,6 +239,22 @@ def test_install_windows_task_ps1_parses_cleanly_with_powershell_parser() -> Non
         timeout=15,
     )
     assert proc.returncode == 0, f"PowerShell syntax parse failed: {proc.stderr}\n{proc.stdout}"
+
+
+def test_install_windows_task_ps1_parses_cleanly_with_powershell_parser() -> None:
+    ps1_path = REPO_ROOT / "scripts" / "install_windows_task.ps1"
+    assert ps1_path.is_file(), "scripts/install_windows_task.ps1 must exist"
+
+    script_text = ps1_path.read_text(encoding="utf-8")
+    for required_param in ("$Uninstall", "$TaskName", "$RepoRoot", "$PythonExe"):
+        assert required_param in script_text
+    assert "-ErrorAction Stop" in script_text
+    assert "-EncodedCommand" not in script_text
+    assert "Invoke-Expression" not in script_text
+    for pattern in _SECRET_PATTERNS:
+        assert not pattern.search(script_text)
+
+    _assert_ps1_parses_cleanly(ps1_path)
 
 
 async def test_health_check_masks_keys_and_verifies_subsystems() -> None:
@@ -290,7 +297,7 @@ async def test_health_check_masks_keys_and_verifies_subsystems() -> None:
     assert report["gemini"]["selectedModel"] == "gemini-3.8-live"
     assert report["ollama"]["selectedModel"] == "qwen2.5:3b"
     assert report["windowsMcpSpoke"]["ok"] is True
-    assert report["windowsMcpSpoke"]["toolCount"] == 14
+    assert report["windowsMcpSpoke"]["toolCount"] == 20
 
 
 def test_start_omni_voice_ps1_parses_cleanly_and_references_hub() -> None:
@@ -306,25 +313,33 @@ def test_start_omni_voice_ps1_parses_cleanly_and_references_hub() -> None:
     for pattern in _SECRET_PATTERNS:
         assert not pattern.search(script_text)
 
-    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
-    if ps_exe is None:
-        pytest.skip("PowerShell executable not installed on host")
+    _assert_ps1_parses_cleanly(ps1_path)
 
-    parse_cmd = (
-        "$errors = $null; $tokens = $null; "
-        f"$content = [System.IO.File]::ReadAllText('{ps1_path.as_posix()}'); "
-        "[void][System.Management.Automation.Language.Parser]::ParseInput("
-        "$content, [ref]$tokens, [ref]$errors); "
-        "if ($errors.Count -gt 0) { "
-        "$errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 "
-        "}"
-    )
-    proc = subprocess.run(  # noqa: S603
-        [ps_exe, "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
-    assert proc.returncode == 0, f"PowerShell syntax parse failed: {proc.stderr}\n{proc.stdout}"
+
+async def test_build_windows_launcher_ps1_and_exe_self_check() -> None:
+    ps1_path = REPO_ROOT / "scripts" / "build_windows_launcher.ps1"
+    cs_path = REPO_ROOT / "scripts" / "OmniVoiceLauncher.cs"
+    assert ps1_path.is_file(), "scripts/build_windows_launcher.ps1 must exist"
+    assert cs_path.is_file(), "scripts/OmniVoiceLauncher.cs must exist"
+
+    script_text = ps1_path.read_text(encoding="utf-8")
+    assert "Invoke-Expression" not in script_text
+    assert "-EncodedCommand" not in script_text
+    for pattern in _SECRET_PATTERNS:
+        assert not pattern.search(script_text)
+
+    _assert_ps1_parses_cleanly(ps1_path, required=False)
+
+    launcher_exe = REPO_ROOT / "OMNI-VOICE.exe"
+    if sys.platform == "win32" and launcher_exe.is_file():
+        chk = await asyncio.create_subprocess_exec(
+            str(launcher_exe),
+            "--check",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(chk.communicate(), timeout=10.0)
+        assert chk.returncode == 0, (
+            f"OMNI-VOICE.exe --check failed: {stderr_b.decode()} {stdout_b.decode()}"
+        )
 

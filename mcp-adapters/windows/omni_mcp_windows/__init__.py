@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from omni_mcp_windows.navigation import WindowsNavigationController
 from omni_mcp_windows.notifications import WindowsNotificationObserver
 from omni_mcp_windows.screen_capture import ScreenCaptureService
+from omni_mcp_windows.screen_intelligence import WindowsScreenIntelligenceController
 from omni_mcp_windows.system_control import WindowsSystemController
 from omni_mcp_windows.uia_control import (
     UiNodeSnapshot,
@@ -41,7 +43,9 @@ __all__ = [
     "UiNodeSnapshot",
     "WindowSnapshot",
     "WindowsMcpServer",
+    "WindowsNavigationController",
     "WindowsNotificationObserver",
+    "WindowsScreenIntelligenceController",
     "WindowsSystemController",
     "WindowsToolError",
     "WindowsUiaController",

@@ -1,0 +1,87 @@
+name: OMNI-VOICE CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-tests:
+    name: Quality & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYSTRAY_BACKEND: dummy
+      LOCAL_ONLY_MODE: "true"
+      OMNI_ENABLE_DESKTOP_AUDIO: "false"
+      OMNI_AUTO_CONNECT_LIVE: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install headless audio and network tools (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libportaudio2 iputils-ping
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install workspace dependencies
+        run: uv sync --all-groups
+
+      - name: Lint with Ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Strict static type check with mypy
+        run: >-
+          uv run --no-sync mypy --strict
+          shared-contracts/shared_contracts
+          security-policy/security_policy
+          audio-pipeline/audio_pipeline
+          core-hub/core_hub
+          workers/workers
+          mcp-adapters/windows/omni_mcp_windows
+          mcp-adapters/macos/omni_mcp_macos
+          mcp-adapters/linux/omni_mcp_linux
+          scripts/tray_app.py
+          scripts/health_check.py
+          scripts/benchmark_latency.py
+          scripts/check_zero_stubs.py
+          scripts/generate_dev_certs.py
+          scripts/setup_models.py
+
+      - name: Run zero-stub and banned-primitive AST audit
+        run: uv run --no-sync python scripts/check_zero_stubs.py --strict-dirs
+
+      - name: Run pytest suite
+        run: uv run --no-sync pytest -v
+
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

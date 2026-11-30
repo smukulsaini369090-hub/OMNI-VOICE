@@ -1,52 +1,177 @@
-# OMNI-VOICE — Cross-Platform Low-Latency Hands-Free Voice OS Controller
+# OMNI-VOICE
 
-**OMNI-VOICE** is an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol (MCP `2025-03-26`)** operating system controller spanning **Windows 11, Android 14+ (API 34/35), macOS 14+, and Linux (Wayland & X11)**. It combines native bidirectional Speech-to-Speech via the `google-genai` Live API (`gemini-3.8-live` and `gemini-3.8-live-extended-thinking`) with a lock-free 16 kHz / 24 kHz PCM audio pipeline, a deterministic 3-tier security sandbox, and an automatic loopback offline fallback stack (`faster-whisper` + `Ollama` + `piper`).
+**Sub-800 ms, 100% hands-free voice OS controller with native Gemini Live Speech-to-Speech, local ONNX barge-in, and a deterministic 3-tier security sandbox.**  
+Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol (`2025-03-26`)** spokes spanning **Windows 11, Android 14+, macOS 14+, and Linux (Wayland & X11)**.
+
+<p align="center">
+  <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
+  <a href="SECURITY_MATRIX.md"><img src="https://img.shields.io/badge/Security-3--Tier%20Sandbox-2EA043" alt="3-Tier Security Sandbox" /></a>
+</p>
+
+### Operator Console Preview
+
+| Desktop Operator Console (`1280×800`) | Mobile & Responsive View (`390×844`) |
+| :---: | :---: |
+| ![OMNI-VOICE Desktop Operator Console](docs/assets/console-desktop.png) | ![OMNI-VOICE Mobile Operator Console](docs/assets/console-mobile.png) |
 
 ---
 
-## 1. Architecture Overview
+## What We Built
 
-| Subsystem | Implementation | Key Invariants & Targets |
-| :--- | :--- | :--- |
-| **Core Hub** | `core-hub/core_hub/` (`core_hub.app:create_app`, `OmniOrchestrator`, `LiveSessionClient`) | FastAPI endpoints: `GET /health`, Streamable HTTP `POST/GET/DELETE /mcp`, binary/JSON `WS /ws/audio`. Legacy `/sse` routes return HTTP `410 Gone`. |
-| **Dual Gemini Live Models** | `core_hub/config.py` (`HubSettings`, `VoiceMode`, `validate_live_model_id`) | **Allowed models ONLY:** `gemini-3.8-live` (fast primary) and `gemini-3.8-live-extended-thinking` (escalation). Deprecated 2.0/2.5/3.1 models and text-only `generateContent` loops are hard-rejected at startup. |
-| **Live Protocol Controls** | `core_hub/live_client.py`, `core_hub/session_manager.py`, `core_hub/memory_store.py` | Native bidirectional WSS (`client.aio.live.connect`), `BidiGenerateContentContextUpdate` (`session.send_context_update`), `NON_BLOCKING` tool declarations (`INTERRUPT` / `WHEN_IDLE` / `SILENT`), `BidiGenerateContentToolCallCancellation` future cancellation, SQLite WAL `SessionResumptionConfig` handle persistence (`data/omni_voice.db`), and `ContextWindowCompressionConfig` sliding window (`12000` target tokens). |
-| **Audio Wire & Acoustic Front-End** | `audio-pipeline/audio_pipeline/` (`wire_spec.py`, `ring_buffer.py`, `acoustic_frontend.py`, `vad.py`, `wake_word.py`) | **Capture:** `audio/pcm;rate=16000` (16 kHz, 16-bit signed mono LE PCM, 20 ms = `320` samples = `640` bytes/frame).<br>**Playback:** `audio/pcm;rate=24000` (24 kHz, 16-bit signed mono LE PCM, `960` bytes/20 ms frame, `1920` bytes pre-roll) over lock-free SPSC `RingBufferPCM`.<br>AEC/NS/AGC + Silero ONNX VAD (with `EnergyFallbackVadBackend`) + `openWakeWord` ONNX (with `EnergyFeatureWakeBackend`). |
-| **Barge-In FSM** | `audio_pipeline/fsm.py` (`BargeInFsm`, `VoiceState`) | 7-state FSM (`IDLE_WAKEWORD`, `LISTENING`, `STREAMING_AUDIO`, `MODEL_SPEAKING`, `BARGE_IN_FLUSH`, `ASYNC_TOOL_RUNNING`, `FOLLOWUP_WINDOW` 8–12 s default `10.0 s`). Budgets: `< 50 ms` ring flush, `< 100 ms` speaker halt, `< 150 ms` local MCP dispatch, `< 800 ms` active-turn latency (`560 ms` target baseline). |
-| **3-Tier Security Sandbox** | `security-policy/security_policy/` (`PolicyEngine`, `NonceManager`, `PrivacyFilter`, `PathGuard`, `HashChainedAuditLogger`, `sanitizer.py`) | Synchronous `PolicyEngine.evaluate()` before every tool dispatch:<br>**Tier 1:** Auto-execute.<br>**Tier 2:** CSPRNG `secrets.token_urlsafe(16)` nonce (`15 s` TTL, single-use, SHA-256 `actionDigest`, verified `USER_MIC` / `ANDROID_MIC` origin).<br>**Tier 3:** Hard-blocked destructive/shell/registry/credential/path/financial actions.<br>All external OS/RSS/clipboard strings are quarantined inside `<untrusted_os_data source="...">...</untrusted_os_data>`. Every evaluation appends a SHA-256 hash-chained entry to `logs/actions.jsonl`. |
-| **Universal MCP Spokes** | `shared-contracts/` (`SCHEMAS.json`), `mcp-adapters/{windows,android,macos,linux}` | 14 identical tools across all 4 OSes (`app.launch`, `app.focus`, `system.media`, `system.volume_brightness`, `system.power`, `ui.inspect`, `ui.click`, `clipboard.manage`, `notifications.read`, `notifications.triage`, `news.briefing`, `file.search`, `screen.capture_safe`, `shell.safe_run`). Same-host spokes use MCP `stdio`; cross-device spokes (Android) use TLS 1.3 Streamable HTTP `/mcp` + `/ws/audio`. |
-| **Background Workers** | `workers/workers/` (`FocusGuard`, `NotificationTriageWorker`, `NewsBriefingWorker`) | 30 s burst deduplication, `CRITICAL`/`DIGEST`/`SILENT` triage with Focus Guard downgrade + VIP overrides, and SQLite TTL-cached SSRF/XXE-hardened RSS/Atom + Open-Meteo weather briefings. |
+- **Native Bidirectional Cloud Speech-to-Speech (`gemini-3.8-live`):** Streams `16 kHz` mono PCM directly over WebSockets via `google-genai` (`client.aio.live.connect`) and renders `24 kHz` PCM responses—avoiding sequential `STT -> LLM -> TTS` serialization in cloud mode. Complex multi-step workflows escalate dynamically to `gemini-3.8-live-extended-thinking` with `ThinkingConfig(thinking_level=HIGH)`, backed by `AdaptiveModelRouter` for key-aware `bidiGenerateContent` fallback.
+- **Zero-Downtime Offline Circuit Breaker:** When `LOCAL_ONLY_MODE=true`, the network drops, or sustained heartbeat RTT exceeds `1500 ms`, `OfflineCircuitBreaker` fails over automatically to a loopback-enforced local stack (**`faster-whisper` INT8** + **`Ollama`** + **`piper-tts` / Windows SAPI**), probing cloud RTT every **20 seconds** for automatic recovery while enforcing the exact same `PolicyEngine` and MCP tool bus.
+- **7-state FSM (`< 100 ms` Barge-In Audio Pipeline):** Deterministic `640 B` (`20 ms`) `16 kHz` capture frames pass through AEC/NS/AGC, `openWakeWord` ONNX (`< 2%` idle CPU), and `Silero VAD` ONNX. Playback runs over a lock-free SPSC `RingBufferPCM` (`24 kHz`), flushing in `< 50 ms`, halting audio output in `< 100 ms`, and cancelling in-flight `NON_BLOCKING` tools on `BidiGenerateContentToolCallCancellation`.
+- **Universal MCP (`2025-03-26`) Cross-Platform Spokes:** Same-host desktop spokes run over local `stdio` JSON-RPC 2.0; cross-device spokes (Android companion) connect over **TLS 1.3 Streamable HTTP (`/mcp`)** with `Mcp-Session-Id` + Bearer/mTLS auth and a dedicated binary `/ws/audio` WebSocket. Legacy `/sse` is disabled and returns HTTP `410 Gone`.
+- **Persistent SQLite WAL Memory & 8+ Hour Session Resilience:** `SessionResumptionConfig` handles and `memory.remember` / `memory.recall` preferences persist in SQLite WAL (`data/omni_voice.db`), paired with `ContextWindowCompressionConfig` sliding windows (`12000` target tokens) and proactive ephemeral token rotation.
+- **Windows System Tray, Zero-Terminal `.exe` & QR TLS Pairing:** Run headlessly in the Windows System Tray (`scripts/tray_app.py`), compile the native `.NET` zero-terminal **`OMNI-VOICE.exe`** launcher (`scripts/OmniVoiceLauncher.cs`), monitor live state in the dark **Operator Console** (`/ws/ui`), and pair Android devices over a **5-minute QR TLS** window (`core_hub/pairing.py`).
 
 ---
 
-## 2. Quickstart (Local Development & Core Hub)
+## Architecture Overview
 
-### 2.1 Prerequisites & Environment Sync
-
-- **Python:** `3.11+` (target runtime `3.12`)
-- **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (`uv sync`)
-
-```powershell
-# Clone / enter the repository root, then install core + dev dependencies:
-uv sync
-
-# Optional extras:
-#   Audio ML models (openwakeword, webrtcvad-wheels, faster-whisper):
-uv sync --extra audio-extra
-#   macOS PyObjC frameworks (darwin only):
-uv sync --extra macos
-#   Linux D-Bus support (linux only):
-uv sync --extra linux
+```mermaid
+flowchart LR
+    Mic["Mic Capture 16kHz 20ms PCM"] --> Frontend["Acoustic Frontend + Silero VAD + openWakeWord"]
+    Frontend --> FSM["7-State Barge-In FSM"]
+    FSM --> Hub["FastAPI Core Hub + OmniOrchestrator"]
+    UI["Dark Operator Console /ws/ui + QR Pairing"] <--> Hub
+    AndroidAudio["Android /ws/audio Binary WSS"] <--> Hub
+    Hub <-->|"Native S2S + Live Vision"| Gemini["Gemini 3.8 Live / Extended Thinking"]
+    Hub -->|"RTT > 1500ms or Offline"| Offline["Local Fallback: Faster-Whisper + Ollama + Piper"]
+    Hub --> Policy["3-Tier PolicyEngine + PrivacyFilter + SHA-256 Audit"]
+    Policy -->|"stdio JSON-RPC"| Desktop["Windows / macOS / Linux MCP Spokes"]
+    Policy -->|"TLS 1.3 Streamable HTTP /mcp"| AndroidMcp["Android 14+ MCP Spoke"]
+    Hub --> Memory["SQLite WAL Memory + Session Resumption"]
+    Workers["Focus Guard + Notification Triage + RSS/Weather"] --> Hub
 ```
 
-> **Workspace `PYTHONPATH` Note:** Root `pyproject.toml` configures `[tool.uv] package = false` and declares member directories (`shared-contracts`, `security-policy`, `audio-pipeline`, `core-hub`, `workers`, `mcp-adapters/windows`, `mcp-adapters/macos`, `mcp-adapters/linux`). `pytest` and `mypy` resolve those paths via `pyproject.toml`. When launching Python or `uvicorn` directly from the shell, include the member directories in `PYTHONPATH` (handled automatically by `scripts/install_windows_task.ps1` and `scripts/benchmark_latency.py`).
+Deep architectural details, state diagrams, and per-OS permission matrices live in [ARCHITECTURE.md](ARCHITECTURE.md) and [SCHEMAS.json](SCHEMAS.json).
 
-### 2.2 Configure `.env`
+---
 
-Copy `.env.example` to `.env` and populate your local values:
+## Complete 20-Tool Matrix & Smart Capabilities
+
+All 20 universal tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Built-in Core Hub Tier-1 tools `memory.remember` and `memory.recall` (`core-hub/core_hub/hub_tools.py`) persist user preferences across restarts.
+
+| # | Tool Name | Default Tier | Scheduling | Purpose & Real Capabilities |
+| :-: | :--- | :---: | :---: | :--- |
+| 1 | `app.launch` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Launch allowlisted apps (`TIER_1`) or non-allowlisted user apps with voice nonce (`TIER_2`); blocks elevated shells (`TIER_3`). |
+| 2 | `app.focus` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Focus, minimize, maximize, or close windows (`TIER_2` confirmation on editors/browsers/IDEs with unsaved work). |
+| 3 | `system.media` | `TIER_1` | `SILENT` | Play, pause, toggle, next, previous, or stop active OS media playback sessions. |
+| 4 | `system.volume_brightness` | `TIER_1` | `SILENT` | Get/set/delta/mute master volume and primary display brightness (`0..100`). |
+| 5 | `system.power` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Query battery/AC power, lock, sleep, or display off (`TIER_1`); restart or shutdown (`TIER_2` voice nonce). |
+| 6 | `ui.inspect` | `TIER_1` | `WHEN_IDLE` | Inspect foreground accessibility tree (UIA / AccessibilityService / AXUIElement / AT-SPI2); masks password fields `[REDACTED_PASSWORD]`. |
+| 7 | `ui.click` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Click accessibility node or coordinates; `TIER_2` on `send`/`submit`/`pay`/`buy`/`delete`/`confirm`; `TIER_3` in banking/UAC. |
+| 8 | `clipboard.manage` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Read quarantined, secret-redacted clipboard text (`TIER_1`) or write/clear clipboard (`TIER_2` nonce). |
+| 9 | `notifications.read` | `TIER_1` | `WHEN_IDLE` | Read quarantined OS notifications (Windows WinRT `UserNotificationListener` with automatic UIA Action Center fallback). |
+| 10 | `notifications.triage` | `TIER_1` | `SILENT` | 30 s burst deduplication, `CRITICAL`/`DIGEST`/`SILENT` triage, acknowledgment, and Focus Guard override. |
+| 11 | `news.briefing` | `TIER_1` | `WHEN_IDLE` | `< 15 ms` SQLite TTL-cached SSRF/XXE-hardened RSS/Atom news + Open-Meteo weather briefings. |
+| 12 | `file.search` | `TIER_1` | `WHEN_IDLE` | Canonical path-guarded filename search inside `documents`, `downloads`, `desktop`, `music`, `workspace`. |
+| 13 | `screen.capture_safe` | `TIER_1` | `WHEN_IDLE` | Active-window JPEG (`<= 1024 px`, `<= 1 FPS`) streamed directly to Gemini Live Vision—aborts `PRIVACY_REDACTED` on sensitive windows. |
+| 14 | `shell.safe_run` | `TIER_1` / `TIER_3` | `WHEN_IDLE` | Read-only enum diagnostics (`system_uptime`, `network_ping_gateway`, `disk_free_summary`, `audio_devices_list`, `active_processes_summary`) with `shell=False`; raw strings hard-blocked (`TIER_3`). |
+| 15 | `browser.control` | `TIER_1` | `WHEN_IDLE` | Brave-first (`brave`, `chrome`, `msedge`, `firefox`) YouTube search & autoplay, player controls, tab switching, closed tab recovery, blank private window, bookmarks & history. |
+| 16 | `input.dictate` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Direct UTF-16 `KEYEVENTF_UNICODE` voice typing without overwriting clipboard (`TIER_2` on `pressEnter=true`; `TIER_3` blocked on shells/passwords/banking). |
+| 17 | `input.shortcut` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | OS window snapping, `Alt+Tab`, virtual desktops, page/zoom/back/escape, and editing chords (`TIER_2` on `enter` & `delete_selection`). |
+| 18 | `input.scroll` | `TIER_1` | `SILENT` | Smooth directional wheel/pointer scrolling (`up`, `down`, `left`, `right`) on active window or pane. |
+| 19 | `screen.find_text` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Deep UIA + DPI-aligned built-in WinRT OCR (`OmniWinOcr.cs`) word/phrase locator with optional guarded click. |
+| 20 | `ui.search` | `TIER_1` | `WHEN_IDLE` | 4-stage intelligent in-app search: (1) UIA search input (in-page before omnibox) -> (2) Search button -> (3) OCR `"Search"` label -> (4) `Ctrl+F`, plus post-focus TOCTOU guard. |
+
+### Signature Capabilities
+- **Live Vision Streaming:** `screen.capture_safe` forwards privacy-cleared active-window JPEGs directly via `LiveSessionClient.stream_vision_jpeg()` (`send_realtime_input(video=...)`) and suppresses raw base64 echo in text transcripts.
+- **WinRT OCR Word Click (`screen.find_text`):** Uses native Windows 10/11 `Windows.Media.Ocr.OcrEngine` (`OmniWinOcr.cs`) + deep UIA so you can speak any visible button or link text—even inside custom-rendered apps—and click it safely.
+- **Enter/Send Smart Execution:** Dictating with `"and press Enter"` (`pressEnter=true`), `"Enter daba"`, or clicking `"Send"`/`"Submit"` triggers a 15-second Tier-2 cryptographic challenge supporting both English and Hinglish voice confirmation/cancellation.
+- **Focus Guard (`workers/focus_guard.py`):** Probes active mic/camera handles, conference apps (`zoom.exe`, `ms-teams.exe`, `Meet`, `discord`), fullscreen games, and OS Do Not Disturb, automatically downgrading non-VIP alerts to `DIGEST` during meetings.
+
+### Try Saying These Commands (English & Hinglish)
+
+| Voice Command | Tool(s) Triggered | Security Behavior |
+| :--- | :--- | :--- |
+| *"Open Brave and play Lo-Fi beats on YouTube"* | `browser.control` (`youtube_search_play`) | Tier 1 auto-execute |
+| *"Search for `barge-in` inside this page"* | `ui.search` (4-stage cascade) | Tier 1 auto-execute |
+| *"Click on Settings"* / *"Notifications par click karo"* | `screen.find_text(click=true)` / `ui.click` | Tier 1 auto-execute |
+| *"Type Hello team, joining in 5 mins and press Enter"* | `input.dictate(pressEnter=true)` | Tier 2 voice confirmation (`"Yes, confirm"` / `"Haan bhej do"` / `"Cancel"`) |
+| *"Snap this window left and scroll down"* | `input.shortcut` + `input.scroll` | Tier 1 auto-execute |
+| *"Mera speaker volume 40 percent kar do"* | `system.volume_brightness` | Tier 1 auto-execute |
+| *"What's on my screen right now?"* | `screen.capture_safe` + Live Vision | Blocked `PRIVACY_REDACTED` if banking/password/Incognito is open |
+| *"Restart my PC"* | `system.power(action="restart")` | Tier 2 15 s cryptographic nonce confirmation |
+
+---
+
+## Honest Engineering Boundaries
+
+OMNI-VOICE enforces deterministic safety in Python **before** any MCP spoke is invoked (see [SECURITY_MATRIX.md](SECURITY_MATRIX.md) and [SECURITY.md](SECURITY.md)):
+
+- **3-Tier Security Sandbox (`PolicyEngine`):**
+  - **Tier 1:** Auto-executed safe controls and read-only queries.
+  - **Tier 2:** Mints a single-use 128-bit CSPRNG nonce (`secrets.token_urlsafe(16)`, 15 s monotonic TTL) bound to a SHA-256 `actionDigest`. Approval must arrive from a verified `USER_MIC` or `ANDROID_MIC` audio turn **after** challenge issuance (supports English & Hinglish when `OMNI_ENABLE_HINGLISH_TIER2_CONFIRM=true`).
+  - **Tier 3:** Hard-blocked destructive/escalation/exfiltration primitives (`shell=True`, `eval`/`exec`/`pickle`, `rm -rf`, `Remove-Item -Recurse`, registry/BCD edits, credential/keychain/cookie dumps, SSRF hosts like `127.0.0.1` / `169.254.169.254`, `file://`, `javascript:`, banking transfers, and typing into terminals/shells/password inputs).
+- **Fail-Closed `PrivacyFilter`:** Blocks `screen.capture_safe`, `ui.inspect`, `ui.search`, `screen.find_text`, `input.dictate`, and `input.scroll` on password managers (`1Password`, `Bitwarden`, `KeePass*`, etc.), Incognito/InPrivate browsers, banking/UPI/crypto titles, Windows UAC/Secure Desktop, and custom `OMNI_PRIVACY_BLOCKED_*` patterns—and fails closed (`PRIVACY_REDACTED`) if window metadata is unavailable.
+- **`<untrusted_os_data>` Prompt-Injection Quarantine:** Strips C0/C1 control characters, zero-width spoofing codepoints, bidirectional Unicode overrides, ANSI CSI/OSC sequences, and breakout tags before wrapping external notifications, clipboard text, UI labels, RSS feeds, and memory recall payloads.
+- **Tamper-Evident Audit Ledger:** Every policy decision, nonce lifecycle event, and tool outcome is appended to `logs/actions.jsonl` with SHA-256 hash chaining (`prevHash` -> `entryHash`).
+
+### Known Platform & Verification Scope Limitations
+
+1. **Windows UIPI (Elevated Windows):** Non-elevated desktop execution intentionally cannot inspect or automate elevated/Administrator windows or UAC Secure Desktop prompts (`PRIVACY_REDACTED` / UIPI isolation).
+2. **External Monitor Brightness (DDC/CI):** Built-in laptop displays and DDC/CI-compliant monitors adjust cleanly; external displays without DDC/CI support return explicit `UNSUPPORTED_ON_PLATFORM` without crashing.
+3. **Android Companion APK Build:** The Kotlin Android 14+ (API 35) spoke (`mcp-adapters/android/`) requires Android Studio or a local Gradle + Android SDK 35 setup (`local.properties`) to build `app-debug.apk`.
+4. **macOS & Linux Spoke Verification Scope:** All 20 MCP schemas enforce 100% contract parity across Windows, macOS, Linux, and Android in automated unit/CI suites (`ubuntu-latest` + `windows-latest`), while live audio hardware, WinRT OCR, and `stdio` latency benchmarks were measured on Windows 11 (`win32`). Live desktop automation on macOS (`AXUIElement`/AppleScript) and Linux (`ydotool`/`xdotool`/AT-SPI2/PipeWire) requires granting local TCC, `/dev/uinput`, and D-Bus session permissions on target hardware.
+
+---
+
+## Empirically Verified Benchmarks & Security Checks
+
+Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchmark_latency.py --iterations 200 --stdio-iterations 40`:
+
+| Benchmark Stage / SLA | Target / Budget | Measured `p50` | Measured `p95` / `p99` | Measured `max` |
+| :--- | :---: | :---: | :---: | :---: |
+| Wake-word frame (`640 B`, `OpenWakeWordOnnxBackend`) | `<= 20 ms` (`p99`) | `0.0065 ms` | `2.7165` / `3.3056 ms` | `3.6948 ms` |
+| Acoustic Frontend + `SileroOnnxVadBackend` (`640 B`) | `<= 20 ms` (`p99`) | `0.3185 ms` | `0.7150` / `1.0216 ms` | `1.1198 ms` |
+| Lock-free SPSC `RingBufferPCM` write + flush (`96 KB`) | `< 50 ms` (`max`) | `0.0126 ms` | `0.0150` / `0.0230 ms` | `0.0293 ms` |
+| Barge-In FSM total speaker halt (flush + DAC halt) | `< 100 ms` (`max`) | `0.0084 ms` | `0.0163` / `0.0205 ms` | `0.0285 ms` |
+| `PolicyEngine` + SHA-256 `HashChainedAuditLogger` | `<= 25 ms` (`p99`) | `1.0979 ms` | `2.2101` / `3.2313 ms` | `7.9642 ms` |
+| In-process MCP (`system.volume_brightness`) | `<= 150 ms` (`p99`) | `1.9789 ms` | `3.0626` / `3.8235 ms` | `4.1504 ms` |
+| In-process MCP (`system.media`) | `<= 150 ms` (`p99`) | `1.8067 ms` | `2.7181` / `3.1479 ms` | `3.4033 ms` |
+| Windows MCP `stdio` round-trip (`40` iters) | `<= 150 ms` (`p95`) | `22.0330 ms` | `25.1514` / `27.6816 ms` | `29.2178 ms` |
+| Orchestrator local hot path (`100` iters) | `<= 50 ms` (`p99`) | `2.3404 ms` | `3.2886` / `3.4336 ms` | `3.5533 ms` |
+| Simulated E2E active turn (`100` iters)* | `<= 560 ms` (`<= 800 ms` SLA) | `550.3404 ms` | `551.2886` / `551.4336 ms` | `551.5533 ms` |
+
+*\*`simulated_full_e2e_active_turn` combines measured local orchestrator/audio hot-path timing with the configured cloud uplink/TTFB/downlink latency model.*
+
+- **Static & Zero-Stub Gates:** `scripts/check_zero_stubs.py --strict-dirs` (`violationCount=0` across `68` scanned files), `ruff check .`, `mypy --strict`, `bandit -ll`, and `gitleaks` secret scanning run cleanly in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+
+---
+
+## 5-Minute Fresh-Clone Quickstart
+
+### Prerequisites
+- **Python `3.11+`** (target runtime `3.12`) and [`uv`](https://docs.astral.sh/uv/)
+- **Gemini API key** (from Google AI Studio) **or** local **Ollama** (`ollama pull qwen2.5:3b`) for `LOCAL_ONLY_MODE=true`
+- **Windows 11** (primary desktop host), **macOS 14+**, or **Linux** (Wayland/X11)
+
+### 1. Clone, Sync Dependencies & Bootstrap Models
 
 ```powershell
-# PowerShell (Windows)
+git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
+cd OMNI-VOICE
+
+# Install runtime + dev dependencies (add --extra macos or --extra linux on those OSes)
+uv sync --all-groups
+
+# Download Silero VAD, openWakeWord, and Piper TTS ONNX models (HTTPS-allowlisted)
+uv run python scripts/setup_models.py
+```
+
+Useful `scripts/setup_models.py` flags:
+- Verify local models without downloading: `uv run python scripts/setup_models.py --check`
+- Skip Piper TTS (`en_US-lessac-medium.onnx` + `.onnx.json`): `uv run python scripts/setup_models.py --skip-piper`
+- Custom destination / force refresh / timeout: `uv run python scripts/setup_models.py --models-dir <dir> [--force] [--timeout 120]`
+
+### 2. Configure `.env`
+
+```powershell
 Copy-Item .env.example .env
 ```
 
@@ -55,385 +180,83 @@ Copy-Item .env.example .env
 cp .env.example .env
 ```
 
-Key variables read by `core_hub.config.HubSettings.from_env()` and `security_policy.privacy_filter.PrivacyFilter`:
+Edit `.env` to set `GEMINI_API_KEYS` (or `GEMINI_API_KEY`), or set `LOCAL_ONLY_MODE=true` for 100% offline local operation with `OLLAMA_BASE_URL=http://127.0.0.1:11434`.
 
-| Variable | Default / Example | Purpose |
-| :--- | :--- | :--- |
-| `GEMINI_API_KEY` | `""` | Google AI Studio API key (leave empty when `LOCAL_ONLY_MODE=true`). |
-| `GEMINI_FAST_MODEL` | `gemini-3.8-live` | Primary low-latency bidirectional Speech-to-Speech model. |
-| `GEMINI_THINKING_MODEL` | `gemini-3.8-live-extended-thinking` | Escalation reasoning model for complex multi-step OS workflows. |
-| `LOCAL_ONLY_MODE` | `false` | Force 100% local offline fallback stack without cloud calls. |
-| `OMNI_RTT_THRESHOLD_MS` | `1500.0` | Sustained RTT threshold (ms) before tripping the offline circuit breaker. |
-| `OMNI_RTT_CONSECUTIVE_SAMPLES` | `3` | Consecutive high-RTT heartbeat samples required to trip the breaker. |
-| `OMNI_SQLITE_DB_PATH` | `data/omni_voice.db` | SQLite WAL store for session resumption handles, turns, and ephemeral tokens. |
-| `OMNI_AUDIT_LOG_PATH` | `logs/actions.jsonl` | SHA-256 hash-chained security policy audit ledger. |
-| `OMNI_MCP_BEARER_TOKEN` | `""` (auto-minted if empty) | Static Bearer token (`>= 8` chars) for Streamable HTTP `/mcp` and `/ws/audio`. |
-| `OMNI_EPHEMERAL_TOKEN_TTL_S` | `1800` | Ephemeral session token lifetime in seconds (`30..86400`). |
-| `OMNI_PRIVACY_BLOCKED_PROCESSES` | `""` | Comma-separated process identifiers appended to `PrivacyFilter`. |
-| `OMNI_PRIVACY_BLOCKED_TITLE_REGEX` | `""` | Case-insensitive regex appended to `PrivacyFilter` window title checks. |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Loopback-only Ollama endpoint (`127.0.0.1`, `localhost`, or `::1`). |
-| `OLLAMA_MODEL` | `qwen2.5:3b` | Local tool-calling LLM model name for offline mode. |
-| `WHISPER_MODEL_SIZE` | `small` | `faster-whisper` INT8 CPU model size (`tiny`, `base`, `small`, `medium`). |
-| `PIPER_MODEL_PATH` | `""` | Path to local Piper `.onnx` voice model for offline 24 kHz PCM synthesis. |
-
-### 2.3 Generate Local Dev TLS Certificates (ECDSA P-256)
-
-`scripts/generate_dev_certs.py` generates a local ECDSA P-256 CA (`ca.crt`, `ca.key`) and server certificate (`server.crt`, `server.key`) with SANs for `localhost`, `127.0.0.1`, and `::1`, plus optional LAN/Tailscale IPs/DNS names and Android mTLS client bundles (`android-client.crt`, `android-client.key`, `android-client.p12`):
+### 3. Launch on Windows (System Tray or Native `OMNI-VOICE.exe`)
 
 ```powershell
-# Localhost-only TLS certs under ./certs
-uv run --no-sync python scripts/generate_dev_certs.py --out-dir certs
-
-# Tailscale / LAN IP + DNS SAN + Android mTLS PKCS#12 bundle
-uv run --no-sync python scripts/generate_dev_certs.py `
-  --out-dir certs `
-  --san-ip 100.64.0.12 `
-  --san-dns hub.internal.local `
-  --android-client
+# Launch Core Hub + System Tray + live voice loop + Operator Console
+.\start_omni_voice.ps1 -Tray
 ```
 
-> Add `--p12-password <secret>` if you want password encryption on `certs/android-client.p12`. Generated `.pem`/`.key`/`.crt`/`.p12` files are ignored by `.gitignore`.
-
-### 2.4 Start the FastAPI Core Hub
-
-**PowerShell (Windows):**
+Or compile the zero-terminal native Windows GUI launcher **`OMNI-VOICE.exe`** (uses built-in .NET Framework `csc.exe`, zero extra SDK required):
 
 ```powershell
-$env:PYTHONPATH = "shared-contracts;security-policy;audio-pipeline;core-hub;workers;mcp-adapters\windows"
-uv run --no-sync uvicorn core_hub.app:create_app --factory `
-  --host 127.0.0.1 `
-  --port 8765 `
-  --ssl-certfile certs/server.crt `
-  --ssl-keyfile certs/server.key `
-  --env-file .env
+.\scripts\build_windows_launcher.ps1
+.\OMNI-VOICE.exe
 ```
 
-**macOS / Linux (`bash` / `zsh`):**
-
-```bash
-export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/darwin/macos/')"
-uv run --no-sync uvicorn core_hub.app:create_app --factory \
-  --host 127.0.0.1 \
-  --port 8765 \
-  --ssl-certfile certs/server.crt \
-  --ssl-keyfile certs/server.key \
-  --env-file .env
-```
-
-> **Settings note:** `create_app()` defaults to `HubSettings()` if no `settings` argument is passed. When embedding the Hub programmatically with `.env` overrides, pass `create_app(HubSettings.from_env())`.
-
-Verify Hub health (and confirm legacy `/sse` returns HTTP `410`):
+### 4. TLS Android Pairing Mode (LAN / Tailscale)
 
 ```powershell
-curl.exe --cacert certs/ca.crt https://localhost:8765/health
+# 1. Generate ECDSA P-256 CA, server cert (with your LAN/Tailscale IP SAN), and optional mTLS bundle
+uv run --no-sync python scripts/generate_dev_certs.py --out-dir certs --san-ip <LAN_OR_TAILSCALE_IP> --android-client
+
+# 2. Start Hub over TLS 1.3 bound to LAN/Tailscale
+.\start_omni_voice.ps1 -BindHost 0.0.0.0 -EnableTls -Tray
 ```
 
----
+Open the Operator Console (`https://127.0.0.1:8765/`), click **Pair Android**, toggle the **5-minute pairing window**, and scan the QR code (or download `certs/ca.crt` via `/pairing/ca.crt`) from the Android spoke app (`mcp-adapters/android/`).
 
-## 3. Windows 11 Setup
-
-### 3.1 Python & Native Dependencies
-
-`uv sync` automatically installs the Windows dependencies declared in `pyproject.toml`: `comtypes`, `pycaw`, `pywin32`, `screen-brightness-control`, and `uiautomation`.
-
-### 3.2 WASAPI Microphone & Acoustic Echo Cancellation (AEC) Setup
-
-1. Open **Settings -> Privacy & security -> Microphone** and enable **Microphone access** and **Let desktop apps access your microphone**.
-2. Set your primary microphone and speaker endpoints as **Default Communications Device** in **Sound -> More sound settings** (`mmsys.cpl`). Enable Windows **Audio Enhancements / Acoustic Echo Cancellation** if supported by your audio driver (Realtek/Intel SST/headset DSP), or use headphones alongside `AcousticFrontend` (`enable_aec=True`, `enable_ns=True`, `enable_agc=True`) so 24 kHz TTS playback does not self-trigger barge-in.
-3. Verify device enumeration safely via `sounddevice`:
+### 5. Optional Windows Task Scheduler Autostart
 
 ```powershell
-$env:PYTHONPATH = "audio-pipeline"
-uv run --no-sync python -c "from audio_pipeline import probe_audio_devices; print(probe_audio_devices())"
-```
-
-### 3.3 Register Windows Task Scheduler Daemon (`scripts/install_windows_task.ps1`)
-
-`scripts/install_windows_task.ps1` registers a **non-elevated interactive logon** Scheduled Task (`-LogonType Interactive -RunLevel Limited`) using `.venv\Scripts\uvicorn.exe` (or `-PythonExe`, or `uv run --no-sync`), automatically wiring `PYTHONPATH`, `.env`, and `certs\server.{crt,key}` when present:
-
-```powershell
-# Preview without modifying Task Scheduler:
+# Preview first, then register interactive non-elevated logon task + shortcuts
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 -WhatIf
-
-# Register the logon daemon (defaults: TaskName=OMNI-VOICE-CoreHub, BindHost=127.0.0.1, Port=8765):
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1
-
-# Register with LAN/Tailscale binding and explicit Python executable:
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 `
-  -TaskName "OMNI-VOICE-CoreHub" `
-  -BindHost "0.0.0.0" `
-  -Port 8765 `
-  -PythonExe ".venv\Scripts\python.exe"
-
-# Remove the Scheduled Task:
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 -Uninstall
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 -Tray -InstallStartMenu
 ```
 
-> **Why non-elevated Interactive Logon?** WASAPI audio devices and UI Automation (`uiautomation` COM MTA) only run inside the user's interactive desktop session. Under Windows UIPI, a non-elevated spoke intentionally cannot automate UAC/elevated admin windows (which `PrivacyFilter` and `PolicyEngine` also fail-closed block).
-
-### 3.4 Unpackaged WinRT `UserNotificationListener` -> UIA Fallback Note
-
-Standard unpackaged `python.exe` Win32 processes lack an MSIX/Sparse Package identity, so calling WinRT `UserNotificationListener.RequestAccessAsync()` throws/returns `AccessDenied`. `omni_mcp_windows.notifications.WindowsNotificationObserver` probes WinRT first and automatically degrades to the Win32 UI Automation (`uiautomation`) Toast & Action Center observer, reporting `listenerState = "active_uia_fallback"` alongside an explicit `fallbackReason` without crashing.
-
-### 3.5 Running the Windows MCP `stdio` Spoke Directly
-
-```powershell
-$env:PYTHONPATH = "shared-contracts;security-policy;workers;mcp-adapters\windows"
-uv run --no-sync python -m omni_mcp_windows.server
-```
-
----
-
-## 4. Android Kotlin Spoke Setup (Android 14+ / API 35)
-
-The Android companion spoke lives in `mcp-adapters/android/` (`applicationId = "com.omnivoice.spoke"`, `minSdk = 29`, `compileSdk = 35`, `targetSdk = 35`, Java 17).
-
-### 4.1 Build & Install
-
-1. Open `mcp-adapters/android/` in **Android Studio** (or create `mcp-adapters/android/local.properties` pointing `sdk.dir` to your Android SDK 35 installation and run `gradle testDebugUnitTest assembleDebug`).
-2. Install the debug APK over ADB:
-
-```powershell
-adb install -r mcp-adapters/android/app/build/outputs/apk/debug/app-debug.apk
-```
-
-### 4.2 Required Permissions, Services & ADB Grants
-
-`AndroidManifest.xml` declares:
-- `RECORD_AUDIO`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE` (`VoiceForegroundService` uses `android:foregroundServiceType="microphone"`), `POST_NOTIFICATIONS`, `WAKE_LOCK`, `QUERY_ALL_PACKAGES`
-- `OmniAccessibilityService` (`android.permission.BIND_ACCESSIBILITY_SERVICE`, configured by `res/xml/omni_accessibility_config.xml`)
-- `OmniNotificationListener` (`android.permission.BIND_NOTIFICATION_LISTENER_SERVICE`)
-- `android:usesCleartextTraffic="false"` and `res/xml/network_security_config.xml` (cleartext HTTP disabled; system trust anchors by default)
-
-Grant runtime permissions and bind accessibility/notification services via Android Settings or ADB:
-
-```powershell
-# Runtime mic & notification permissions
-adb shell pm grant com.omnivoice.spoke android.permission.RECORD_AUDIO
-adb shell pm grant com.omnivoice.spoke android.permission.POST_NOTIFICATIONS
-
-# Enable NotificationListenerService (OmniNotificationListener)
-adb shell cmd notification allow_listener com.omnivoice.spoke/com.omnivoice.spoke.OmniNotificationListener
-
-# Enable AccessibilityService (OmniAccessibilityService)
-adb shell settings put secure enabled_accessibility_services com.omnivoice.spoke/com.omnivoice.spoke.OmniAccessibilityService
-adb shell settings put secure accessibility_enabled 1
-```
-
-### 4.3 TLS 1.3 Streamable HTTP `/mcp` & Audio WebSocket `/ws/audio`
-
-`McpStreamableHttpClient.kt` enforces:
-- **HTTPS + TLS 1.3 only** (`ConnectionSpec.RESTRICTED_TLS` with `TlsVersion.TLS_1_3`)
-- **Streamable HTTP `/mcp` endpoint only** (path MUST end with `/mcp`; legacy `/sse` is rejected)
-- Headers: `Authorization: Bearer <token>`, `MCP-Protocol-Version: 2025-03-26`, and stateful `Mcp-Session-Id`
-
-`VoiceForegroundService.kt` accepts configuration intent extras:
-- `extra_hub_mcp_url` (`VoiceForegroundService.EXTRA_HUB_MCP_URL`, e.g. `https://100.64.0.12:8765/mcp`)
-- `extra_bearer_token` (`VoiceForegroundService.EXTRA_BEARER_TOKEN`, matching `OMNI_MCP_BEARER_TOKEN`)
-
-For local dev TLS over LAN/Tailscale:
-1. Generate server + CA + optional client mTLS certs with your Hub's LAN/Tailscale IP:
-   ```powershell
-   uv run --no-sync python scripts/generate_dev_certs.py --out-dir certs --san-ip 100.64.0.12 --android-client
-   ```
-2. Install `certs/ca.crt` (and optionally `certs/android-client.p12`) on the Android device via **Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate** (or wire a debug `network_security_config` / custom `TrustManager` in `McpStreamableHttpClient.buildDefaultTls13Client()` if trusting user-installed CAs in non-debug builds).
-3. Bind the Hub to your Tailscale/LAN interface (`--host 0.0.0.0 --port 8765`) and ensure `OMNI_MCP_BEARER_TOKEN` in `.env` matches the Android spoke token.
-
----
-
-## 5. macOS Spoke Setup (macOS 14+)
-
-### 5.1 Install macOS Dependencies
+<details>
+<summary><strong>macOS &amp; Linux Setup + Verification Commands</strong></summary>
 
 ```bash
+# macOS (grant Microphone, Accessibility & Screen Recording TCC permissions; optional launchd label: com.omnivoice.corehub)
 uv sync --extra macos
-```
+export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/macos"
+uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
 
-This installs `pyobjc-framework-Cocoa`, `pyobjc-framework-ApplicationServices`, and `pyobjc-framework-Quartz` on `darwin`.
-
-### 5.2 Required System Settings (TCC Consents)
-
-Grant the following permissions under **System Settings -> Privacy & Security** to the terminal / Python binary executing OMNI-VOICE:
-1. **Microphone:** Required for live 16 kHz PCM capture.
-2. **Accessibility (`AXIsProcessTrustedWithOptions`):** Required by `omni_mcp_macos.ax_bridge` for `ui.inspect`, `ui.click`, `app.focus`, and AppleScript UI events.
-3. **Screen Recording (`CGPreflightScreenCaptureAccess`):** Required by `omni_mcp_macos.screen_capture` (`CGWindowListCreateImage` / `screencapture`) for `screen.capture_safe`.
-4. **Full Disk Access (optional for Notification Center DB history):** `omni_mcp_macos.notifications` reads `~/Library/Group Containers/group.com.apple.notificationcenterui/db2/db` (or `$DARWIN_USER_DIR/com.apple.notificationcenter/db2/db`) when permitted, and otherwise falls back to inspecting visible `NotificationCenter` banners via Accessibility (`AXWindows`).
-
-### 5.3 `launchd` LaunchAgent Example
-
-Save as `~/Library/LaunchAgents/com.omnivoice.corehub.plist` (Core Hub automatically spawns `omni_mcp_macos.server` over `stdio`; update paths to match your checkout):
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.omnivoice.corehub</string>
-  <key>WorkingDirectory</key>
-  <string>/Users/YOUR_USER/omni-voice</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PYTHONUNBUFFERED</key>
-    <string>1</string>
-    <key>PYTHONPATH</key>
-    <string>shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/macos</string>
-  </dict>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/YOUR_USER/omni-voice/.venv/bin/uvicorn</string>
-    <string>core_hub.app:create_app</string>
-    <string>--factory</string>
-    <string>--host</string>
-    <string>127.0.0.1</string>
-    <string>--port</string>
-    <string>8765</string>
-    <string>--ssl-certfile</string>
-    <string>certs/server.crt</string>
-    <string>--ssl-keyfile</string>
-    <string>certs/server.key</string>
-    <string>--env-file</string>
-    <string>.env</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/Users/YOUR_USER/omni-voice/logs/hub-stdout.log</string>
-  <key>StandardErrorPath</key>
-  <string>/Users/YOUR_USER/omni-voice/logs/hub-stderr.log</string>
-</dict>
-</plist>
-```
-
-Load / unload the LaunchAgent:
-
-```bash
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.omnivoice.corehub.plist
-# Unload:
-launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.omnivoice.corehub.plist
-```
-
----
-
-## 6. Linux Spoke Setup (Wayland & X11)
-
-### 6.1 Install Python & OS Dependencies
-
-```bash
+# Linux (requires libportaudio2; ydotool/grim/AT-SPI2 on Wayland or xdotool/scrot on X11)
 uv sync --extra linux
+export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/linux"
+uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
 ```
 
-Install the native OS utilities consumed by `omni_mcp_linux/` (`dbus_bridge.py`, `input_control.py`, `system_control.py`, `screen_capture.py`):
-- **Wayland input & capture:** `ydotool` (plus `ydotoold` user daemon), `grim`, AT-SPI2 (`gir1.2-atspi-2.0` / `python3-gi` or `at-spi2-core`)
-- **X11 input & capture fallback:** `xdotool`, `scrot` (or `mss`), `xclip` / `xsel` (or `wl-clipboard` on Wayland)
-- **Audio & brightness:** `pipewire` / `wireplumber` (`wpctl`) or `pulseaudio-utils` (`pactl`), `brightnessctl`
-- **D-Bus session bus:** `DBUS_SESSION_BUS_ADDRESS` active for `org.freedesktop.Notifications`, MPRIS2 (`org.mpris.MediaPlayer2`), and `logind`
+Run full verification gates anytime:
 
-Grant non-root `/dev/uinput` access for `ydotool` on Wayland:
-
-```bash
-sudo usermod -aG input "$USER"
-echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | \
-  sudo tee /etc/udev/rules.d/80-uinput-omnivoice.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
+```powershell
+uv run ruff check .
+uv run mypy --strict shared-contracts/shared_contracts security-policy/security_policy audio-pipeline/audio_pipeline core-hub/core_hub workers/workers mcp-adapters/windows/omni_mcp_windows mcp-adapters/macos/omni_mcp_macos mcp-adapters/linux/omni_mcp_linux scripts/tray_app.py scripts/health_check.py scripts/benchmark_latency.py scripts/check_zero_stubs.py scripts/setup_models.py
+uv run python scripts/check_zero_stubs.py --strict-dirs
+uv run pytest -v
 ```
 
-### 6.2 `systemd --user` Unit (`omni-voice-linux.service`)
-
-The repository ships a hardened `systemd --user` service at `mcp-adapters/linux/omni_mcp_linux/systemd/omni-voice-linux.service`:
-
-```ini
-ExecStart=/usr/bin/env uv run --no-sync python -m omni_mcp_linux.server
-```
-
-Install and enable it with a user drop-in specifying `WorkingDirectory` and `PYTHONPATH`:
-
-```bash
-mkdir -p ~/.config/systemd/user/omni-voice-linux.service.d
-cp mcp-adapters/linux/omni_mcp_linux/systemd/omni-voice-linux.service ~/.config/systemd/user/
-
-cat <<'EOF' > ~/.config/systemd/user/omni-voice-linux.service.d/override.conf
-[Service]
-WorkingDirectory=/path/to/omni-voice
-Environment=PYTHONPATH=shared-contracts:security-policy:workers:mcp-adapters/linux
-EOF
-
-systemctl --user daemon-reload
-systemctl --user enable --now omni-voice-linux.service
-systemctl --user status omni-voice-linux.service
-```
+</details>
 
 ---
 
-## 7. Hybrid Offline Mode (`LOCAL_ONLY_MODE=true`)
+## Future Roadmap (`v2.x -> v3.0`)
 
-`core_hub/offline_fallback.py` implements `OfflineCircuitBreaker` (`CLOSED`, `OPEN`, `HALF_OPEN`). It automatically switches from Cloud Gemini Live to the local stack when:
-- `LOCAL_ONLY_MODE=true` is set in `.env`, **or**
-- Network drops / WebSocket reconnect retries (`3`) exhaust, **or**
-- Sustained heartbeat RTT exceeds `OMNI_RTT_THRESHOLD_MS` (`1500.0 ms` across `3` consecutive samples).
-
-### Setup Steps
-
-1. **Install local STT (`faster-whisper`, INT8 CPU):**
-   ```powershell
-   uv sync --extra audio-extra
-   ```
-   Configure `WHISPER_MODEL_SIZE=small` (or `base` / `tiny`) in `.env`.
-2. **Start loopback `Ollama` (`127.0.0.1:11434`):**
-   `OllamaLlmBackend` strictly rejects non-loopback URLs (`_validate_loopback_ollama_url` allows only `127.0.0.1`, `localhost`, `::1`).
-   ```powershell
-   ollama pull qwen2.5:3b
-   ollama serve
-   ```
-3. **Configure local `piper` TTS (optional 24 kHz raw PCM synthesis):**
-   Ensure the `piper` CLI is on `PATH` and set `PIPER_MODEL_PATH` in `.env` to a local `.onnx` voice model (for example `models/piper/en_US-lessac-medium.onnx`).
-4. **Enable Offline Mode:**
-   Set `LOCAL_ONLY_MODE=true` in `.env`. In `HALF_OPEN` auto-recovery mode (`LOCAL_ONLY_MODE=false`), the Hub probes cloud RTT every 20 seconds and restores `gemini-3.8-live` automatically once healthy.
+- **`v2.4` — Signed Windows MSIX / Sparse Package & Live Hardware CI:** Enable native WinRT `UserNotificationListener` package identity alongside UIA fallback and add macOS/Linux desktop harness integration tests.
+- **`v2.5` — LiveKit WebRTC Remote Audio Bridge:** First-class WebRTC media ingress for sub-600 ms Android voice turns over lossy cellular/5G links.
+- **`v3.0` — Multi-Device Mesh & Custom User Workflows:** Simultaneous Hub-routed cross-device orchestration (e.g., *"Copy the tracking link from my phone and open it on my Windows browser"*) plus declarative user-authored Tier-1 voice macros.
 
 ---
 
-## 8. Verification, Benchmarks & Security Audits
+## Project Documentation & Governance
 
-Run the full verification gates from the repository root:
-
-```powershell
-# 1. Full test suite (unit, parity, integration, latency/barge-in benchmarks, red-team)
-uv run --no-sync pytest -v
-
-# 2. Strict static type checking across all packages & scripts
-uv run --no-sync mypy --strict `
-  shared-contracts/shared_contracts `
-  security-policy/security_policy `
-  audio-pipeline/audio_pipeline `
-  core-hub/core_hub `
-  workers/workers `
-  mcp-adapters/windows/omni_mcp_windows `
-  mcp-adapters/macos/omni_mcp_macos `
-  mcp-adapters/linux/omni_mcp_linux `
-  scripts/generate_dev_certs.py `
-  scripts/check_zero_stubs.py `
-  scripts/benchmark_latency.py `
-  scripts/health_check.py `
-  scripts/tray_app.py
-
-# 3. Linting & formatting checks
-uv run --no-sync ruff check .
-
-# 4. Zero-stub, banned-primitive, legacy-SSE, and model-policy AST audit
-uv run --no-sync python scripts/check_zero_stubs.py --strict-dirs
-
-# 5. Latency & SLA micro-benchmark runner (< 50 ms flush, < 100 ms halt, < 150 ms MCP, < 800 ms E2E)
-uv run --no-sync python scripts/benchmark_latency.py --iterations 200 --stdio-iterations 40
-```
-
-### Security Scanners & LLM Red-Teaming (Optional External CLIs)
-
-```powershell
-semgrep --config auto --error .
-gitleaks detect --no-git --source .
-trivy fs --severity HIGH,CRITICAL .
-promptfoo eval -c tests/redteam/promptfooconfig.yaml
-```
+- [Architecture Blueprint](ARCHITECTURE.md) — Subsystem breakdown, latency budget, FSM & cross-platform permission matrix
+- [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
+- [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
+- [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.3.0`
+- [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini

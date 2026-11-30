@@ -120,6 +120,15 @@ def sanitize_plain_text(raw_text: str, max_chars: int = 2048) -> str:
     return cleaned[: max(0, max_chars)]
 
 
+def sanitize_dictation_text(raw_text: str, max_chars: int = 1000) -> str:
+    """Strip ANSI, control chars, bidi overrides, and zero-width chars from dictation text."""
+    cleaned = _ANSI_SEQUENCE_RE.sub("", raw_text)
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
+    cleaned = _BIDI_OVERRIDE_RE.sub("", cleaned)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    return cleaned[: max(0, max_chars)]
+
+
 def quarantine_untrusted_text(source: str, raw_text: str, max_chars: int = 2048) -> str:
     """Strip ANSI/bidi/zero-width spoofing & breakout tags, normalize, truncate, and wrap."""
     safe_source = _sanitize_source_label(source)

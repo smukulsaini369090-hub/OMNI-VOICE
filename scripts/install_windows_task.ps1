@@ -18,7 +18,9 @@ param(
     [string]$SslCertFile = "",
     [string]$SslKeyFile = "",
     [string]$EnvFile = "",
-    [switch]$Tray
+    [switch]$Tray,
+    [switch]$InstallStartMenu,
+    [switch]$InstallDesktop
 )
 
 Set-StrictMode -Version Latest
@@ -27,6 +29,32 @@ $ErrorActionPreference = "Stop"
 function ConvertTo-PsSingleQuoted {
     param([Parameter(Mandatory = $true)][string]$Value)
     return "'" + ($Value -replace "'", "''") + "'"
+}
+
+function New-OmniWindowsShortcut {
+    param(
+        [Parameter(Mandatory = $true)][string]$ShortcutPath,
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [AllowEmptyString()][string]$Arguments = "",
+        [AllowEmptyString()][string]$IconLocation = ""
+    )
+    $parentDir = Split-Path -Path $ShortcutPath -Parent
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $parentDir -Force -ErrorAction Stop | Out-Null
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($ShortcutPath)
+    $sc.TargetPath = $TargetPath
+    if (-not [string]::IsNullOrWhiteSpace($Arguments)) {
+        $sc.Arguments = $Arguments
+    }
+    $sc.WorkingDirectory = $WorkingDirectory
+    if (-not [string]::IsNullOrWhiteSpace($IconLocation) -and (Test-Path -LiteralPath $IconLocation -PathType Leaf)) {
+        $sc.IconLocation = "$IconLocation,0"
+    }
+    $sc.Description = "OMNI-VOICE Hands-Free Voice OS Controller"
+    $sc.Save()
 }
 
 if ([string]::IsNullOrWhiteSpace($TaskName)) {
@@ -208,4 +236,32 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register Windows Scheduled Task for OMNI
         -ErrorAction Stop | Out-Null
 
     Write-Output "Registered scheduled task '$TaskName' running '$runnerExe' from '$resolvedRepoRoot'."
+}
+
+if ($InstallStartMenu -or $InstallDesktop) {
+    $launcherExe = Join-Path $resolvedRepoRoot "OMNI-VOICE.exe"
+    $iconFile = Join-Path $resolvedRepoRoot "assets\omni_voice.ico"
+    $scTarget = $launcherExe
+    $scArgs = ""
+    if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) {
+        $venvPythonw = Join-Path $resolvedRepoRoot ".venv\Scripts\pythonw.exe"
+        $venvPython = Join-Path $resolvedRepoRoot ".venv\Scripts\python.exe"
+        $scTarget = if (Test-Path -LiteralPath $venvPythonw -PathType Leaf) { $venvPythonw } else { $venvPython }
+        $scArgs = "`"$(Join-Path $resolvedRepoRoot 'scripts\tray_app.py')`" --launch-hub --open-console"
+    }
+    if ($InstallStartMenu) {
+        $startMenuLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OMNI-VOICE.lnk"
+        if ($PSCmdlet.ShouldProcess($startMenuLink, "Create OMNI-VOICE Start Menu shortcut")) {
+            New-OmniWindowsShortcut -ShortcutPath $startMenuLink -TargetPath $scTarget -WorkingDirectory $resolvedRepoRoot -Arguments $scArgs -IconLocation $iconFile
+            Write-Output "Created Start Menu shortcut: $startMenuLink"
+        }
+    }
+    if ($InstallDesktop) {
+        $desktopDir = [Environment]::GetFolderPath("Desktop")
+        $desktopLink = Join-Path $desktopDir "OMNI-VOICE.lnk"
+        if ($PSCmdlet.ShouldProcess($desktopLink, "Create OMNI-VOICE Desktop shortcut")) {
+            New-OmniWindowsShortcut -ShortcutPath $desktopLink -TargetPath $scTarget -WorkingDirectory $resolvedRepoRoot -Arguments $scArgs -IconLocation $iconFile
+            Write-Output "Created Desktop shortcut: $desktopLink"
+        }
+    }
 }

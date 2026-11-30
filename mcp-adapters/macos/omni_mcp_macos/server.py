@@ -1,4 +1,4 @@
-"""macOS native MCP JSON-RPC 2.0 stdio server implementing all 14 SCHEMAS.json tools."""
+"""macOS native MCP JSON-RPC 2.0 stdio server implementing all 20 SCHEMAS.json tools."""
 
 from __future__ import annotations
 
@@ -34,12 +34,17 @@ from shared_contracts.tool_schemas import (
     TOOL_REGISTRY,
     AppFocusInput,
     AppLaunchInput,
+    BrowserControlInput,
     ClipboardManageInput,
     FileSearchInput,
+    InputDictateInput,
+    InputScrollInput,
+    InputShortcutInput,
     NewsBriefingInput,
     NotificationsReadInput,
     NotificationsTriageInput,
     ScreenCaptureSafeInput,
+    ScreenFindTextInput,
     ShellSafeRunInput,
     SystemMediaInput,
     SystemPowerInput,
@@ -47,6 +52,7 @@ from shared_contracts.tool_schemas import (
     ToolSpec,
     UiClickInput,
     UiInspectInput,
+    UiSearchInput,
 )
 from workers.news_briefing import NewsBriefingWorker, SsrfBlockedError
 
@@ -122,6 +128,12 @@ class MacosMcpServer:
             "file.search": self._handle_file_search,
             "screen.capture_safe": self._handle_screen_capture,
             "shell.safe_run": self._handle_shell_safe_run,
+            "browser.control": self._handle_browser_control,
+            "input.dictate": self._handle_input_dictate,
+            "input.shortcut": self._handle_input_shortcut,
+            "input.scroll": self._handle_input_scroll,
+            "screen.find_text": self._handle_screen_find_text,
+            "ui.search": self._handle_ui_search,
         }
         self._mcp_server: Server[Any] = self._build_mcp_server()
 
@@ -171,6 +183,24 @@ class MacosMcpServer:
     async def _handle_shell_safe_run(self, args: ShellSafeRunInput) -> BaseModel:
         return await self._sys.shell_safe_run(args)
 
+    async def _handle_browser_control(self, args: BrowserControlInput) -> BaseModel:
+        return await self._ax.browser_control(args)
+
+    async def _handle_input_dictate(self, args: InputDictateInput) -> BaseModel:
+        return await self._ax.input_dictate(args)
+
+    async def _handle_input_shortcut(self, args: InputShortcutInput) -> BaseModel:
+        return await self._ax.input_shortcut(args)
+
+    async def _handle_input_scroll(self, args: InputScrollInput) -> BaseModel:
+        return await self._ax.input_scroll(args)
+
+    async def _handle_screen_find_text(self, args: ScreenFindTextInput) -> BaseModel:
+        return await self._ax.screen_find_text(args)
+
+    async def _handle_ui_search(self, args: UiSearchInput) -> BaseModel:
+        return await self._ax.ui_search(args)
+
     @property
     def mcp_server(self) -> Server[Any]:
         """Return the underlying mcp.server.lowlevel.Server instance."""
@@ -215,7 +245,7 @@ class MacosMcpServer:
         )
 
     async def list_tools(self) -> list[dict[str, Any]]:
-        """Return MCP tool descriptors for all 14 canonical OMNI-VOICE tools."""
+        """Return MCP tool descriptors for all 16 canonical OMNI-VOICE tools."""
         result: list[dict[str, Any]] = []
         for spec in TOOL_REGISTRY.values():
             result.append(
