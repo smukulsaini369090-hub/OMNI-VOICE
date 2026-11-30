@@ -31,8 +31,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libportaudio2 portaudio19-dev libasound2-plugins iputils-ping
+          sudo apt-get install -y libportaudio2 portaudio19-dev pulseaudio pulseaudio-utils libasound2-plugins iputils-ping
           sudo ldconfig
+          mkdir -p /tmp/xdg-runtime-ci
+          chmod 700 /tmp/xdg-runtime-ci
+          echo "XDG_RUNTIME_DIR=/tmp/xdg-runtime-ci" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR=/tmp/xdg-runtime-ci
+          pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit || true
+          pactl load-module module-null-sink sink_name=omni_null_sink sink_properties=device.description=OmniNullSink || true
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v5

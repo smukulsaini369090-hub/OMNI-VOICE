@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import sounddevice as sd
 import structlog
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,6 +31,16 @@ from audio_pipeline.wire_spec import (
     validate_input_frame,
     validate_pcm_bytes,
 )
+
+try:
+    import sounddevice as _sd
+
+    _SD_IMPORT_ERROR: str | None = None
+except Exception as exc:
+    _sd = None
+    _SD_IMPORT_ERROR = str(exc)
+
+sd: Any = _sd
 
 logger = structlog.get_logger(__name__)
 
@@ -107,6 +116,13 @@ def _upgrade_default_name(
 
 def probe_audio_devices() -> DeviceProbeResult:
     """Safely inspect PortAudio devices via sounddevice; never raises on headless hosts."""
+    if sd is None:
+        return DeviceProbeResult(
+            audio_available=False,
+            input_devices=[],
+            output_devices=[],
+            error=_SD_IMPORT_ERROR or "PortAudio audio backend unavailable",
+        )
     try:
         with PORTAUDIO_LOCK:
             raw_devices: Any = sd.query_devices()

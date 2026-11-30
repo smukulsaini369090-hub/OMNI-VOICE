@@ -11,7 +11,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import numpy as np
-import sounddevice as sd
 import structlog
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,6 +31,16 @@ from audio_pipeline.wire_spec import (
     silence_frame,
     slice_pcm_frames,
 )
+
+try:
+    import sounddevice as _sd
+
+    _SD_IMPORT_ERROR: str | None = None
+except Exception as exc:
+    _sd = None
+    _SD_IMPORT_ERROR = str(exc)
+
+sd: Any = _sd
 
 _LOGGER = structlog.get_logger(__name__)
 
@@ -75,6 +84,8 @@ def resolve_device_descriptor(
     kind: Literal["input", "output"],
 ) -> tuple[int | None, int | None, str | None, str | None]:
     """Resolve explicit/default device returning (index, sample_rate, canonical_name, hostapi)."""
+    if sd is None:
+        return None, None, None, None
     try:
         with PORTAUDIO_LOCK:
             devices = list(sd.query_devices())
@@ -190,11 +201,13 @@ def probe_openable_stream_settings(
         if fallback not in candidates:
             candidates.append(fallback)
 
-    checker: RateCheckerFn = (
-        (check_input_fn or sd.check_input_settings)
+    checker: RateCheckerFn | None = (
+        (check_input_fn or getattr(sd, "check_input_settings", None))
         if kind == "input"
-        else (check_output_fn or sd.check_output_settings)
+        else (check_output_fn or getattr(sd, "check_output_settings", None))
     )
+    if checker is None:
+        return (device_default_rate or preferred_rate), 1
     use_lock = (check_input_fn is None and kind == "input") or (
         check_output_fn is None and kind == "output"
     )
@@ -240,6 +253,10 @@ def probe_openable_sample_rate(
     return rate
 
 
+def _unavailable_stream_factory(**_kwargs: Any) -> Any:
+    raise RuntimeError(_SD_IMPORT_ERROR or "PortAudio audio backend unavailable on this host")
+
+
 class DesktopAudioEngine:
     """Full-duplex PortAudio/WASAPI capture & playback engine with live AEC reference tracking."""
 
@@ -265,8 +282,14 @@ class DesktopAudioEngine:
         self._config = config or DesktopAudioConfig()
         self._rate_checker_in = rate_checker_in
         self._rate_checker_out = rate_checker_out
-        self._input_factory = input_stream_factory or sd.InputStream
-        self._output_factory = output_stream_factory or sd.OutputStream
+        self._input_factory = (
+            input_stream_factory or getattr(sd, "InputStream", None) or _unavailable_stream_factory
+        )
+        self._output_factory = (
+            output_stream_factory
+            or getattr(sd, "OutputStream", None)
+            or _unavailable_stream_factory
+        )
 
         self._running = False
         self._want_running = False
@@ -510,7 +533,11 @@ class DesktopAudioEngine:
             _LOGGER.debug("desktop_audio.recovery_cb_failed", error=str(exc))
 
     async def _reinitialize_portaudio_if_real(self) -> None:
-        if self._input_factory is sd.InputStream and self._output_factory is sd.OutputStream:
+        if (
+            sd is not None
+            and self._input_factory is getattr(sd, "InputStream", None)
+            and self._output_factory is getattr(sd, "OutputStream", None)
+        ):
             term = getattr(sd, "_terminate", None)
             init = getattr(sd, "_initialize", None)
             if callable(term) and callable(init):
