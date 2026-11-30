@@ -70,9 +70,14 @@ def _extract_winrt_notification(user_notif: Any) -> RawNotification:
     )
 
 
+def _is_win32_host() -> bool:
+    """Return True when executing on a Windows host."""
+    return sys.platform == "win32"
+
+
 def _default_winrt_probe() -> list[RawNotification]:
     """Attempt WinRT UserNotificationListener access; raises on unpackaged Win32."""
-    if sys.platform != "win32":
+    if not _is_win32_host():
         raise ImportError("WinRT UserNotificationListener is only available on Windows")
 
     mgmt: Any
