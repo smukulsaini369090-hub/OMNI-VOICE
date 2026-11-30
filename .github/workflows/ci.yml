@@ -17,12 +17,14 @@ jobs:
   quality-and-tests:
     name: Quality & Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     env:
       PYSTRAY_BACKEND: dummy
+      JACK_NO_START_SERVER: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -101,21 +103,39 @@ jobs:
       - name: Run pytest suite
         shell: python
         run: |
-          import subprocess, sys
-          proc = subprocess.run(
+          import collections, subprocess, sys, threading
+          tail = collections.deque(maxlen=20)
+          proc = subprocess.Popen(
               ["uv", "run", "--no-sync", "pytest", "-v", "--tb=short"],
-              capture_output=True,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
               text=True,
               encoding="utf-8",
               errors="replace",
+              bufsize=1,
           )
-          sys.stdout.write(proc.stdout)
-          sys.stderr.write(proc.stderr)
-          if proc.returncode != 0:
-              lines = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
-              summary = " | ".join(lines[-15:])[:1200].replace("%", "%25").replace("\r", "")
+          def _reader():
+              assert proc.stdout is not None
+              for line in proc.stdout:
+                  sys.stdout.write(line)
+                  sys.stdout.flush()
+                  if line.strip():
+                      tail.append(line.rstrip())
+          t = threading.Thread(target=_reader, daemon=True)
+          t.start()
+          timed_out = False
+          try:
+              rc = proc.wait(timeout=150)
+          except subprocess.TimeoutExpired:
+              timed_out = True
+              proc.kill()
+              rc = 124
+          t.join(timeout=5)
+          if rc != 0:
+              prefix = "TIMEOUT(150s)" if timed_out else f"EXIT({rc})"
+              summary = f"{prefix}: " + " | ".join(list(tail)[-10:])[:1000].replace("%", "%25").replace("\r", "")
               print(f"::error title=PytestFailure::{summary}")
-          sys.exit(proc.returncode)
+          sys.exit(rc)
 
   secret-scan:
     name: Secret Scan (Gitleaks)
