@@ -104,9 +104,25 @@ jobs:
         shell: python
         run: |
           import collections, subprocess, sys, threading
-          tail = collections.deque(maxlen=20)
+          tail = collections.deque(maxlen=40)
+          cmd = [
+              "uv",
+              "run",
+              "--no-sync",
+              "python",
+              "-u",
+              "-c",
+              (
+                  "import faulthandler, sys, pytest; "
+                  "faulthandler.enable(file=sys.stderr, all_threads=True); "
+                  "faulthandler.dump_traceback_later(90, repeat=False, file=sys.stderr); "
+                  "rc = pytest.main(['-v', '--tb=short']); "
+                  "faulthandler.cancel_dump_traceback_later(); "
+                  "sys.exit(rc)"
+              ),
+          ]
           proc = subprocess.Popen(
-              ["uv", "run", "--no-sync", "pytest", "-v", "--tb=short"],
+              cmd,
               stdout=subprocess.PIPE,
               stderr=subprocess.STDOUT,
               text=True,
@@ -125,15 +141,15 @@ jobs:
           t.start()
           timed_out = False
           try:
-              rc = proc.wait(timeout=150)
+              rc = proc.wait(timeout=130)
           except subprocess.TimeoutExpired:
               timed_out = True
               proc.kill()
               rc = 124
           t.join(timeout=5)
           if rc != 0:
-              prefix = "TIMEOUT(150s)" if timed_out else f"EXIT({rc})"
-              summary = f"{prefix}: " + " | ".join(list(tail)[-10:])[:1000].replace("%", "%25").replace("\r", "")
+              prefix = "TIMEOUT(130s)" if timed_out else f"EXIT({rc})"
+              summary = f"{prefix}: " + " | ".join(list(tail)[-30:])[:2200].replace("%", "%25").replace("\r", "")
               print(f"::error title=PytestFailure::{summary}")
           sys.exit(rc)
 
