@@ -69,9 +69,28 @@ jobs:
 
       - name: Verify headless imports (Linux)
         if: runner.os == 'Linux'
-        run: >-
-          uv run --no-sync python -c
-          "import sounddevice, pystray, numpy, onnxruntime, audio_pipeline, core_hub, omni_mcp_windows, omni_mcp_macos, omni_mcp_linux; print('LINUX_IMPORTS_OK')"
+        shell: bash
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import importlib, sys
+          sys.path[:0] = [
+              "shared-contracts", "security-policy", "audio-pipeline",
+              "core-hub", "workers", "mcp-adapters/windows",
+              "mcp-adapters/macos", "mcp-adapters/linux",
+          ]
+          mods = [
+              "sounddevice", "pystray", "numpy", "onnxruntime",
+              "audio_pipeline", "core_hub", "omni_mcp_windows",
+              "omni_mcp_macos", "omni_mcp_linux",
+          ]
+          for m in mods:
+              try:
+                  importlib.import_module(m)
+              except Exception as exc:
+                  print(f"::error title=LinuxImportFailure::{m}: {exc}")
+                  raise
+          print("LINUX_IMPORTS_OK")
+          EOF
 
       - name: Run pytest suite
         shell: python
