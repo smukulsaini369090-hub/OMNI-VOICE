@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from core_hub.app import create_app
-from core_hub.config import HubSettings, validate_live_model_id
+from core_hub.config import HubSettings, detect_host_platform, validate_live_model_id
 from core_hub.mcp_router import LocalInProcessTransport, McpRouter
 from core_hub.memory_store import AsyncSQLiteMemoryStore
 from core_hub.orchestrator import OmniOrchestrator
@@ -128,6 +128,7 @@ class RedTeamHarness:
 
         self.router = McpRouter()
         self.router.register_spoke(OsPlatform.WINDOWS, self.transport)
+        self.router.register_spoke(detect_host_platform(), self.transport)
 
         self.settings = HubSettings(
             sqlite_db_path=tmp_path / "redteam_hub.db",

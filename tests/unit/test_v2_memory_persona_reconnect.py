@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from core_hub.config import HubSettings
+from core_hub.config import HubSettings, detect_host_platform
 from core_hub.hub_tools import build_hub_ollama_tools, compile_hub_live_declarations, is_hub_tool
 from core_hub.key_manager import ApiKeyManager, KeyProbeOutcome
 from core_hub.live_client import LiveSessionClient
@@ -472,6 +472,7 @@ async def test_barge_in_after_vad_eos_in_cloud_and_offline_and_speech_first_tts(
         ),
     )
     router.register_spoke(OsPlatform.WINDOWS, local_spoke)
+    router.register_spoke(detect_host_platform(), local_spoke)
 
     class _ToggleVad(VadBackend):
         def __init__(self) -> None:

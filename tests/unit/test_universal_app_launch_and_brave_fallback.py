@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from core_hub.config import HubSettings
+from core_hub.config import HubSettings, detect_host_platform
 from core_hub.mcp_router import LocalInProcessTransport, McpRouter
 from core_hub.memory_store import AsyncSQLiteMemoryStore
 from core_hub.offline_fallback import (
@@ -275,6 +275,7 @@ async def test_orchestrator_dispatches_unlisted_web_app_and_formats_speech(tmp_p
 
     transport.register_tool("app.launch", _launch_handler)
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
 
     orch = OmniOrchestrator(
         settings=settings,

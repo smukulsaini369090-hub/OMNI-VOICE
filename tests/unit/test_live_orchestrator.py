@@ -26,7 +26,7 @@ from audio_pipeline import (
     WakeWordEngine,
     silence_frame,
 )
-from core_hub.config import HubSettings
+from core_hub.config import HubSettings, detect_host_platform
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import LocalInProcessTransport, McpRouter, StdioMcpSpokeClient
 from core_hub.memory_store import AsyncSQLiteMemoryStore
@@ -374,6 +374,7 @@ async def test_mcp_router_timeout_idempotent_retry_and_cancellation() -> None:
     transport.register_tool("system.media", _non_idempotent_media)
     transport.register_tool("file.search", _slow_search)
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
 
     # Idempotent tool retries up to success
     res_idem = await router.dispatch(
@@ -499,6 +500,7 @@ async def test_orchestrator_cancellation_suppresses_late_reply_and_enforces_secu
     transport.register_tool("system.power", _power_exec)
     transport.register_tool("shell.safe_run", _shell_exec)
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
 
     fake_session = FakeAsyncLiveSession()
 
@@ -732,6 +734,7 @@ async def test_offline_circuit_breaker_and_local_backends(tmp_path: Path) -> Non
         ),
     )
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
     policy = PolicyEngine(audit_logger=HashChainedAuditLogger(settings.audit_log_path))
 
     result = await breaker.execute_offline_turn(
@@ -859,6 +862,7 @@ async def test_offline_tier1_routing_brightness_media_launch_and_orchestrator(
         ),
     )
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
 
     orch = OmniOrchestrator(
         settings=settings,
@@ -1031,6 +1035,7 @@ async def test_cancelled_tier2_challenge_is_cleared_and_never_dispatched(
 
     transport.register_tool("system.power", _power_exec)
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
 
     fake_session = FakeAsyncLiveSession()
 
@@ -1126,6 +1131,7 @@ async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
         ),
     )
     router.register_spoke(OsPlatform.WINDOWS, transport)
+    router.register_spoke(detect_host_platform(), transport)
 
     fake_session = FakeAsyncLiveSession()
 

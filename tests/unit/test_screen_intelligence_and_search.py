@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from core_hub.app import create_app
-from core_hub.config import HubSettings
+from core_hub.config import HubSettings, detect_host_platform
 from core_hub.mcp_router import LocalInProcessTransport
 from core_hub.offline_fallback import format_tool_result_for_speech
 from core_hub.orchestrator import OmniOrchestrator
@@ -605,6 +605,7 @@ async def test_orchestrator_vision_streaming_hinglish_enter_send_and_ui(
     transport.register_tool("screen.capture_safe", fake_capture)
     transport.register_tool("input.shortcut", fake_shortcut)
     orch.mcp_router.register_spoke(OsPlatform.WINDOWS, transport)
+    orch.mcp_router.register_spoke(detect_host_platform(), transport)
 
     orch._live_client = _FakeLive()  # type: ignore[assignment]
     orch._foreground_process = "brave.exe"

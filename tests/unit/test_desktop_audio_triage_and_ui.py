@@ -28,7 +28,7 @@ from audio_pipeline.desktop_audio import (
     probe_openable_sample_rate,
 )
 from core_hub.app import create_app
-from core_hub.config import AudioProfile, HubSettings, ListeningMode
+from core_hub.config import AudioProfile, HubSettings, ListeningMode, detect_host_platform
 from core_hub.mcp_router import LocalInProcessTransport, McpRouter
 from core_hub.memory_store import AsyncSQLiteMemoryStore
 from core_hub.offline_fallback import (
@@ -286,6 +286,7 @@ async def test_orchestrator_offline_audio_endpoint_auto_triggers_stt_ollama_tts(
 
     t.register_tool("system.power", _power)
     router.register_spoke(OsPlatform.WINDOWS, t)
+    router.register_spoke(detect_host_platform(), t)
 
     class _SeqVad(VadBackend):
         def __init__(self) -> None:
@@ -404,6 +405,7 @@ def test_ws_ui_live_console_connects_executes_text_command_and_handles_tier2(
         ),
     )
     router.register_spoke(OsPlatform.WINDOWS, t)
+    router.register_spoke(detect_host_platform(), t)
 
     import httpx
 
