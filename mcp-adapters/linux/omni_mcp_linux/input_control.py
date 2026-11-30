@@ -338,8 +338,8 @@ def get_foreground_window_bbox(
                 )
                 if out.returncode == 0 and out.stdout.strip():
                     data = json.loads(out.stdout)
-                    title = str(data.get("title") or "") or None
-                    proc_cls = str(data.get("class") or "") or None
+                    win_title: str | None = str(data.get("title") or "") or None
+                    proc_cls: str | None = str(data.get("class") or "") or None
                     at = data.get("at", [0, 0])
                     size = data.get("size", [0, 0])
                     bbox = (
@@ -348,7 +348,7 @@ def get_foreground_window_bbox(
                         int(at[0]) + int(size[0]),
                         int(at[1]) + int(size[1]),
                     )
-                    return proc_cls, title, bbox
+                    return proc_cls, win_title, bbox
             except Exception as exc:
                 _LOGGER.debug("hyprctl_foreground_probe_failed", error=str(exc))
 

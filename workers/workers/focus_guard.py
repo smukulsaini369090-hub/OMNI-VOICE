@@ -202,6 +202,8 @@ def _default_mic_active_probe() -> bool:
 
 
 def _scan_mic_reg_key(root: int, subkey_path: str) -> bool:
+    if sys.platform != "win32":
+        return False
     import winreg
 
     try:

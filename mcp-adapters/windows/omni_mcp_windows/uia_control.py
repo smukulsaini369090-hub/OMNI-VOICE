@@ -424,8 +424,10 @@ def com_thread_scope() -> Iterator[None]:
     initialized = False
     try:
         coinit_mta = int(getattr(comtypes, "COINIT_MULTITHREADED", 0x0))
-        comtypes.CoInitializeEx(coinit_mta)  # type: ignore[no-untyped-call]
-        initialized = True
+        coinit_fn = getattr(comtypes, "CoInitializeEx", None)
+        if callable(coinit_fn):
+            coinit_fn(coinit_mta)
+            initialized = True
     except OSError:
         initialized = False
     except Exception as exc:
@@ -437,7 +439,9 @@ def com_thread_scope() -> Iterator[None]:
     finally:
         if initialized:
             gc.collect(0)
-            comtypes.CoUninitialize()  # type: ignore[no-untyped-call]
+            couninit_fn = getattr(comtypes, "CoUninitialize", None)
+            if callable(couninit_fn):
+                couninit_fn()
 
 
 @dataclass(frozen=True)
