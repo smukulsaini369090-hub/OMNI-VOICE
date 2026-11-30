@@ -31,7 +31,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libportaudio2 iputils-ping
+          sudo apt-get install -y libportaudio2 portaudio19-dev libasound2-plugins iputils-ping
+          sudo ldconfig
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -66,8 +67,30 @@ jobs:
       - name: Run zero-stub and banned-primitive AST audit
         run: uv run --no-sync python scripts/check_zero_stubs.py --strict-dirs
 
+      - name: Verify headless imports (Linux)
+        if: runner.os == 'Linux'
+        run: >-
+          uv run --no-sync python -c
+          "import sounddevice, pystray, numpy, onnxruntime, audio_pipeline, core_hub, omni_mcp_windows, omni_mcp_macos, omni_mcp_linux; print('LINUX_IMPORTS_OK')"
+
       - name: Run pytest suite
-        run: uv run --no-sync pytest -v
+        shell: python
+        run: |
+          import subprocess, sys
+          proc = subprocess.run(
+              ["uv", "run", "--no-sync", "pytest", "-v", "--tb=short"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          sys.stdout.write(proc.stdout)
+          sys.stderr.write(proc.stderr)
+          if proc.returncode != 0:
+              lines = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+              summary = " | ".join(lines[-15:])[:1200].replace("%", "%25").replace("\r", "")
+              print(f"::error title=PytestFailure::{summary}")
+          sys.exit(proc.returncode)
 
   secret-scan:
     name: Secret Scan (Gitleaks)
