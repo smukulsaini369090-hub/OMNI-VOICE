@@ -257,10 +257,16 @@ def test_install_windows_task_ps1_parses_cleanly_with_powershell_parser() -> Non
     _assert_ps1_parses_cleanly(ps1_path)
 
 
-async def test_health_check_masks_keys_and_verifies_subsystems() -> None:
+async def test_health_check_masks_keys_and_verifies_subsystems(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from core_hub.key_manager import KeyProbeOutcome
 
     from scripts.health_check import run_health_check
+
+    monkeypatch.delenv("LOCAL_ONLY_MODE", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEYS", raising=False)
 
     secret_candidate = "AIzaSyntheticHealthCheckSecretKey0000001234"
     typo_candidate = "AlzaSyntheticHealthCheckSecretKey0000001234"

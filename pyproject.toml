@@ -84,6 +84,7 @@ dev = [
 [tool.uv]
 package = false
 exclude-newer = "7 days"
+exclude-dependencies = ["tflite-runtime"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
