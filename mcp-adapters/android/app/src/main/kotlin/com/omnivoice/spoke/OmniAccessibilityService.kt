@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -900,6 +901,185 @@ class OmniAccessibilityService : AccessibilityService() {
         }
     }
 
+    data class QuickSettingsToggleResult(
+        val ok: Boolean,
+        val state: String,
+        val changed: Boolean,
+        val alreadyInState: Boolean,
+        val detail: String,
+    )
+
+    fun controlQuickSetting(target: String, action: String): QuickSettingsToggleResult {
+        val labelAliases = QS_TILE_LABELS[target]
+            ?: return QuickSettingsToggleResult(
+                ok = false,
+                state = "unavailable",
+                changed = false,
+                alreadyInState = false,
+                detail = "No Quick Settings tile alias configured for '$target'.",
+            )
+        if (!performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)) {
+            return QuickSettingsToggleResult(
+                ok = false,
+                state = "unknown",
+                changed = false,
+                alreadyInState = false,
+                detail = "Failed to open Android Quick Settings shade.",
+            )
+        }
+        SystemClock.sleep(360L)
+        var tileNode = findQuickSettingsTile(labelAliases)
+        if (tileNode == null) {
+            // Swipe across Quick Settings pages on Pixel/AOSP, Samsung One UI, and Oppo ColorOS
+            val dm = resources.displayMetrics
+            val y = dm.heightPixels * 0.25f
+            dispatchSwipeGesture(dm.widthPixels * 0.8f, y, dm.widthPixels * 0.2f, y)
+            SystemClock.sleep(280L)
+            tileNode = findQuickSettingsTile(labelAliases)
+        }
+        if (tileNode == null) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            return QuickSettingsToggleResult(
+                ok = false,
+                state = "unavailable",
+                changed = false,
+                alreadyInState = false,
+                detail = "Quick Settings tile '${labelAliases.first()}' not visible on active shade.",
+            )
+        }
+
+        val currentState = inspectQsTileState(tileNode)
+        if (action == "status") {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            return QuickSettingsToggleResult(
+                ok = true,
+                state = currentState,
+                changed = false,
+                alreadyInState = false,
+                detail = "${labelAliases.first()} tile is currently $currentState.",
+            )
+        }
+
+        val desired = when (action) {
+            "on" -> "on"
+            "off" -> "off"
+            else -> if (currentState == "on") "off" else "on"
+        }
+        if ((action == "on" || action == "off") && currentState == desired) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            return QuickSettingsToggleResult(
+                ok = true,
+                state = currentState,
+                changed = false,
+                alreadyInState = true,
+                detail = "${labelAliases.first()} is already $currentState.",
+            )
+        }
+
+        var clicked = tileNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        if (!clicked) {
+            val bounds = Rect()
+            tileNode.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) {
+                clicked = dispatchTapGesture(bounds.exactCenterX(), bounds.exactCenterY(), "single")
+            }
+        }
+        SystemClock.sleep(220L)
+        val afterTile = findQuickSettingsTile(labelAliases)
+        val afterState = if (afterTile != null) {
+            inspectQsTileState(afterTile).takeIf { it != "unknown" } ?: desired
+        } else {
+            desired
+        }
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        return if (clicked) {
+            QuickSettingsToggleResult(
+                ok = true,
+                state = afterState,
+                changed = true,
+                alreadyInState = false,
+                detail = "${labelAliases.first()} set to $afterState via Android Quick Settings.",
+            )
+        } else {
+            QuickSettingsToggleResult(
+                ok = false,
+                state = currentState,
+                changed = false,
+                alreadyInState = false,
+                detail = "Android Quick Settings tile '${labelAliases.first()}' declined click.",
+            )
+        }
+    }
+
+    private fun findQuickSettingsTile(aliases: List<String>): AccessibilityNodeInfo? {
+        val candidateRoots = mutableListOf<AccessibilityNodeInfo>()
+        rootInActiveWindow?.let { candidateRoots.add(it) }
+        for (win in windows) {
+            win.root?.let { candidateRoots.add(it) }
+        }
+        for (root in candidateRoots) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < MAX_A11Y_TRAVERSAL_NODES) {
+                val cur = queue.removeFirst()
+                visited++
+                val textVal = cur.text?.toString().orEmpty().trim()
+                val descVal = cur.contentDescription?.toString().orEmpty().trim()
+                val stateVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cur.stateDescription?.toString().orEmpty().trim()
+                } else {
+                    ""
+                }
+                val combined = "$textVal $descVal $stateVal".lowercase()
+                if (combined.isNotBlank() && aliases.any { a ->
+                        val low = a.lowercase()
+                        textVal.equals(low, ignoreCase = true) ||
+                            descVal.equals(low, ignoreCase = true) ||
+                            descVal.startsWith("$low,", ignoreCase = true) ||
+                            textVal.startsWith(low, ignoreCase = true)
+                    }
+                ) {
+                    return cur
+                }
+                for (i in 0 until cur.childCount) {
+                    cur.getChild(i)?.let { queue.add(it) }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun inspectQsTileState(node: AccessibilityNodeInfo): String {
+        if (node.isCheckable) {
+            return if (node.isChecked) "on" else "off"
+        }
+        if (node.isSelected) {
+            return "on"
+        }
+        val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            node.stateDescription?.toString().orEmpty().lowercase()
+        } else {
+            ""
+        }
+        val contentDesc = node.contentDescription?.toString().orEmpty().lowercase()
+        val combined = "$stateDesc $contentDesc"
+        return when {
+            combined.contains(" on") || stateDesc == "on" || combined.contains("active") || combined.contains("enabled") -> "on"
+            combined.contains(" off") || stateDesc == "off" || combined.contains("disabled") -> "off"
+            else -> "unknown"
+        }
+    }
+
+    private fun dispatchSwipeGesture(x1: Float, y1: Float, x2: Float, y2: Float): Boolean {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 180L)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
     fun captureScreenshotBitmap(onResult: (Bitmap?) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             onResult(null)
@@ -999,6 +1179,22 @@ class OmniAccessibilityService : AccessibilityService() {
         const val PASSWORD_MASK: String = "[REDACTED_PASSWORD]"
         const val MAX_A11Y_TRAVERSAL_NODES: Int = 1000
         private val activeInstance = AtomicReference<OmniAccessibilityService?>(null)
+
+        val QS_TILE_LABELS: Map<String, List<String>> = mapOf(
+            "wifi" to listOf("Wi-Fi", "Internet", "WLAN"),
+            "bluetooth" to listOf("Bluetooth"),
+            "airplane_mode" to listOf("Airplane mode", "Flight mode"),
+            "hotspot" to listOf("Hotspot", "Mobile Hotspot", "Personal hotspot", "Wi-Fi hotspot"),
+            "mobile_data" to listOf("Mobile data", "Cellular data", "5G/4G"),
+            "night_light" to listOf("Night Light", "Eye comfort shield", "Eye comfort"),
+            "battery_saver" to listOf("Battery Saver", "Power saving", "Power saving mode"),
+            "dnd" to listOf("Do Not Disturb", "Do not disturb", "Silent mode"),
+            "location" to listOf("Location", "GPS"),
+            "rotation_lock" to listOf("Auto-rotate", "Portrait", "Rotation lock", "Screen rotation"),
+            "cast" to listOf("Cast", "Screen cast", "Smart View", "Screencast"),
+            "dark_theme" to listOf("Dark theme", "Dark mode"),
+            "flashlight" to listOf("Flashlight", "Torch"),
+        )
 
         fun currentInstance(): OmniAccessibilityService? = activeInstance.get()
 

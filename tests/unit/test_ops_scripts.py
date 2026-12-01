@@ -303,7 +303,7 @@ async def test_health_check_masks_keys_and_verifies_subsystems(
     assert report["gemini"]["selectedModel"] == "gemini-3.8-live"
     assert report["ollama"]["selectedModel"] == "qwen2.5:3b"
     assert report["windowsMcpSpoke"]["ok"] is True
-    assert report["windowsMcpSpoke"]["toolCount"] == 20
+    assert report["windowsMcpSpoke"]["toolCount"] == 21
 
 
 def test_start_omni_voice_ps1_parses_cleanly_and_references_hub() -> None:

@@ -66,7 +66,7 @@ def _make_policy_engine(tmp_path: Path, name: str = "screen_intel_audit.jsonl") 
 def test_screen_intelligence_schemas_and_policy_guards(tmp_path: Path) -> None:
     assert "screen.find_text" in TOOL_REGISTRY
     assert "ui.search" in TOOL_REGISTRY
-    assert len(TOOL_REGISTRY) == 20
+    assert len(TOOL_REGISTRY) == 21
     assert verify_registry_against_canonical_json() == []
 
     with pytest.raises(ValidationError):
@@ -688,8 +688,8 @@ async def test_orchestrator_vision_streaming_hinglish_enter_send_and_ui(
 
     app = create_app(settings)
     with TestClient(app) as client:
-        assert client.get("/health").json()["toolCount"] == 20
+        assert client.get("/health").json()["toolCount"] == 21
         html = client.get("/", headers={"Accept": "text/html"}).text
-        assert 'id="sb-tools">20<' in html
+        assert 'id="sb-tools">21<' in html
         assert "Find &amp; Click Word" in html
         assert "Search Screen" in html

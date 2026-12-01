@@ -96,6 +96,16 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "active chat/composer that submits on Enter, call input.shortcut(action='enter'). Both trigger "
     "Tier-2 confirmation automatically and approve with spoken 'haan', 'daba do', 'bhej do', "
     "'kar do', 'ok', or 'yes'. "
+    "Control Center & Quick Settings Rule (v2.4): You HAVE system.control_center to inspect "
+    "and toggle OS Quick Settings (wifi, bluetooth, airplane_mode, hotspot, mobile_data, "
+    "night_light, battery_saver, dnd, location, rotation_lock, cast, dark_theme, flashlight, "
+    "all_status) or open safe Settings pages (action='open_settings'). Map Hinglish commands like "
+    "'Wi-Fi on/band kar', 'Bluetooth chalu kar', 'Airplane mode lagao/hatao', 'Hotspot on kar', "
+    "'Night light / Eye comfort on kar', 'Battery saver lagao', 'DND / Do not disturb chalu kar', "
+    "'Dark mode on kar', 'Flashlight / Torch jalao', or 'Control panel status bata' directly to "
+    "system.control_center. Disabling Wi-Fi/Bluetooth/Mobile Data/Location or turning ON Airplane "
+    "Mode or Hotspot triggers Tier-2 confirmation automatically; turning Wi-Fi ON or Airplane Mode "
+    "OFF runs as Tier-1 even offline. "
     "Use memory.remember when the user asks you to save a preference, favorite app, city, VIP "
     "contact, or setting, and memory.recall when stored user preferences help answer accurately. "
     "All OS tools execute asynchronously through a deterministic security sandbox. "
@@ -162,7 +172,7 @@ class SessionResilienceManager:
         include_google_search: bool = True,
         extra_tools: list[types.Tool] | None = None,
     ) -> list[types.Tool | Callable[..., Any] | mcp_types.Tool | mcp.ClientSession]:
-        """Compile all 20 NON_BLOCKING FunctionDeclarations plus optional GoogleSearch."""
+        """Compile all 21 NON_BLOCKING FunctionDeclarations plus optional GoogleSearch."""
         raw_decls = compile_live_function_declarations()
         declarations = [
             build_live_function_declaration(

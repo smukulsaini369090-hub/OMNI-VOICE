@@ -129,7 +129,7 @@ def export_json_schemas() -> dict[str, Any]:
 
 
 def compile_live_function_declarations() -> list[dict[str, Any]]:
-    """Compile Gemini Live NON_BLOCKING function declaration payloads for all 20 tools."""
+    """Compile Gemini Live NON_BLOCKING function declaration payloads for all 21 tools."""
     declarations: list[dict[str, Any]] = []
     for spec in TOOL_REGISTRY.values():
         params = _dereference_schema(spec.input_model.model_json_schema(by_alias=True))

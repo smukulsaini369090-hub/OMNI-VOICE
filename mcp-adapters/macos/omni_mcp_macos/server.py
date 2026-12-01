@@ -1,4 +1,4 @@
-"""macOS native MCP JSON-RPC 2.0 stdio server implementing all 20 SCHEMAS.json tools."""
+"""macOS native MCP JSON-RPC 2.0 stdio server implementing all 21 SCHEMAS.json tools."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ from shared_contracts.tool_schemas import (
     ScreenCaptureSafeInput,
     ScreenFindTextInput,
     ShellSafeRunInput,
+    SystemControlCenterInput,
     SystemMediaInput,
     SystemPowerInput,
     SystemVolumeBrightnessInput,
@@ -134,6 +135,7 @@ class MacosMcpServer:
             "input.scroll": self._handle_input_scroll,
             "screen.find_text": self._handle_screen_find_text,
             "ui.search": self._handle_ui_search,
+            "system.control_center": self._handle_system_control_center,
         }
         self._mcp_server: Server[Any] = self._build_mcp_server()
 
@@ -200,6 +202,9 @@ class MacosMcpServer:
 
     async def _handle_ui_search(self, args: UiSearchInput) -> BaseModel:
         return await self._ax.ui_search(args)
+
+    async def _handle_system_control_center(self, args: SystemControlCenterInput) -> BaseModel:
+        return await self._sys.system_control_center(args)
 
     @property
     def mcp_server(self) -> Server[Any]:

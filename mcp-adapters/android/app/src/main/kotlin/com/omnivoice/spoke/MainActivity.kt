@@ -26,6 +26,7 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import kotlinx.coroutines.flow.combine
@@ -288,6 +289,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
         permCard.content.addView(postNotifBtn, fullWidthParams(top = 8))
+
+        val shizukuInitial = prefs.getBoolean(KEY_SHIZUKU_OPT_IN, false)
+        ShizukuControlAdapter.setOptInEnabled(shizukuInitial)
+        val shizukuSwitch = MaterialSwitch(this).apply {
+            text = "Enable Shizuku Privileged Toggles (Optional)"
+            isChecked = shizukuInitial
+            minHeight = dp(48)
+            setTextColor(0xFFF1F3F5.toInt())
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(KEY_SHIZUKU_OPT_IN, checked).apply()
+                ShizukuControlAdapter.setOptInEnabled(checked)
+                healthStatusText.text = if (checked) {
+                    "Optional Shizuku adapter enabled (strict enum commands only)."
+                } else {
+                    "Shizuku adapter disabled; using Accessibility Quick Settings."
+                }
+            }
+        }
+        permCard.content.addView(shizukuSwitch, fullWidthParams(top = 12))
         container.addView(permCard.card, fullWidthParams(top = 16))
 
         rootScroll.addView(container)
@@ -504,6 +524,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_BEARER_TOKEN = "bearer_token"
         private const val KEY_PAIRED_CA_PEM = "paired_ca_pem"
         private const val KEY_CA_SHA256 = "ca_sha256_fingerprint"
+        private const val KEY_SHIZUKU_OPT_IN = "shizuku_opt_in_enabled"
         private const val DEFAULT_HUB_URL = "https://127.0.0.1:8765"
 
         fun parseAndValidatePairingPayload(rawJson: String): PairingPayload {

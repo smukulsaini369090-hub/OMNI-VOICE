@@ -1,23 +1,33 @@
 package com.omnivoice.spoke
 
 import android.app.ActivityManager
+import android.app.NotificationManager
+import android.app.UiModeManager
 import android.app.admin.DevicePolicyManager
+import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.location.LocationManager
 import android.media.AudioManager
 import android.media.session.MediaSessionManager
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -223,6 +233,11 @@ interface AndroidPlatformBridge {
         mode: String,
         targetAppHint: String?,
     ): BridgeExecutionOutcome
+    fun systemControlCenter(
+        target: String,
+        action: String,
+        confirmationNonce: String?,
+    ): BridgeExecutionOutcome
 }
 
 /**
@@ -336,6 +351,8 @@ class RealAndroidPlatformBridge(
 
     @Volatile
     private var cachedNewsItems: List<JsonObject> = emptyList()
+
+    private val torchEnabled = AtomicBoolean(false)
 
     override fun appLaunch(
         appIdentifier: String,
@@ -1580,6 +1597,308 @@ class RealAndroidPlatformBridge(
         )
     }
 
+    override fun systemControlCenter(
+        target: String,
+        action: String,
+        confirmationNonce: String?,
+    ): BridgeExecutionOutcome {
+        if (action == "open_settings") {
+            val intentAction = when (target) {
+                "wifi" -> Settings.ACTION_WIFI_SETTINGS
+                "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                "airplane_mode" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+                "hotspot" -> Settings.ACTION_WIRELESS_SETTINGS
+                "mobile_data" -> Settings.ACTION_DATA_ROAMING_SETTINGS
+                "night_light", "dark_theme", "rotation_lock" -> Settings.ACTION_DISPLAY_SETTINGS
+                "battery_saver" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+                "dnd" -> Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
+                "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                "cast" -> Settings.ACTION_CAST_SETTINGS
+                else -> Settings.ACTION_SETTINGS
+            }
+            val intent = Intent(intentAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val launched = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrElse {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    true
+                }.getOrDefault(false)
+            }
+            if (!launched) {
+                return internalErrorOutcome("Could not open Android Settings activity for $target")
+            }
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", false)
+                    put("alreadyInState", false)
+                    put("target", target)
+                    put("action", action)
+                    put("state", "unknown")
+                    put("methodUsed", "android_settings_intent")
+                    put("detail", "Opened Android Settings ($intentAction).")
+                    put("toggles", buildJsonArray {})
+                    put("settingsUriOpened", intentAction)
+                },
+            )
+        }
+
+        if (target == "all_status") {
+            val wifiState = queryAndroidControlState("wifi")
+            val btState = queryAndroidControlState("bluetooth")
+            val airState = queryAndroidControlState("airplane_mode")
+            val saverState = queryAndroidControlState("battery_saver")
+            val dndState = queryAndroidControlState("dnd")
+            val locState = queryAndroidControlState("location")
+            val rotLockState = queryAndroidControlState("rotation_lock")
+            val darkState = queryAndroidControlState("dark_theme")
+            val torchState = queryAndroidControlState("flashlight")
+
+            val toggleEntries = listOf(
+                Triple("wifi", wifiState, "android_wifi_manager"),
+                Triple("bluetooth", btState, "android_bluetooth_manager"),
+                Triple("airplane_mode", airState, "android_settings_global"),
+                Triple("battery_saver", saverState, "android_power_manager"),
+                Triple("dnd", dndState, "android_notification_manager"),
+                Triple("location", locState, "android_location_manager"),
+                Triple("rotation_lock", rotLockState, "android_settings_system"),
+                Triple("dark_theme", darkState, "android_uimode_manager"),
+                Triple("flashlight", torchState, "android_camera_torch"),
+            )
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", false)
+                    put("alreadyInState", false)
+                    put("target", target)
+                    put("action", action)
+                    put("state", "on")
+                    put("methodUsed", "android_system_services")
+                    put("detail", "Wi-Fi $wifiState, Bluetooth $btState, Airplane $airState, Battery saver $saverState.")
+                    put("toggles", buildJsonArray {
+                        for ((k, st, meth) in toggleEntries) {
+                            add(buildJsonObject {
+                                put("target", k)
+                                put("state", st)
+                                put("supported", st != "unavailable")
+                                put("methodUsed", meth)
+                                put("detail", "$k is $st.")
+                            })
+                        }
+                    })
+                    put("settingsUriOpened", JsonNull)
+                },
+            )
+        }
+
+        val currentState = queryAndroidControlState(target)
+        if (action == "status") {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", false)
+                    put("alreadyInState", false)
+                    put("target", target)
+                    put("action", action)
+                    put("state", currentState)
+                    put("methodUsed", "android_system_services")
+                    put("detail", "$target is currently $currentState.")
+                    put("toggles", buildJsonArray {})
+                    put("settingsUriOpened", JsonNull)
+                },
+            )
+        }
+
+        val wantOn = when (action) {
+            "on" -> true
+            "off" -> false
+            else -> currentState != "on"
+        }
+        val desiredState = if (wantOn) "on" else "off"
+        if ((action == "on" || action == "off") && currentState == desiredState) {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", false)
+                    put("alreadyInState", true)
+                    put("target", target)
+                    put("action", action)
+                    put("state", currentState)
+                    put("methodUsed", "android_system_services")
+                    put("detail", "$target is already $currentState.")
+                    put("toggles", buildJsonArray {})
+                    put("settingsUriOpened", JsonNull)
+                },
+            )
+        }
+
+        if (target == "flashlight") {
+            val camMgr = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                ?: return BridgeExecutionOutcome(
+                    ok = false,
+                    securityTier = SecurityTier.TIER_1,
+                    error = ToolErrorPayload(
+                        code = ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue,
+                        message = "HARDWARE_UNAVAILABLE: Camera service unavailable for torch.",
+                        retryable = false,
+                    ),
+                )
+            val torchCamId = runCatching {
+                camMgr.cameraIdList.firstOrNull { id ->
+                    camMgr.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }
+            }.getOrNull() ?: return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_1,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue,
+                    message = "HARDWARE_UNAVAILABLE: Device has no flash-capable camera.",
+                    retryable = false,
+                ),
+            )
+            val torchResult = runCatching {
+                camMgr.setTorchMode(torchCamId, wantOn)
+                torchEnabled.set(wantOn)
+                true
+            }.getOrDefault(false)
+            if (torchResult) {
+                return BridgeExecutionOutcome(
+                    ok = true,
+                    securityTier = SecurityTier.TIER_1,
+                    data = buildJsonObject {
+                        put("executed", true)
+                        put("changed", true)
+                        put("alreadyInState", false)
+                        put("target", target)
+                        put("action", action)
+                        put("state", desiredState)
+                        put("methodUsed", "android_camera_torch")
+                        put("detail", "Flashlight turned $desiredState.")
+                        put("toggles", buildJsonArray {})
+                        put("settingsUriOpened", JsonNull)
+                    },
+                )
+            }
+        }
+
+        // 1. Optional opt-in Shizuku non-root adapter (disabled by default until explicitly enabled)
+        val shizukuRes = ShizukuControlAdapter.tryExecute(context, target, wantOn)
+        if (shizukuRes.succeeded) {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", true)
+                    put("alreadyInState", false)
+                    put("target", target)
+                    put("action", action)
+                    put("state", desiredState)
+                    put("methodUsed", shizukuRes.methodUsed)
+                    put("detail", shizukuRes.detail)
+                    put("toggles", buildJsonArray {})
+                    put("settingsUriOpened", JsonNull)
+                },
+            )
+        }
+
+        // 2. OEM-aware Accessibility Quick Settings engine (Pixel/AOSP, Samsung One UI, Oppo ColorOS)
+        val svc = OmniAccessibilityService.currentInstance()
+            ?: return permissionRequiredOutcome(
+                "OMNI-VOICE AccessibilityService must be enabled to toggle '$target' on Android Quick Settings",
+                "Enable OMNI-VOICE in Android Accessibility Settings (or opt into Shizuku / use open_settings).",
+            )
+        val qsRes = svc.controlQuickSetting(target, action)
+        if (qsRes.ok) {
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", qsRes.changed)
+                    put("alreadyInState", qsRes.alreadyInState)
+                    put("target", target)
+                    put("action", action)
+                    put("state", qsRes.state)
+                    put("methodUsed", "android_accessibility_qs")
+                    put("detail", qsRes.detail)
+                    put("toggles", buildJsonArray {})
+                    put("settingsUriOpened", JsonNull)
+                },
+            )
+        }
+        return BridgeExecutionOutcome(
+            ok = false,
+            securityTier = SecurityTier.TIER_1,
+            error = ToolErrorPayload(
+                code = if (qsRes.state == "unavailable") {
+                    ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue
+                } else {
+                    ToolErrorCode.TARGET_NOT_FOUND.wireValue
+                },
+                message = qsRes.detail,
+                retryable = false,
+                remediationHint = "Swipe Quick Settings tile into active panel or use action='open_settings'.",
+            ),
+        )
+    }
+
+    private fun queryAndroidControlState(target: String): String {
+        return when (target) {
+            "wifi" -> runCatching {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm?.isWifiEnabled == true) "on" else "off"
+            }.getOrDefault("unknown")
+            "bluetooth" -> runCatching {
+                val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                val enabled = bm?.adapter?.isEnabled == true
+                if (enabled) "on" else "off"
+            }.getOrDefault("unknown")
+            "airplane_mode" -> runCatching {
+                val air = Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0)
+                if (air != 0) "on" else "off"
+            }.getOrDefault("unknown")
+            "battery_saver" -> runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm?.isPowerSaveMode == true) "on" else "off"
+            }.getOrDefault("unknown")
+            "dnd" -> runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                val filter = nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+                if (filter != NotificationManager.INTERRUPTION_FILTER_ALL) "on" else "off"
+            }.getOrDefault("unknown")
+            "location" -> runCatching {
+                val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                if (lm?.isLocationEnabled == true) "on" else "off"
+            }.getOrDefault("unknown")
+            "rotation_lock" -> runCatching {
+                val autoRot = Settings.System.getInt(
+                    context.contentResolver,
+                    Settings.System.ACCELEROMETER_ROTATION,
+                    1,
+                )
+                if (autoRot == 0) "on" else "off"
+            }.getOrDefault("unknown")
+            "dark_theme" -> runCatching {
+                val umm = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+                if (umm?.nightMode == UiModeManager.MODE_NIGHT_YES) "on" else "off"
+            }.getOrDefault("unknown")
+            "flashlight" -> if (torchEnabled.get()) "on" else "off"
+            else -> "unknown"
+        }
+    }
+
     private fun queryActiveMediaTrack(): String? {
         if (!OmniNotificationListener.isConnected()) return null
         return runCatching {
@@ -2235,6 +2554,20 @@ class ToolRegistry(
                     null
                 }
             }
+            "system.control_center" -> {
+                val t = strOrNull(args, "target").orEmpty()
+                val act = strOrNull(args, "action") ?: "status"
+                when {
+                    act == "status" || act == "open_settings" -> null
+                    t == "airplane_mode" && (act == "on" || act == "toggle") ->
+                        "Turn Airplane Mode ON (disconnects Wi-Fi, Bluetooth, and active voice stream)?"
+                    t == "hotspot" && (act == "on" || act == "toggle") ->
+                        "Turn Mobile Hotspot ON?"
+                    t in setOf("wifi", "bluetooth", "mobile_data", "location") && (act == "off" || act == "toggle") ->
+                        "Turn off or toggle $t (may disrupt connectivity or sensors)?"
+                    else -> null
+                }
+            }
             else -> null
         }
     }
@@ -2341,6 +2674,11 @@ class ToolRegistry(
                 submit = boolOrDefault(args, "submit", true),
                 mode = strOrNull(args, "mode") ?: "auto",
                 targetAppHint = strOrNull(args, "targetAppHint"),
+            )
+            "system.control_center" -> bridge.systemControlCenter(
+                target = strOrNull(args, "target").orEmpty(),
+                action = strOrNull(args, "action") ?: "status",
+                confirmationNonce = strOrNull(args, "confirmationNonce"),
             )
             else -> BridgeExecutionOutcome(
                 ok = false,
@@ -2977,6 +3315,47 @@ class ToolRegistry(
                 ),
                 requiredOutputFields = listOf("searched", "submitted", "strategyUsed", "resolvedControl", "foregroundProcess", "windowTitle"),
                 outputFields = listOf("searched", "submitted", "strategyUsed", "resolvedControl", "foregroundProcess", "windowTitle"),
+            ),
+            ToolSpec(
+                name = "system.control_center",
+                description = "Inspect or toggle OS Control Panel & Quick Settings (Wi-Fi, Bluetooth, Airplane Mode, Hotspot, Mobile Data, Night Light, Battery Saver, Do Not Disturb, Location, Rotation Lock, Cast, Dark Theme, Flashlight) or open the corresponding safe Settings page.",
+                securityTier = SecurityTier.TIER_1,
+                defaultScheduling = SchedulingPolicy.WHEN_IDLE,
+                timeoutMs = 4500,
+                idempotent = false,
+                nonBlocking = true,
+                params = listOf(
+                    ToolParamSpec(
+                        name = "target",
+                        jsonType = "string",
+                        required = true,
+                        enumValues = listOf(
+                            "all_status",
+                            "wifi",
+                            "bluetooth",
+                            "airplane_mode",
+                            "hotspot",
+                            "mobile_data",
+                            "night_light",
+                            "battery_saver",
+                            "dnd",
+                            "location",
+                            "rotation_lock",
+                            "cast",
+                            "dark_theme",
+                            "flashlight",
+                        ),
+                    ),
+                    ToolParamSpec(
+                        name = "action",
+                        jsonType = "string",
+                        required = false,
+                        enumValues = listOf("status", "on", "off", "toggle", "open_settings"),
+                    ),
+                    ToolParamSpec(name = "confirmationNonce", jsonType = "string", required = false, nullable = true),
+                ),
+                requiredOutputFields = listOf("executed", "changed", "alreadyInState", "target", "action", "state", "methodUsed", "detail"),
+                outputFields = listOf("executed", "changed", "alreadyInState", "target", "action", "state", "methodUsed", "detail", "toggles", "settingsUriOpened"),
             ),
         )
 

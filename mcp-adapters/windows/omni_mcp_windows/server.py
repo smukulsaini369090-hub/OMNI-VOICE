@@ -1,4 +1,4 @@
-"""Windows native MCP JSON-RPC 2.0 stdio server implementing all 20 SCHEMAS.json tools."""
+"""Windows native MCP JSON-RPC 2.0 stdio server implementing all 21 SCHEMAS.json tools."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ from shared_contracts.tool_schemas import (
     ScreenCaptureSafeInput,
     ScreenFindTextInput,
     ShellSafeRunInput,
+    SystemControlCenterInput,
     SystemMediaInput,
     SystemPowerInput,
     SystemVolumeBrightnessInput,
@@ -57,6 +58,7 @@ from shared_contracts.tool_schemas import (
 from workers.news_briefing import NewsBriefingWorker, SsrfBlockedError
 
 from omni_mcp_windows.browser_control import WindowsBrowserController
+from omni_mcp_windows.control_center import WindowsControlCenterController
 from omni_mcp_windows.dictation import WindowsDictationController
 from omni_mcp_windows.navigation import WindowsNavigationController
 from omni_mcp_windows.notifications import WindowsNotificationObserver
@@ -114,6 +116,7 @@ class WindowsMcpServer:
         dictation_controller: WindowsDictationController | None = None,
         navigation_controller: WindowsNavigationController | None = None,
         screen_intelligence: WindowsScreenIntelligenceController | None = None,
+        control_center_controller: WindowsControlCenterController | None = None,
     ) -> None:
         self._uia = uia_controller or WindowsUiaController()
         self._sys = system_controller or WindowsSystemController()
@@ -124,6 +127,7 @@ class WindowsMcpServer:
         self._dictation = dictation_controller or WindowsDictationController()
         self._navigation = navigation_controller or WindowsNavigationController()
         self._screen_intel = screen_intelligence or WindowsScreenIntelligenceController()
+        self._control_center = control_center_controller or WindowsControlCenterController()
         if uia_controller is None:
             self._uia.set_ocr_click_fallback(self._screen_intel.click_unresolved_label_via_ocr)
 
@@ -148,6 +152,7 @@ class WindowsMcpServer:
             "input.scroll": self._handle_input_scroll,
             "screen.find_text": self._handle_screen_find_text,
             "ui.search": self._handle_ui_search,
+            "system.control_center": self._handle_system_control_center,
         }
         self._mcp_server: Server[Any] = self._build_mcp_server()
 
@@ -214,6 +219,9 @@ class WindowsMcpServer:
 
     async def _handle_ui_search(self, args: UiSearchInput) -> BaseModel:
         return await self._screen_intel.ui_search(args)
+
+    async def _handle_system_control_center(self, args: SystemControlCenterInput) -> BaseModel:
+        return await self._control_center.execute(args)
 
     @property
     def mcp_server(self) -> Server[Any]:

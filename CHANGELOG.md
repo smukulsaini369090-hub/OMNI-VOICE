@@ -5,6 +5,20 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-01
+
+### Added
+- **Universal OS Control Panel & Quick Settings (`system.control_center`, 21 Universal MCP Tools):**
+  - Strictly typed closed-enum contracts (`wifi`, `bluetooth`, `airplane_mode`, `hotspot`, `mobile_data`, `night_light`, `battery_saver`, `dnd`, `location`, `rotation_lock`, `cast`, `dark_theme`, `flashlight`, `all_status`) with actions (`status`, `on`, `off`, `toggle`, `open_settings`).
+  - **Windows 11 (`mcp-adapters/windows/omni_mcp_windows/control_center.py`):** Native PyWinRT `Windows.Devices.Radios` & `NetworkOperatorTetheringManager`, `GetSystemPowerStatus` Energy Saver read, read-only Personalize/CloudStore inspection, automatic `Win+A` UIA Quick Settings fallback, allowlisted `ms-settings:` URIs, idempotent state checks, and explicit `HARDWARE_UNAVAILABLE` reporting when cellular/torch hardware is absent.
+  - **Android (`ToolRegistry.kt`, `OmniAccessibilityService.kt`, `ShizukuControlAdapter.kt`, `MainActivity.kt`):** OEM-aware Quick Settings engine supporting Pixel/AOSP, Samsung One UI, and Oppo ColorOS tile labels, native `CameraManager` torch, `Settings.ACTION_*` launchers, plus an opt-in, disabled-by-default enum-only Shizuku privileged adapter.
+  - **macOS & Linux Contract Parity:** Implemented `system_control_center` across `MacosSystemController` (`networksetup`, `blueutil`, `defaults`/`osascript`) and `LinuxSystemController` (`nmcli`, `bluetoothctl`, `gsettings`, `gnome-control-center`) with full 4-OS contract parity tests.
+  - **Tier-2 Safety & Offline Recovery:** Connectivity/safety kill-switches (`airplane_mode`/`hotspot` on/toggle, disabling `wifi`/`bluetooth`/`mobile_data`/`location`) enforce 15s Tier-2 voice confirmation, while enabling Wi-Fi or turning off Airplane Mode remains Tier-1 and exposed to local Ollama during offline mode.
+
+### Fixed
+- **Cloud Recovery from Local Ollama Mode (`core-hub/core_hub/orchestrator.py`, `offline_fallback.py`):** `set_local_only(False)` no longer traps `OfflineCircuitBreaker` in `OPEN` state when paginated `discover_models(force=True)` takes `> 900 ms` on healthy connections (`force_recover=True`).
+- **Operator Console Memory Delete Mid-Click Reset (`core-hub/core_hub/console.py`):** Memoized `renderMemories()` with serialized state signatures and preserved active `Confirm?` armed delete buttons across background `/ws/ui` snapshots.
+
 ## [2.3.0] - 2026-11-30
 
 ### Added

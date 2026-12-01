@@ -7,9 +7,10 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final
 
 import psutil  # type: ignore[import-untyped]
 import structlog
@@ -20,12 +21,18 @@ from shared_contracts.tool_schemas import (
     ClipboardAction,
     ClipboardManageInput,
     ClipboardManageOutput,
+    ControlCenterAction,
+    ControlCenterTarget,
+    ControlToggleSnapshot,
+    ControlToggleState,
     FileMatch,
     FileSearchInput,
     FileSearchOutput,
     PowerAction,
     ShellSafeRunInput,
     ShellSafeRunOutput,
+    SystemControlCenterInput,
+    SystemControlCenterOutput,
     SystemMediaInput,
     SystemMediaOutput,
     SystemPowerInput,
@@ -52,6 +59,25 @@ BrightnessGetter = Callable[[int], int | None]
 BrightnessSetter = Callable[[int, int], int | None]
 ClipboardReader = Callable[[], str]
 ClipboardWriter = Callable[[str | None], None]
+ControlCmdRunner = Callable[[list[str]], Awaitable[tuple[int, str]]]
+UriOpener = Callable[[str], None]
+
+_LINUX_SETTINGS_PANELS: Final[dict[ControlCenterTarget, str]] = {
+    ControlCenterTarget.ALL_STATUS: "overview",
+    ControlCenterTarget.WIFI: "wifi",
+    ControlCenterTarget.BLUETOOTH: "bluetooth",
+    ControlCenterTarget.AIRPLANE_MODE: "network",
+    ControlCenterTarget.HOTSPOT: "wifi",
+    ControlCenterTarget.MOBILE_DATA: "wwan",
+    ControlCenterTarget.NIGHT_LIGHT: "display",
+    ControlCenterTarget.BATTERY_SAVER: "power",
+    ControlCenterTarget.DND: "notifications",
+    ControlCenterTarget.LOCATION: "privacy",
+    ControlCenterTarget.ROTATION_LOCK: "display",
+    ControlCenterTarget.CAST: "display",
+    ControlCenterTarget.DARK_THEME: "appearance",
+    ControlCenterTarget.FLASHLIGHT: "overview",
+}
 
 
 async def _exec_cmd(
@@ -132,6 +158,8 @@ class LinuxSystemController:
         clipboard_reader: ClipboardReader | None = None,
         clipboard_writer: ClipboardWriter | None = None,
         platform_name: str | None = None,
+        control_cmd_runner: ControlCmdRunner | None = None,
+        uri_opener: UriOpener | None = None,
     ) -> None:
         self._path_guard = path_guard or PathGuard()
         self._dbus = dbus_bridge or LinuxDbusBridge()
@@ -143,6 +171,8 @@ class LinuxSystemController:
         self._clipboard_reader = clipboard_reader
         self._clipboard_writer = clipboard_writer
         self._platform_name = platform_name or sys.platform
+        self._control_cmd_runner = control_cmd_runner
+        self._uri_opener = uri_opener
 
     def _require_linux(self, feature: str) -> None:
         if self._platform_name != "linux":
@@ -635,4 +665,327 @@ class LinuxSystemController:
             exit_code=exit_code,
             quarantined_stdout=quarantined,
             truncated=truncated,
+        )
+
+    async def _run_control_cmd(self, cmd: list[str]) -> tuple[int, str]:
+        if self._control_cmd_runner is not None:
+            return await self._control_cmd_runner(cmd)
+        self._require_linux("Linux Control Center")
+        exe = shutil.which(cmd[0])
+        if not exe:
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                f"Required Linux utility '{cmd[0]}' is not installed.",
+            )
+        return await _exec_cmd([exe, *cmd[1:]], timeout_s=3.5)
+
+    async def system_control_center(
+        self, params: SystemControlCenterInput
+    ) -> SystemControlCenterOutput:
+        """Inspect or safely adjust Linux NetworkManager/GNOME/BlueZ Quick Settings."""
+        target = params.target
+        action = params.action
+
+        if action == ControlCenterAction.OPEN_SETTINGS:
+            panel = _LINUX_SETTINGS_PANELS[target]
+            if self._uri_opener is not None:
+                await asyncio.to_thread(self._uri_opener, panel)
+            else:
+                self._require_linux("Linux GNOME Settings")
+                cc_bin = shutil.which("gnome-control-center")
+                if not cc_bin:
+                    raise LinuxToolError(
+                        ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                        "gnome-control-center not available on this desktop environment.",
+                    )
+                await asyncio.create_subprocess_exec(
+                    cc_bin,
+                    panel,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=False,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=ControlToggleState.UNKNOWN,
+                method_used="linux_gnome_control_center",
+                detail=f"Opened Linux Settings panel '{panel}'.",
+                toggles=[],
+                settings_uri_opened=f"gnome-control-center:{panel}",
+            )
+
+        if target in {
+            ControlCenterTarget.MOBILE_DATA,
+            ControlCenterTarget.FLASHLIGHT,
+            ControlCenterTarget.ROTATION_LOCK,
+        }:
+            raise LinuxToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                f"HARDWARE_UNAVAILABLE: {target.value} control requires dedicated hardware.",
+            )
+
+        if target == ControlCenterTarget.ALL_STATUS:
+            wifi_rc, wifi_out = await self._run_control_cmd(["nmcli", "radio", "wifi"])
+            wifi_state = (
+                ControlToggleState.ON
+                if wifi_rc == 0 and "enabled" in wifi_out.lower()
+                else ControlToggleState.OFF
+                if wifi_rc == 0 and "disabled" in wifi_out.lower()
+                else ControlToggleState.UNKNOWN
+            )
+            dark_rc, dark_out = await self._run_control_cmd(
+                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]
+            )
+            dark_state = (
+                ControlToggleState.ON
+                if dark_rc == 0 and "prefer-dark" in dark_out.lower()
+                else ControlToggleState.OFF
+            )
+            toggles = [
+                ControlToggleSnapshot(
+                    target=ControlCenterTarget.WIFI,
+                    state=wifi_state,
+                    supported=True,
+                    method_used="linux_nmcli",
+                    detail=f"Wi-Fi is {wifi_state.value}.",
+                ),
+                ControlToggleSnapshot(
+                    target=ControlCenterTarget.DARK_THEME,
+                    state=dark_state,
+                    supported=True,
+                    method_used="linux_gsettings",
+                    detail=f"Dark theme is {dark_state.value}.",
+                ),
+                ControlToggleSnapshot(
+                    target=ControlCenterTarget.FLASHLIGHT,
+                    state=ControlToggleState.UNAVAILABLE,
+                    supported=False,
+                    method_used="none",
+                    detail="HARDWARE_UNAVAILABLE: No torch hardware on desktop Linux.",
+                ),
+            ]
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=False,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=ControlToggleState.ON,
+                method_used="linux_system_status",
+                detail=f"Wi-Fi {wifi_state.value}, Dark theme {dark_state.value}.",
+                toggles=toggles,
+                settings_uri_opened=None,
+            )
+
+        if target in {ControlCenterTarget.WIFI, ControlCenterTarget.AIRPLANE_MODE}:
+            sub = "wifi" if target == ControlCenterTarget.WIFI else "all"
+            rc, out = await self._run_control_cmd(["nmcli", "radio", sub])
+            raw_on = rc == 0 and "enabled" in out.lower()
+            cur = (
+                (ControlToggleState.OFF if raw_on else ControlToggleState.ON)
+                if target == ControlCenterTarget.AIRPLANE_MODE
+                else (ControlToggleState.ON if raw_on else ControlToggleState.OFF)
+            )
+            if action == ControlCenterAction.STATUS:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=False,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="linux_nmcli",
+                    detail=f"{target.value} is {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            want_on = (
+                True
+                if action == ControlCenterAction.ON
+                else False
+                if action == ControlCenterAction.OFF
+                else (cur != ControlToggleState.ON)
+            )
+            desired = ControlToggleState.ON if want_on else ControlToggleState.OFF
+            if action in {ControlCenterAction.ON, ControlCenterAction.OFF} and cur == desired:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=True,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="linux_nmcli",
+                    detail=f"{target.value} is already {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            radio_arg = (
+                ("off" if want_on else "on")
+                if target == ControlCenterTarget.AIRPLANE_MODE
+                else ("on" if want_on else "off")
+            )
+            await self._run_control_cmd(["nmcli", "radio", sub, radio_arg])
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=True,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=desired,
+                method_used="linux_nmcli",
+                detail=f"{target.value} turned {desired.value}.",
+                toggles=[],
+                settings_uri_opened=None,
+            )
+
+        if target == ControlCenterTarget.BLUETOOTH:
+            rc, out = await self._run_control_cmd(["bluetoothctl", "show"])
+            cur = (
+                ControlToggleState.ON
+                if rc == 0 and "powered: yes" in out.lower()
+                else ControlToggleState.OFF
+            )
+            if action == ControlCenterAction.STATUS:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=False,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="linux_bluetoothctl",
+                    detail=f"Bluetooth is {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            want_on = (
+                True
+                if action == ControlCenterAction.ON
+                else False
+                if action == ControlCenterAction.OFF
+                else (cur != ControlToggleState.ON)
+            )
+            desired = ControlToggleState.ON if want_on else ControlToggleState.OFF
+            if action in {ControlCenterAction.ON, ControlCenterAction.OFF} and cur == desired:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=True,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="linux_bluetoothctl",
+                    detail=f"Bluetooth is already {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            await self._run_control_cmd(["bluetoothctl", "power", "on" if want_on else "off"])
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=True,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=desired,
+                method_used="linux_bluetoothctl",
+                detail=f"Bluetooth turned {desired.value}.",
+                toggles=[],
+                settings_uri_opened=None,
+            )
+
+        gsettings_map = {
+            ControlCenterTarget.DARK_THEME: (
+                "org.gnome.desktop.interface",
+                "color-scheme",
+                "'prefer-dark'",
+                "'default'",
+            ),
+            ControlCenterTarget.NIGHT_LIGHT: (
+                "org.gnome.settings-daemon.plugins.color",
+                "night-light-enabled",
+                "true",
+                "false",
+            ),
+            ControlCenterTarget.DND: (
+                "org.gnome.desktop.notifications",
+                "show-banners",
+                "false",
+                "true",
+            ),
+            ControlCenterTarget.LOCATION: (
+                "org.gnome.system.location",
+                "enabled",
+                "true",
+                "false",
+            ),
+        }
+        if target in gsettings_map:
+            schema, key, on_val, off_val = gsettings_map[target]
+            rc, out = await self._run_control_cmd(["gsettings", "get", schema, key])
+            cur = (
+                ControlToggleState.ON
+                if rc == 0 and on_val.strip("'").lower() in out.lower()
+                else ControlToggleState.OFF
+            )
+            if action == ControlCenterAction.STATUS:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=False,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="linux_gsettings",
+                    detail=f"{target.value} is {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            want_on = (
+                True
+                if action == ControlCenterAction.ON
+                else False
+                if action == ControlCenterAction.OFF
+                else (cur != ControlToggleState.ON)
+            )
+            desired = ControlToggleState.ON if want_on else ControlToggleState.OFF
+            if action in {ControlCenterAction.ON, ControlCenterAction.OFF} and cur == desired:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=True,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="linux_gsettings",
+                    detail=f"{target.value} is already {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            await self._run_control_cmd(
+                ["gsettings", "set", schema, key, on_val if want_on else off_val]
+            )
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=True,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=desired,
+                method_used="linux_gsettings",
+                detail=f"{target.value} turned {desired.value}.",
+                toggles=[],
+                settings_uri_opened=None,
+            )
+
+        raise LinuxToolError(
+            ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+            (
+                f"Linux spoke does not support direct CLI toggle for '{target.value}'; "
+                "use action='open_settings'."
+            ),
         )

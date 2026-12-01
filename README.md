@@ -52,9 +52,9 @@ Deep architectural details, state diagrams, and per-OS permission matrices live 
 
 ---
 
-## Complete 20-Tool Matrix & Smart Capabilities
+## Complete 21-Tool Matrix & Smart Capabilities
 
-All 20 universal tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Built-in Core Hub Tier-1 tools `memory.remember` and `memory.recall` (`core-hub/core_hub/hub_tools.py`) persist user preferences across restarts.
+All 21 universal tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Built-in Core Hub Tier-1 tools `memory.remember` and `memory.recall` (`core-hub/core_hub/hub_tools.py`) persist user preferences across restarts.
 
 | # | Tool Name | Default Tier | Scheduling | Purpose & Real Capabilities |
 | :-: | :--- | :---: | :---: | :--- |
@@ -78,6 +78,7 @@ All 20 universal tools are strictly typed with Pydantic v2 in [`shared-contracts
 | 18 | `input.scroll` | `TIER_1` | `SILENT` | Smooth directional wheel/pointer scrolling (`up`, `down`, `left`, `right`) on active window or pane. |
 | 19 | `screen.find_text` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Deep UIA + DPI-aligned built-in WinRT OCR (`OmniWinOcr.cs`) word/phrase locator with optional guarded click. |
 | 20 | `ui.search` | `TIER_1` | `WHEN_IDLE` | 4-stage intelligent in-app search: (1) UIA search input (in-page before omnibox) -> (2) Search button -> (3) OCR `"Search"` label -> (4) `Ctrl+F`, plus post-focus TOCTOU guard. |
+| 21 | `system.control_center` | `TIER_1` / `TIER_2` | `WHEN_IDLE` | Full OS Control Panel & Quick Settings (`wifi`, `bluetooth`, `airplane_mode`, `hotspot`, `mobile_data`, `night_light`, `battery_saver`, `dnd`, `location`, `rotation_lock`, `cast`, `dark_theme`, `flashlight`, `all_status`, `open_settings`): PyWinRT radios/tethering + `Win+A` UIA on Windows; OEM-aware Accessibility Quick Settings + opt-in enum-only Shizuku on Android (`TIER_2` nonce on radio kill-switches; `TIER_1` offline Wi-Fi/Airplane recovery). |
 
 ### Signature Capabilities
 - **Live Vision Streaming:** `screen.capture_safe` forwards privacy-cleared active-window JPEGs directly via `LiveSessionClient.stream_vision_jpeg()` (`send_realtime_input(video=...)`) and suppresses raw base64 echo in text transcripts.
@@ -93,6 +94,7 @@ All 20 universal tools are strictly typed with Pydantic v2 in [`shared-contracts
 | *"Search for `barge-in` inside this page"* | `ui.search` (4-stage cascade) | Tier 1 auto-execute |
 | *"Click on Settings"* / *"Notifications par click karo"* | `screen.find_text(click=true)` / `ui.click` | Tier 1 auto-execute |
 | *"Type Hello team, joining in 5 mins and press Enter"* | `input.dictate(pressEnter=true)` | Tier 2 voice confirmation (`"Yes, confirm"` / `"Haan bhej do"` / `"Cancel"`) |
+| *"Wi-Fi / Night Light / Battery Saver / DND status bata / on kar"* | `system.control_center` | Tier 1 idempotent read/enable (`TIER_2` confirmation before disabling Wi-Fi/Bluetooth or enabling Airplane Mode/Hotspot) |
 | *"Snap this window left and scroll down"* | `input.shortcut` + `input.scroll` | Tier 1 auto-execute |
 | *"Mera speaker volume 40 percent kar do"* | `system.volume_brightness` | Tier 1 auto-execute |
 | *"What's on my screen right now?"* | `screen.capture_safe` + Live Vision | Blocked `PRIVACY_REDACTED` if banking/password/Incognito is open |
@@ -117,7 +119,7 @@ OMNI-VOICE enforces deterministic safety in Python **before** any MCP spoke is i
 1. **Windows UIPI (Elevated Windows):** Non-elevated desktop execution intentionally cannot inspect or automate elevated/Administrator windows or UAC Secure Desktop prompts (`PRIVACY_REDACTED` / UIPI isolation).
 2. **External Monitor Brightness (DDC/CI):** Built-in laptop displays and DDC/CI-compliant monitors adjust cleanly; external displays without DDC/CI support return explicit `UNSUPPORTED_ON_PLATFORM` without crashing.
 3. **Android Companion APK Build:** The Kotlin Android 14+ (API 35) spoke (`mcp-adapters/android/`) requires Android Studio or a local Gradle + Android SDK 35 setup (`local.properties`) to build `app-debug.apk`.
-4. **macOS & Linux Spoke Verification Scope:** All 20 MCP schemas enforce 100% contract parity across Windows, macOS, Linux, and Android in automated unit/CI suites (`ubuntu-latest` + `windows-latest`), while live audio hardware, WinRT OCR, and `stdio` latency benchmarks were measured on Windows 11 (`win32`). Live desktop automation on macOS (`AXUIElement`/AppleScript) and Linux (`ydotool`/`xdotool`/AT-SPI2/PipeWire) requires granting local TCC, `/dev/uinput`, and D-Bus session permissions on target hardware.
+4. **macOS & Linux Spoke Verification Scope:** All 21 MCP schemas enforce 100% contract parity across Windows, macOS, Linux, and Android in automated unit/CI suites (`ubuntu-latest` + `windows-latest`), while live audio hardware, WinRT OCR, and `stdio` latency benchmarks were measured on Windows 11 (`win32`). Live desktop automation on macOS (`AXUIElement`/AppleScript) and Linux (`ydotool`/`xdotool`/AT-SPI2/PipeWire) requires granting local TCC, `/dev/uinput`, and D-Bus session permissions on target hardware.
 
 ---
 

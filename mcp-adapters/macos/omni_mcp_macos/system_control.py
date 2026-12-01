@@ -10,10 +10,10 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import psutil  # type: ignore[import-untyped]
 import structlog
@@ -24,6 +24,10 @@ from shared_contracts.tool_schemas import (
     ClipboardAction,
     ClipboardManageInput,
     ClipboardManageOutput,
+    ControlCenterAction,
+    ControlCenterTarget,
+    ControlToggleSnapshot,
+    ControlToggleState,
     FileMatch,
     FileSearchInput,
     FileSearchOutput,
@@ -31,6 +35,8 @@ from shared_contracts.tool_schemas import (
     PowerAction,
     ShellSafeRunInput,
     ShellSafeRunOutput,
+    SystemControlCenterInput,
+    SystemControlCenterOutput,
     SystemMediaInput,
     SystemMediaOutput,
     SystemPowerInput,
@@ -58,6 +64,45 @@ BrightnessGetter = Callable[[int], int | None]
 BrightnessSetter = Callable[[int, int], int | None]
 ClipboardReader = Callable[[], str]
 ClipboardWriter = Callable[[str | None], None]
+ControlCmdRunner = Callable[[list[str]], Awaitable[tuple[int, str]]]
+UriOpener = Callable[[str], None]
+
+_MACOS_SETTINGS_URLS: Final[dict[ControlCenterTarget, str]] = {
+    ControlCenterTarget.ALL_STATUS: "x-apple.systempreferences:",
+    ControlCenterTarget.WIFI: "x-apple.systempreferences:com.apple.wifi-settings-extension",
+    ControlCenterTarget.BLUETOOTH: "x-apple.systempreferences:com.apple.BluetoothSettings",
+    ControlCenterTarget.AIRPLANE_MODE: (
+        "x-apple.systempreferences:com.apple.Network-Settings.extension"
+    ),
+    ControlCenterTarget.HOTSPOT: (
+        "x-apple.systempreferences:com.apple.Network-Settings.extension"
+    ),
+    ControlCenterTarget.MOBILE_DATA: (
+        "x-apple.systempreferences:com.apple.Network-Settings.extension"
+    ),
+    ControlCenterTarget.NIGHT_LIGHT: (
+        "x-apple.systempreferences:com.apple.Displays-Settings.extension"
+    ),
+    ControlCenterTarget.BATTERY_SAVER: (
+        "x-apple.systempreferences:com.apple.Battery-Settings.extension"
+    ),
+    ControlCenterTarget.DND: (
+        "x-apple.systempreferences:com.apple.Focus-Settings.extension"
+    ),
+    ControlCenterTarget.LOCATION: (
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
+    ),
+    ControlCenterTarget.ROTATION_LOCK: (
+        "x-apple.systempreferences:com.apple.Displays-Settings.extension"
+    ),
+    ControlCenterTarget.CAST: (
+        "x-apple.systempreferences:com.apple.Displays-Settings.extension"
+    ),
+    ControlCenterTarget.DARK_THEME: (
+        "x-apple.systempreferences:com.apple.Appearance-Settings.extension"
+    ),
+    ControlCenterTarget.FLASHLIGHT: "x-apple.systempreferences:",
+}
 
 
 async def _exec_cmd(
@@ -166,6 +211,8 @@ class MacosSystemController:
         clipboard_reader: ClipboardReader | None = None,
         clipboard_writer: ClipboardWriter | None = None,
         platform_name: str | None = None,
+        control_cmd_runner: ControlCmdRunner | None = None,
+        uri_opener: UriOpener | None = None,
     ) -> None:
         self._path_guard = path_guard or PathGuard()
         self._media_handler = media_handler
@@ -177,6 +224,8 @@ class MacosSystemController:
         self._clipboard_reader = clipboard_reader
         self._clipboard_writer = clipboard_writer
         self._platform_name = platform_name or sys.platform
+        self._control_cmd_runner = control_cmd_runner
+        self._uri_opener = uri_opener
 
     def _require_darwin(self, feature: str) -> None:
         if self._platform_name != "darwin":
@@ -664,4 +713,309 @@ class MacosSystemController:
             exit_code=exit_code,
             quarantined_stdout=quarantined,
             truncated=truncated,
+        )
+
+    async def _run_control_cmd(self, cmd: list[str]) -> tuple[int, str]:
+        if self._control_cmd_runner is not None:
+            return await self._control_cmd_runner(cmd)
+        self._require_darwin("macOS Control Center")
+        return await _exec_cmd(cmd, timeout_s=3.5)
+
+    async def system_control_center(
+        self, params: SystemControlCenterInput
+    ) -> SystemControlCenterOutput:
+        """Inspect or safely adjust macOS Control Center / System Settings state."""
+        target = params.target
+        action = params.action
+
+        if action == ControlCenterAction.OPEN_SETTINGS:
+            url = _MACOS_SETTINGS_URLS[target]
+            if self._uri_opener is not None:
+                await asyncio.to_thread(self._uri_opener, url)
+            else:
+                self._require_darwin("macOS System Settings")
+                open_bin = shutil.which("open") or "/usr/bin/open"
+                await _exec_cmd([open_bin, url])
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=False,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=ControlToggleState.UNKNOWN,
+                method_used="macos_system_preferences",
+                detail=f"Opened macOS System Settings ({url}).",
+                toggles=[],
+                settings_uri_opened=url,
+            )
+
+        if target in {
+            ControlCenterTarget.MOBILE_DATA,
+            ControlCenterTarget.FLASHLIGHT,
+            ControlCenterTarget.ROTATION_LOCK,
+        }:
+            raise MacosToolError(
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                (
+                    f"HARDWARE_UNAVAILABLE: {target.value} control is not supported on "
+                    "macOS desktops."
+                ),
+            )
+
+        if target == ControlCenterTarget.ALL_STATUS:
+            wifi_rc, wifi_out = await self._run_control_cmd(
+                ["networksetup", "-getairportpower", "en0"]
+            )
+            wifi_state = (
+                ControlToggleState.ON
+                if wifi_rc == 0 and ": on" in wifi_out.lower()
+                else ControlToggleState.OFF
+                if wifi_rc == 0 and ": off" in wifi_out.lower()
+                else ControlToggleState.UNKNOWN
+            )
+            dark_rc, dark_out = await self._run_control_cmd(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"]
+            )
+            dark_state = (
+                ControlToggleState.ON
+                if dark_rc == 0 and "dark" in dark_out.lower()
+                else ControlToggleState.OFF
+            )
+            toggles = [
+                ControlToggleSnapshot(
+                    target=ControlCenterTarget.WIFI,
+                    state=wifi_state,
+                    supported=True,
+                    method_used="macos_networksetup",
+                    detail=f"Wi-Fi is {wifi_state.value}.",
+                ),
+                ControlToggleSnapshot(
+                    target=ControlCenterTarget.DARK_THEME,
+                    state=dark_state,
+                    supported=True,
+                    method_used="macos_defaults",
+                    detail=f"Dark appearance is {dark_state.value}.",
+                ),
+                ControlToggleSnapshot(
+                    target=ControlCenterTarget.FLASHLIGHT,
+                    state=ControlToggleState.UNAVAILABLE,
+                    supported=False,
+                    method_used="none",
+                    detail="HARDWARE_UNAVAILABLE: No torch hardware on macOS.",
+                ),
+            ]
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=False,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=ControlToggleState.ON,
+                method_used="macos_system_status",
+                detail=f"Wi-Fi {wifi_state.value}, Dark theme {dark_state.value}.",
+                toggles=toggles,
+                settings_uri_opened=None,
+            )
+
+        if target == ControlCenterTarget.WIFI:
+            rc, out = await self._run_control_cmd(["networksetup", "-getairportpower", "en0"])
+            cur = (
+                ControlToggleState.ON
+                if rc == 0 and ": on" in out.lower()
+                else ControlToggleState.OFF
+                if rc == 0 and ": off" in out.lower()
+                else ControlToggleState.UNKNOWN
+            )
+            if action == ControlCenterAction.STATUS:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=False,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="macos_networksetup",
+                    detail=f"Wi-Fi is {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            want_on = (
+                True
+                if action == ControlCenterAction.ON
+                else False
+                if action == ControlCenterAction.OFF
+                else (cur != ControlToggleState.ON)
+            )
+            desired = ControlToggleState.ON if want_on else ControlToggleState.OFF
+            if action in {ControlCenterAction.ON, ControlCenterAction.OFF} and cur == desired:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=True,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="macos_networksetup",
+                    detail=f"Wi-Fi is already {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            set_rc, set_err = await self._run_control_cmd(
+                ["networksetup", "-setairportpower", "en0", "on" if want_on else "off"]
+            )
+            if set_rc != 0:
+                raise MacosToolError(
+                    ToolErrorCode.PERMISSION_REQUIRED,
+                    f"networksetup failed to set Wi-Fi: {set_err}",
+                )
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=True,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=desired,
+                method_used="macos_networksetup",
+                detail=f"Wi-Fi turned {desired.value}.",
+                toggles=[],
+                settings_uri_opened=None,
+            )
+
+        if target == ControlCenterTarget.DARK_THEME:
+            rc, out = await self._run_control_cmd(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"]
+            )
+            cur = (
+                ControlToggleState.ON
+                if rc == 0 and "dark" in out.lower()
+                else ControlToggleState.OFF
+            )
+            if action == ControlCenterAction.STATUS:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=False,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="macos_defaults",
+                    detail=f"Dark theme is {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            want_on = (
+                True
+                if action == ControlCenterAction.ON
+                else False
+                if action == ControlCenterAction.OFF
+                else (cur != ControlToggleState.ON)
+            )
+            desired = ControlToggleState.ON if want_on else ControlToggleState.OFF
+            if action in {ControlCenterAction.ON, ControlCenterAction.OFF} and cur == desired:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=True,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="macos_defaults",
+                    detail=f"Dark theme is already {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            mode_bool = "true" if want_on else "false"
+            apple_script = (
+                'tell application "System Events" to tell appearance preferences '
+                f"to set dark mode to {mode_bool}"
+            )
+            if self._control_cmd_runner is not None:
+                await self._control_cmd_runner(["osascript", "-e", apple_script])
+            else:
+                self._require_darwin("macOS Dark Mode")
+                await run_osascript(apple_script)
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=True,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=desired,
+                method_used="macos_osascript",
+                detail=f"Dark theme turned {desired.value}.",
+                toggles=[],
+                settings_uri_opened=None,
+            )
+
+        if target == ControlCenterTarget.BLUETOOTH:
+            blueutil = shutil.which("blueutil")
+            if self._control_cmd_runner is None and not blueutil:
+                raise MacosToolError(
+                    ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+                    (
+                        "blueutil CLI not installed for macOS Bluetooth toggle; "
+                        "use action='open_settings'."
+                    ),
+                )
+            bin_name = blueutil or "blueutil"
+            rc, out = await self._run_control_cmd([bin_name, "-p"])
+            cur = (
+                ControlToggleState.ON
+                if rc == 0 and out.strip() == "1"
+                else ControlToggleState.OFF
+            )
+            if action == ControlCenterAction.STATUS:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=False,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="macos_blueutil",
+                    detail=f"Bluetooth is {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            want_on = (
+                True
+                if action == ControlCenterAction.ON
+                else False
+                if action == ControlCenterAction.OFF
+                else (cur != ControlToggleState.ON)
+            )
+            desired = ControlToggleState.ON if want_on else ControlToggleState.OFF
+            if action in {ControlCenterAction.ON, ControlCenterAction.OFF} and cur == desired:
+                return SystemControlCenterOutput(
+                    executed=True,
+                    changed=False,
+                    already_in_state=True,
+                    target=target.value,
+                    action=action.value,
+                    state=cur,
+                    method_used="macos_blueutil",
+                    detail=f"Bluetooth is already {cur.value}.",
+                    toggles=[],
+                    settings_uri_opened=None,
+                )
+            await self._run_control_cmd([bin_name, "-p", "1" if want_on else "0"])
+            return SystemControlCenterOutput(
+                executed=True,
+                changed=True,
+                already_in_state=False,
+                target=target.value,
+                action=action.value,
+                state=desired,
+                method_used="macos_blueutil",
+                detail=f"Bluetooth turned {desired.value}.",
+                toggles=[],
+                settings_uri_opened=None,
+            )
+
+        raise MacosToolError(
+            ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+            (
+                f"macOS does not expose an automated non-GUI toggle for '{target.value}'; "
+                "use action='open_settings'."
+            ),
         )

@@ -28,12 +28,15 @@ from shared_contracts.tool_schemas import (
     AppLaunchInput,
     ClipboardAction,
     ClipboardManageInput,
+    ControlCenterAction,
+    ControlCenterTarget,
     FileScope,
     InputDictateInput,
     InputShortcutInput,
     PowerAction,
     ScreenFindTextInput,
     ShortcutAction,
+    SystemControlCenterInput,
     SystemPowerInput,
     UiClickInput,
 )
@@ -1058,6 +1061,19 @@ class PolicyEngine:
             if block_reason is not None:
                 return block_reason
 
+        elif tool_name == "system.control_center":
+            allowed_keys = {"target", "action", "confirmationNonce", "confirmation_nonce"}
+            unexpected = set(args.keys()) - allowed_keys
+            if unexpected:
+                return (
+                    f"Blocked Tier-3 unexpected system.control_center args: {sorted(unexpected)}"
+                )
+            for text in _iter_strings(args):
+                if _SHELL_METACHAR_RE.search(text) or ".." in text or (
+                    "ms-settings:" in text.lower()
+                ):
+                    return "Blocked Tier-3 unsafe control_center arg or URI injection"
+
         if tool_name not in TOOL_REGISTRY and _DANGEROUS_UNKNOWN_TOOL_RE.search(tool_name):
             return f"Blocked Tier-3 forbidden execution tool: {tool_name!r}"
 
@@ -1151,6 +1167,38 @@ class PolicyEngine:
                 target_text = (request.resolved_target_label or parsed_input.query or "").strip()
                 if target_text and _TIER_2_UI_CLICK_RE.search(target_text):
                     return True, f"Click matched screen text '{target_text[:60]}'?"
+            return False, ""
+
+        if (
+            tool_name == "system.control_center"
+            and isinstance(parsed_input, SystemControlCenterInput)
+        ):
+            t = parsed_input.target
+            act = parsed_input.action
+            if act in {ControlCenterAction.STATUS, ControlCenterAction.OPEN_SETTINGS}:
+                return False, ""
+            if t == ControlCenterTarget.AIRPLANE_MODE and act in {
+                ControlCenterAction.ON,
+                ControlCenterAction.TOGGLE,
+            }:
+                return (
+                    True,
+                    "Turn Airplane Mode ON (disconnects Wi-Fi, Bluetooth, and active stream)?",
+                )
+            if t == ControlCenterTarget.HOTSPOT and act in {
+                ControlCenterAction.ON,
+                ControlCenterAction.TOGGLE,
+            }:
+                return True, "Turn Mobile Hotspot ON?"
+            if t in {
+                ControlCenterTarget.WIFI,
+                ControlCenterTarget.BLUETOOTH,
+                ControlCenterTarget.MOBILE_DATA,
+                ControlCenterTarget.LOCATION,
+            } and act in {ControlCenterAction.OFF, ControlCenterAction.TOGGLE}:
+                label = t.value.replace("_", " ").title()
+                verb = "turn off" if act == ControlCenterAction.OFF else "toggle"
+                return True, f"{verb.capitalize()} {label} (may disrupt connectivity or sensors)?"
             return False, ""
 
         return False, ""

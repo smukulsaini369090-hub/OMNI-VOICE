@@ -298,7 +298,7 @@ async def test_official_mcp_sdk_streamable_http_client_roundtrip(tmp_path: Path)
                 http_client=http2_client,
             )
             listed = await router_client.list_tools()
-            assert len(listed) == 20
+            assert len(listed) == 21
             env = await router_client.call_tool(
                 "system.volume_brightness",
                 {"target": "volume", "mode": "set", "value": 88},

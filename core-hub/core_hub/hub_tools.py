@@ -1,6 +1,6 @@
 """Hub-built-in Tier-1 SQLite memory tools (memory.remember & memory.recall).
 
-Kept separate from the 20 universal OS MCP tools in TOOL_REGISTRY so OS spokes
+Kept separate from the 21 universal OS MCP tools in TOOL_REGISTRY so OS spokes
 (Windows/macOS/Linux/Android) preserve 100% schema parity while Core Hub exposes
 persistent conversational memory seamlessly to Gemini Live and local Ollama.
 """

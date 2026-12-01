@@ -46,6 +46,12 @@ dependencies = [
     "pywin32>=308; sys_platform == 'win32'",
     "screen-brightness-control>=0.24.0; sys_platform == 'win32'",
     "uiautomation>=2.0.20; sys_platform == 'win32'",
+    "winrt-runtime>=3.0; sys_platform == 'win32'",
+    "winrt-Windows.Foundation>=3.0; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections>=3.0; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Radios>=3.0; sys_platform == 'win32'",
+    "winrt-Windows.Networking.Connectivity>=3.0; sys_platform == 'win32'",
+    "winrt-Windows.Networking.NetworkOperators>=3.0; sys_platform == 'win32'",
     "pystray>=0.19.5",
     "segno>=1.6.6",
 ]

@@ -243,10 +243,10 @@ async def test_session_manager_config_and_token_refresh(tmp_path: Path) -> None:
     assert cfg.proactivity.proactive_audio is True
     assert cfg.thinking_config is not None
     assert cfg.tools is not None
-    # Tool 0 has 20 NON_BLOCKING FunctionDeclarations, Tool 1 has GoogleSearch
+    # Tool 0 has 21 NON_BLOCKING FunctionDeclarations, Tool 1 has GoogleSearch
     fn_decls = cfg.tools[0].function_declarations
     assert fn_decls is not None
-    assert len(fn_decls) == 20
+    assert len(fn_decls) == 21
     for decl in fn_decls:
         assert decl.behavior == types.Behavior.NON_BLOCKING
     assert cfg.tools[1].google_search is not None

@@ -276,7 +276,7 @@ def test_tool_registry_100_percent_parity_with_schemas_json() -> None:
     android_specs = _parse_android_tool_specs(registry_src)
 
     assert set(android_specs.keys()) == set(canonical_tools.keys())
-    assert len(android_specs) == 20
+    assert len(android_specs) == 21
 
     for tool_name, c_tool in canonical_tools.items():
         a_tool = android_specs[tool_name]

@@ -36,7 +36,7 @@ def test_registry_matches_canonical_schemas_json() -> None:
     raw_schemas: dict[str, Any] = json.loads(SCHEMAS_PATH.read_text(encoding="utf-8"))
     expected_names = {tool["name"] for tool in raw_schemas["tools"]}
     assert set(TOOL_REGISTRY.keys()) == expected_names
-    assert len(TOOL_REGISTRY) == 20
+    assert len(TOOL_REGISTRY) == 21
     discrepancies = verify_registry_against_canonical_json(SCHEMAS_PATH)
     assert discrepancies == []
 
@@ -124,7 +124,7 @@ def test_json_rpc_one_of_result_or_error_and_envelope() -> None:
 
 def test_live_function_declarations_and_exported_schemas() -> None:
     declarations = compile_live_function_declarations()
-    assert len(declarations) == 20
+    assert len(declarations) == 21
     for decl in declarations:
         assert decl["behavior"] == "NON_BLOCKING"
         assert "parameters" in decl

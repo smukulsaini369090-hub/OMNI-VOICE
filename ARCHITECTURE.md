@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — OMNI-VOICE System Blueprint
 
-**Status:** Active Architecture (v2.3.0 — 20 Universal MCP Tools)  
+**Status:** Active Architecture (v2.4.0 — 21 Universal MCP Tools)  
 **Target Latency:** `< 800 ms` End-to-End Voice Turn (`< 100 ms` Barge-In Halt, `< 150 ms` Local MCP Tool Dispatch)  
 **Target Platforms:** Windows 11, Android 14+ (API 34/35), macOS 14+, Linux (Wayland & X11)
 
@@ -13,7 +13,7 @@ Before locking the design, three key architectural choices were evaluated:
 | Decision Area | Alternatives Evaluated | Selected Approach & Rationale |
 | :--- | :--- | :--- |
 | **Voice Transport** | (A) Direct `google-genai` WSS only<br>(B) LiveKit WebRTC edge + `google-genai` WSS Core Bridge | **Selected (Hybrid B + Direct A):** Same-host desktop audio runs directly through the Core Hub's `google-genai` WSS client (`client.aio.live.connect`) to eliminate an extra media-relay hop and hit `~550 ms` active-turn latency (`<= 560 ms` target baseline). Remote spokes (Android over Wi-Fi/5G/Tailscale) connect via authenticated binary WSS PCM frames (`/ws/audio`) or optional LiveKit WebRTC into the Core Hub. |
-| **OS Control Bus** | (A) Custom per-OS REST/gRPC APIs<br>(B) Legacy MCP HTTP+SSE<br>(C) Universal MCP JSON-RPC 2.0 (`stdio` + `Streamable HTTP`) | **Selected (C):** Local same-host OS spokes run as child processes over MCP `stdio` (zero TCP/TLS overhead, `~22–25 ms` measured p50/p95 round-trip). Cross-device spokes (Android <-> Core Hub) run MCP `Streamable HTTP` (`/mcp`, TLS 1.3 + Bearer/mTLS + `Mcp-Session-Id`), rejecting deprecated HTTP+SSE (`/sse` returns HTTP `410 Gone`). One canonical schema package (`shared-contracts/`) enforces 100% parity across all 20 universal tools and 4 OSes. |
+| **OS Control Bus** | (A) Custom per-OS REST/gRPC APIs<br>(B) Legacy MCP HTTP+SSE<br>(C) Universal MCP JSON-RPC 2.0 (`stdio` + `Streamable HTTP`) | **Selected (C):** Local same-host OS spokes run as child processes over MCP `stdio` (zero TCP/TLS overhead, `~22–25 ms` measured p50/p95 round-trip). Cross-device spokes (Android <-> Core Hub) run MCP `Streamable HTTP` (`/mcp`, TLS 1.3 + Bearer/mTLS + `Mcp-Session-Id`), rejecting deprecated HTTP+SSE (`/sse` returns HTTP `410 Gone`). One canonical schema package (`shared-contracts/`) enforces 100% parity across all 21 universal tools and 4 OSes. |
 | **Windows Notification & Screen Intelligence** | (A) Unpackaged WinRT `UserNotificationListener` only<br>(B) Dual-path WinRT + UIA Action Center & WinRT OCR + UIA Cascade | **Selected (B):** Standard unpackaged `python.exe` Win32 processes receive `AccessDenied` from `UserNotificationListener.RequestAccessAsync()` unless MSIX-packaged. The Windows spoke probes WinRT first and degrades cleanly to a Win32 UI Automation (`uiautomation`) toast + Action Center observer (`active_uia_fallback`). For screen grounding and search, `screen_intelligence.py` combines deep UIA inspection, built-in Windows 10/11 WinRT OCR (`OmniWinOcr.cs` + `win_ocr.py`), and a 4-stage `ui.search` cascade. |
 
 ---
@@ -26,7 +26,7 @@ Top-level directories match the OMNI-VOICE domain layout while exposing PEP 8 un
 OMNI-VOICE/
 ├── GEMINI.md                              # Engineering & security constitution
 ├── ARCHITECTURE.md                        # System blueprint (this file)
-├── SCHEMAS.json                           # Canonical MCP JSON-RPC 2.0 contracts (20 tools)
+├── SCHEMAS.json                           # Canonical MCP JSON-RPC 2.0 contracts (21 tools)
 ├── SECURITY_MATRIX.md                     # 3-tier sandbox & red-team threat matrix
 ├── SECURITY.md                            # Security disclosure policy & defense summary
 ├── CONTRIBUTING.md                        # Developer setup, TDD & PR checklist
@@ -55,7 +55,7 @@ OMNI-VOICE/
 │   └── shared_contracts/
 │       ├── __init__.py
 │       ├── mcp_types.py                   # JsonRpcRequest/Response/Error, ToolResultEnvelope, McpProtocol
-│       ├── tool_schemas.py                # Strict Pydantic v2 input/output models for all 20 tools
+│       ├── tool_schemas.py                # Strict Pydantic v2 input/output models for all 21 tools
 │       ├── security_types.py              # SecurityTier, NonceChallenge, AuditRecord, RedactionRule
 │       └── parity.py                      # Schema exporter & Live FunctionDeclaration compiler
 ├── security-policy/
@@ -109,7 +109,8 @@ OMNI-VOICE/
 │   │   ├── pyproject.toml
 │   │   └── omni_mcp_windows/
 │   │       ├── __init__.py
-│   │       ├── server.py                  # MCP stdio + Streamable HTTP adapter (all 20 tools)
+│   │       ├── server.py                  # MCP stdio + Streamable HTTP adapter (all 21 tools)
+│   │       ├── control_center.py          # PyWinRT Radios/Tethering + Win+A UIA Quick Settings
 │   │       ├── uia_control.py             # Deep uiautomation inspect/click + app launch/focus
 │   │       ├── system_control.py          # pycaw audio, brightness, media keys, safe power/shell
 │   │       ├── notifications.py           # WinRT UserNotificationListener + UIA Action Center fallback

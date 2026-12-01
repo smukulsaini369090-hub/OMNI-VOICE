@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 input/output schemas and registry for all 16 universal OMNI-VOICE tools."""
+"""Strict Pydantic v2 input/output schemas and registry for all 21 universal OMNI-VOICE tools."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BeforeValidator, Field, field_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 
 from shared_contracts.security_types import (
     SchedulingPolicy,
@@ -205,6 +205,39 @@ class UiSearchMode(StrEnum):
     AUTO = "auto"
     SEARCH_BOX = "search_box"
     FIND_IN_PAGE = "find_in_page"
+
+
+class ControlCenterTarget(StrEnum):
+    ALL_STATUS = "all_status"
+    WIFI = "wifi"
+    BLUETOOTH = "bluetooth"
+    AIRPLANE_MODE = "airplane_mode"
+    HOTSPOT = "hotspot"
+    MOBILE_DATA = "mobile_data"
+    NIGHT_LIGHT = "night_light"
+    BATTERY_SAVER = "battery_saver"
+    DND = "dnd"
+    LOCATION = "location"
+    ROTATION_LOCK = "rotation_lock"
+    CAST = "cast"
+    DARK_THEME = "dark_theme"
+    FLASHLIGHT = "flashlight"
+
+
+class ControlCenterAction(StrEnum):
+    STATUS = "status"
+    ON = "on"
+    OFF = "off"
+    TOGGLE = "toggle"
+    OPEN_SETTINGS = "open_settings"
+
+
+class ControlToggleState(StrEnum):
+    ON = "on"
+    OFF = "off"
+    PARTIAL = "partial"
+    UNAVAILABLE = "unavailable"
+    UNKNOWN = "unknown"
 
 
 class AppLaunchInput(StrictBaseModel):
@@ -608,6 +641,57 @@ class UiSearchOutput(StrictBaseModel):
     window_title: str = Field(alias="windowTitle")
 
 
+class ControlToggleSnapshot(StrictBaseModel):
+    target: Annotated[
+        ControlCenterTarget,
+        BeforeValidator(strict_enum_validator(ControlCenterTarget)),
+    ]
+    state: Annotated[
+        ControlToggleState,
+        BeforeValidator(strict_enum_validator(ControlToggleState)),
+    ]
+    supported: bool
+    method_used: str = Field(alias="methodUsed")
+    detail: str
+
+
+class SystemControlCenterInput(StrictBaseModel):
+    target: Annotated[
+        ControlCenterTarget,
+        BeforeValidator(strict_enum_validator(ControlCenterTarget)),
+    ]
+    action: Annotated[
+        ControlCenterAction,
+        BeforeValidator(strict_enum_validator(ControlCenterAction)),
+    ] = ControlCenterAction.STATUS
+    confirmation_nonce: str | None = Field(alias="confirmationNonce", default=None)
+
+    @model_validator(mode="after")
+    def _validate_target_action(self) -> SystemControlCenterInput:
+        if self.target == ControlCenterTarget.ALL_STATUS and self.action not in (
+            ControlCenterAction.STATUS,
+            ControlCenterAction.OPEN_SETTINGS,
+        ):
+            raise ValueError("target='all_status' only supports action='status' or 'open_settings'")
+        return self
+
+
+class SystemControlCenterOutput(StrictBaseModel):
+    executed: bool
+    changed: bool
+    already_in_state: bool = Field(alias="alreadyInState")
+    target: str
+    action: str
+    state: Annotated[
+        ControlToggleState,
+        BeforeValidator(strict_enum_validator(ControlToggleState)),
+    ]
+    method_used: str = Field(alias="methodUsed")
+    detail: str
+    toggles: list[ControlToggleSnapshot] = Field(default_factory=list)
+    settings_uri_opened: str | None = Field(alias="settingsUriOpened", default=None)
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """Canonical specification entry for a universal OMNI-VOICE MCP tool."""
@@ -944,6 +1028,28 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
         idempotent=False,
         input_model=UiSearchInput,
         output_model=UiSearchOutput,
+    ),
+    ToolSpec(
+        name="system.control_center",
+        description=(
+            "Inspect or toggle OS Control Panel & Quick Settings (Wi-Fi, Bluetooth, Airplane "
+            "Mode, Hotspot, Mobile Data, Night Light, Battery Saver, Do Not Disturb, Location, "
+            "Rotation Lock, Cast, Dark Theme, Flashlight) or open the corresponding safe Settings "
+            "page."
+        ),
+        security_tier=SecurityTier.TIER_1,
+        conditional_tier_rules=(
+            "status, open_settings, connectivity recovery (wifi/bluetooth/mobile_data/location "
+            "on, airplane_mode/hotspot off), and benign UX toggles (night_light, battery_saver, "
+            "dnd, rotation_lock, cast, dark_theme, flashlight) are TIER_1; disabling "
+            "connectivity/safety radios (wifi/bluetooth/mobile_data/location off, airplane_mode "
+            "on, hotspot on, or toggling connectivity radios) triggers TIER_2 15s confirmation."
+        ),
+        default_scheduling=SchedulingPolicy.WHEN_IDLE,
+        timeout_ms=4500,
+        idempotent=False,
+        input_model=SystemControlCenterInput,
+        output_model=SystemControlCenterOutput,
     ),
 )
 

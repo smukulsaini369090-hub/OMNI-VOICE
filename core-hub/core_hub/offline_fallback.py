@@ -270,6 +270,62 @@ def format_tool_result_for_speech(
             return "Screen par search box mein search kar diya."
         return "Search box mein query type kar di."
 
+    if tool_name == "system.control_center":
+        target = str(data.get("target") or "control_center")
+        action = str(data.get("action") or "status")
+        state = str(data.get("state") or "unknown")
+        already = bool(data.get("alreadyInState", False))
+        detail = sanitize_speech_first_reply(str(data.get("detail") or ""))
+        friendly_targets = {
+            "wifi": "Wi-Fi",
+            "bluetooth": "Bluetooth",
+            "airplane_mode": "Airplane mode",
+            "hotspot": "Mobile hotspot",
+            "mobile_data": "Mobile data",
+            "night_light": "Night light",
+            "battery_saver": "Battery saver",
+            "dnd": "Do Not Disturb",
+            "location": "Location",
+            "rotation_lock": "Rotation lock",
+            "cast": "Screen cast",
+            "dark_theme": "Dark mode",
+            "flashlight": "Flashlight",
+        }
+        label = friendly_targets.get(target, target.replace("_", " "))
+        if action == "open_settings":
+            return detail or f"{label} settings khol di hain."
+        if target == "all_status":
+            toggles = data.get("toggles")
+            if isinstance(toggles, list) and toggles:
+                cc_parts: list[str] = []
+                for item in toggles:
+                    if not isinstance(item, dict):
+                        continue
+                    t_key = str(item.get("target") or "")
+                    t_state = str(item.get("state") or "")
+                    if t_key in {
+                        "wifi",
+                        "bluetooth",
+                        "airplane_mode",
+                        "battery_saver",
+                        "night_light",
+                        "dnd",
+                    }:
+                        cc_parts.append(f"{friendly_targets.get(t_key, t_key)} {t_state}")
+                if cc_parts:
+                    summary = ", ".join(cc_parts[:5])
+                    return sanitize_speech_first_reply(f"Control panel status: {summary}.")
+            return detail or "Control panel status check kar liya hai."
+        if action == "status":
+            return detail or f"{label} abhi {state} hai."
+        if already:
+            return detail or f"{label} pehle se {state} hai."
+        if target == "airplane_mode" and state == "off":
+            return detail or "Airplane mode band kar diya."
+        if state in {"on", "off"}:
+            return detail or f"{label} {state} kar diya."
+        return detail or f"{label} update kar diya."
+
     friendly = tool_name.replace(".", " ").replace("_", " ")
     return sanitize_speech_first_reply(f"Completed {friendly}.")
 
@@ -455,6 +511,8 @@ class OllamaLlmBackend:
                         "'notepad khol', 'scroll down kar', 'left side snap kar'). Use MCP or "
                         "memory.* tool calls when appropriate (screen.find_text to find/click "
                         "words on screen, ui.search to search inside active app/screen, "
+                        "system.control_center for Wi-Fi/Bluetooth/Airplane mode/Hotspot/"
+                        "Night Light/Battery Saver/DND/Settings including offline recovery, "
                         "input.scroll for scrolling; input.shortcut for window snap, Alt+Tab, "
                         "virtual desktops, copy/paste, Enter). Speak strictly in crisp "
                         "conversational sentences without reading raw "
@@ -777,16 +835,18 @@ class OfflineCircuitBreaker:
             return True
         return False
 
-    def record_cloud_success(self, rtt_ms: float) -> CircuitState:
-        """Close breaker when cloud health probe succeeds within recovery RTT budget."""
+    def record_cloud_success(
+        self, rtt_ms: float, *, force_recover: bool = False
+    ) -> CircuitState:
+        """Close breaker on recovery RTT budget or explicit operator cloud-restore probe."""
         if self._settings.local_only_mode:
             return self._state
-        if rtt_ms <= self._recovery_rtt_threshold_ms:
+        if force_recover or rtt_ms <= self._recovery_rtt_threshold_ms:
             self._state = CircuitState.CLOSED
             self._trip_reason = None
             self._opened_at = None
             self._consecutive_high_rtt = 0
-            _LOGGER.info("circuit_breaker.closed", rtt_ms=rtt_ms)
+            _LOGGER.info("circuit_breaker.closed", rtt_ms=rtt_ms, force_recover=force_recover)
         return self._state
 
     def record_cloud_failure(self, reason: str = "Cloud probe failed") -> CircuitState:

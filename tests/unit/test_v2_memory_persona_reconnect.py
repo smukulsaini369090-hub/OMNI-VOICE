@@ -36,7 +36,7 @@ def test_hinglish_system_instruction_and_hub_declarations_preserve_14_os_parity(
 
     mgr = SessionResilienceManager(HubSettings())
     default_tools = mgr.compile_live_tools()
-    assert len(default_tools[0].function_declarations) == 20  # type: ignore[union-attr]
+    assert len(default_tools[0].function_declarations) == 21  # type: ignore[union-attr]
     assert default_tools[1].google_search is not None  # type: ignore[union-attr]
 
     hub_decls = compile_hub_live_declarations()

@@ -593,7 +593,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="sidebar-footer">
         <div>MCP Protocol <span class="mono" id="sb-proto">-</span></div>
         <div>Host Spoke <span class="mono" id="sb-spoke">-</span></div>
-        <div>MCP Tools <span class="mono" id="sb-tools">20</span></div>
+        <div>MCP Tools <span class="mono" id="sb-tools">21</span></div>
         <div>Hotkeys <span class="mono">Ctrl+Shift+M / Space</span></div>
       </div>
     </aside>
@@ -688,6 +688,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Left side snap kar">Snap Left</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Screen pe Downloads likha hai click kar">Find &amp; Click Word</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Is screen pe search box me Settings search kar">Search Screen</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Control center status check kar">Control Status</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Turn on Airplane Mode">Airplane Mode (Tier-2)</button>
         </div>
       </section>
 
@@ -1003,12 +1005,29 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       }
 
+      let lastMemoriesSignature = "";
+
       function renderMemories(memories) {
         memoryItems = Array.isArray(memories) ? memories : [];
         const list = document.getElementById("memory-list");
         const cntEl = document.getElementById("memory-count");
         if (!list || !cntEl) return;
         cntEl.textContent = memoryItems.length + " saved";
+        const nextSig = JSON.stringify(
+          memoryItems.map((m) => [
+            String(m.key || ""),
+            String(m.category || "preference"),
+            String(m.value || "")
+          ])
+        );
+        if (nextSig === lastMemoriesSignature && list.childElementCount > 0) {
+          return;
+        }
+        let armedKey = "";
+        list.querySelectorAll('button[data-armed="1"]').forEach((btn) => {
+          if (btn.dataset.memKey) armedKey = btn.dataset.memKey;
+        });
+        lastMemoriesSignature = nextSig;
         list.replaceChildren();
         if (memoryItems.length === 0) {
           const empty = document.createElement("div");
@@ -1040,7 +1059,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const delBtn = document.createElement("button");
           delBtn.className = "btn btn-danger btn-sm";
           delBtn.type = "button";
-          delBtn.textContent = "Delete";
+          const memKey = String(mem.key || "");
+          delBtn.dataset.memKey = memKey;
+          if (armedKey && armedKey === memKey) {
+            delBtn.dataset.armed = "1";
+            delBtn.textContent = "Confirm?";
+          } else {
+            delBtn.textContent = "Delete";
+          }
           delBtn.addEventListener("click", () => {
             if (delBtn.dataset.armed !== "1") {
               delBtn.dataset.armed = "1";

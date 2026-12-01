@@ -392,10 +392,67 @@ class ToolParityTest {
                 },
             )
         }
+
+        override fun systemControlCenter(
+            target: String,
+            action: String,
+            confirmationNonce: String?,
+        ): BridgeExecutionOutcome {
+            if (target == "all_status") {
+                return BridgeExecutionOutcome(
+                    ok = true,
+                    securityTier = SecurityTier.TIER_1,
+                    data = buildJsonObject {
+                        put("executed", true)
+                        put("changed", false)
+                        put("alreadyInState", false)
+                        put("target", target)
+                        put("action", action)
+                        put("state", "on")
+                        put("methodUsed", "android_system_services")
+                        put("detail", "Wi-Fi on, Bluetooth off, Battery saver off.")
+                        put("toggles", buildJsonArray {
+                            add(buildJsonObject {
+                                put("target", "wifi")
+                                put("state", "on")
+                                put("supported", true)
+                                put("methodUsed", "android_wifi_manager")
+                                put("detail", "Wi-Fi is on.")
+                            })
+                        })
+                        put("settingsUriOpened", JsonNull)
+                    },
+                )
+            }
+            val nextState = when (action) {
+                "off" -> "off"
+                else -> "on"
+            }
+            return BridgeExecutionOutcome(
+                ok = true,
+                securityTier = if (target == "airplane_mode" && action == "on") SecurityTier.TIER_2 else SecurityTier.TIER_1,
+                data = buildJsonObject {
+                    put("executed", true)
+                    put("changed", action != "status" && action != "open_settings")
+                    put("alreadyInState", false)
+                    put("target", target)
+                    put("action", action)
+                    put("state", nextState)
+                    put("methodUsed", "android_accessibility_qs")
+                    put("detail", "Updated $target to $nextState.")
+                    put("toggles", buildJsonArray {})
+                    if (action == "open_settings") {
+                        put("settingsUriOpened", "android.settings.WIFI_SETTINGS")
+                    } else {
+                        put("settingsUriOpened", JsonNull)
+                    }
+                },
+            )
+        }
     }
 
     @Test
-    fun allTwentyUniversalToolsRegisteredWithStrictMetadata() {
+    fun allTwentyOneUniversalToolsRegisteredWithStrictMetadata() {
         val expectedNames = setOf(
             "app.launch",
             "app.focus",
@@ -417,18 +474,60 @@ class ToolParityTest {
             "input.scroll",
             "screen.find_text",
             "ui.search",
+            "system.control_center",
         )
-        assertEquals(20, ToolRegistry.TOOL_SPECS.size)
+        assertEquals(21, ToolRegistry.TOOL_SPECS.size)
         assertEquals(expectedNames, ToolRegistry.TOOL_SPECS.map { it.name }.toSet())
         assertEquals(10, ToolErrorCode.entries.size)
 
         val registry = ToolRegistry(FakeAndroidBridge())
         val toolsArray = registry.toolsListPayload()["tools"]!!.jsonArray
-        assertEquals(20, toolsArray.size)
+        assertEquals(21, toolsArray.size)
         for (entry in toolsArray) {
             val schema = entry.jsonObject["inputSchema"]!!.jsonObject
             assertEquals(false, schema["additionalProperties"]?.jsonPrimitive?.content?.toBoolean())
         }
+    }
+
+    @Test
+    fun enforcesControlCenterTier2AndShizukuEnumOnlyDefaults() {
+        assertFalse(ShizukuControlAdapter.isOptInEnabled())
+        assertEquals(listOf("svc", "wifi", "enable"), ShizukuControlAdapter.resolveCommandArgs("wifi", true))
+        assertEquals(null, ShizukuControlAdapter.resolveCommandArgs("flashlight", true))
+        assertFalse(ShizukuControlAdapter.isUsable(optIn = false, shizukuInstalled = true, permissionGranted = true))
+        assertTrue(ShizukuControlAdapter.isUsable(optIn = true, shizukuInstalled = true, permissionGranted = true))
+        assertTrue(OmniAccessibilityService.QS_TILE_LABELS["wifi"]!!.contains("WLAN"))
+        assertTrue(OmniAccessibilityService.QS_TILE_LABELS["battery_saver"]!!.contains("Power saving"))
+
+        val registry = ToolRegistry(FakeAndroidBridge())
+        val statusRes = registry.dispatch(
+            "system.control_center",
+            buildJsonObject { put("target", "all_status") },
+        )
+        assertTrue(statusRes.ok)
+
+        val airplaneChallenge = registry.dispatch(
+            "system.control_center",
+            buildJsonObject {
+                put("target", "airplane_mode")
+                put("action", "on")
+            },
+        )
+        assertFalse(airplaneChallenge.ok)
+        assertEquals(ToolErrorCode.POLICY_TIER_2_REQUIRED.wireValue, airplaneChallenge.error?.code)
+        val nonce = airplaneChallenge.confirmationChallenge?.nonce
+        assertNotNull(nonce)
+
+        val approvedAirplane = registry.dispatch(
+            "system.control_center",
+            buildJsonObject {
+                put("target", "airplane_mode")
+                put("action", "on")
+                put("confirmationNonce", nonce)
+            },
+        )
+        assertTrue(approvedAirplane.ok)
+        assertEquals(SecurityTier.TIER_2.wireValue, approvedAirplane.securityTier)
     }
 
     @Test

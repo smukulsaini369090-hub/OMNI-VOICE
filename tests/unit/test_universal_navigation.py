@@ -76,7 +76,7 @@ def _make_policy_engine(tmp_path: Path, name: str = "nav_audit.jsonl") -> Policy
 def test_navigation_schemas_and_strict_bounds() -> None:
     assert "input.shortcut" in TOOL_REGISTRY
     assert "input.scroll" in TOOL_REGISTRY
-    assert len(TOOL_REGISTRY) == 20
+    assert len(TOOL_REGISTRY) == 21
     assert verify_registry_against_canonical_json() == []
     assert len(ShortcutAction) == 31
     assert [d.value for d in ScrollDirection] == ["up", "down", "left", "right"]
@@ -529,8 +529,8 @@ async def test_macos_and_linux_shortcut_and_scroll_drivers(
     assert lin_priv_exc.value.code == ToolErrorCode.PRIVACY_REDACTED
 
     # Server parity count check for MacosMcpServer & LinuxMcpServer
-    assert len(await MacosMcpServer(ax_controller=mac).list_tools()) == 20
-    assert len(await LinuxMcpServer(input_controller=lin).list_tools()) == 20
+    assert len(await MacosMcpServer(ax_controller=mac).list_tools()) == 21
+    assert len(await LinuxMcpServer(input_controller=lin).list_tools()) == 21
 
 
 def test_prompts_speech_formatter_and_console_expose_navigation(tmp_path: Path) -> None:
@@ -586,8 +586,8 @@ def test_prompts_speech_formatter_and_console_expose_navigation(tmp_path: Path) 
         )
     )
     with TestClient(app) as client:
-        assert client.get("/health").json()["toolCount"] == 20
+        assert client.get("/health").json()["toolCount"] == 21
         html = client.get("/", headers={"Accept": "text/html"}).text
         assert "Scroll down kar" in html
         assert "Left side snap kar" in html
-        assert 'id="sb-tools">20<' in html
+        assert 'id="sb-tools">21<' in html

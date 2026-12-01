@@ -59,8 +59,9 @@ def test_schemas_and_brave_alias_registered() -> None:
     assert "input.scroll" in TOOL_REGISTRY
     assert "screen.find_text" in TOOL_REGISTRY
     assert "ui.search" in TOOL_REGISTRY
+    assert "system.control_center" in TOOL_REGISTRY
     assert "brave" in ALLOWED_APP_ALIASES
-    assert len(TOOL_REGISTRY) == 20
+    assert len(TOOL_REGISTRY) == 21
 
     b_in = BrowserControlInput(action="youtube_search_play", query="lofi hip hop")
     assert b_in.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY
@@ -372,7 +373,7 @@ async def test_dictation_security_blocks_terminals_passwords_incognito_and_prese
     assert res.ok is True
     assert typed_batches == [("Hello Mukul", False)]
     assert clipboard_sentinel["value"] == "DO_NOT_OVERWRITE_CLIPBOARD"
-    assert len(await server.list_tools()) == 20
+    assert len(await server.list_tools()) == 21
 
 
 async def test_dictation_tier2_enter_gate_and_hinglish_voice_confirm_cancel(
@@ -506,8 +507,8 @@ async def test_cross_platform_macos_linux_browser_dictate_and_console_v21_surfac
 
     mac = MacosMcpServer(ax_controller=MacosAxController(platform_name="win32"))
     lin = LinuxMcpServer(input_controller=LinuxInputController(platform_name="win32"))
-    assert len(await mac.list_tools()) == 20
-    assert len(await lin.list_tools()) == 20
+    assert len(await mac.list_tools()) == 21
+    assert len(await lin.list_tools()) == 21
 
     # Non-native host reports clean UNSUPPORTED_ON_PLATFORM; unsafe inputs still fail Tier-3 first
     mac_ssrf = await mac.call_tool(
@@ -553,7 +554,7 @@ async def test_cross_platform_macos_linux_browser_dictate_and_console_v21_surfac
     with TestClient(app) as client:
         h = client.get("/health")
         assert h.status_code == 200
-        assert h.json()["toolCount"] == 20
+        assert h.json()["toolCount"] == 21
 
         html = client.get("/", headers={"Accept": "text/html"}).text
         assert "v2.1.0" in html
