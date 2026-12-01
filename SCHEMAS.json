@@ -664,7 +664,7 @@
     },
     {
       "name": "browser.control",
-      "description": "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: YouTube search & direct play, player controls, tab switching, closed tab recovery, private windows, bookmarks, and history.",
+      "description": "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: YouTube search & direct play, player controls, tab switching, tab closing (including YouTube tabs), closed tab recovery, private windows, bookmarks, and history.",
       "securityTier": "TIER_1",
       "conditionalTierRules": "TIER_3 HARD-BLOCKED for non-HTTPS URLs, file://, javascript:, data:, private/SSRF hosts, or browser password/credential internals; private window launches blank only.",
       "nonBlocking": true,
@@ -681,6 +681,8 @@
             "enum": [
               "youtube_search_play",
               "youtube_control",
+              "close_tab",
+              "close_youtube_tab",
               "reopen_closed_tab",
               "switch_tab",
               "new_private_window",

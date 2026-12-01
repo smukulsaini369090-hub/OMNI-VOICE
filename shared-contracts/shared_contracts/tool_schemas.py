@@ -124,6 +124,8 @@ class AllowedShellCommandId(StrEnum):
 class BrowserControlAction(StrEnum):
     YOUTUBE_SEARCH_PLAY = "youtube_search_play"
     YOUTUBE_CONTROL = "youtube_control"
+    CLOSE_TAB = "close_tab"
+    CLOSE_YOUTUBE_TAB = "close_youtube_tab"
     REOPEN_CLOSED_TAB = "reopen_closed_tab"
     SWITCH_TAB = "switch_tab"
     NEW_PRIVATE_WINDOW = "new_private_window"
@@ -924,8 +926,9 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
         name="browser.control",
         description=(
             "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: "
-            "YouTube search & direct play, player controls, tab switching, closed tab recovery, "
-            "private windows, bookmarks, and history."
+            "YouTube search & direct play, player controls, tab switching, tab closing "
+            "(including YouTube tabs), closed tab recovery, private windows, bookmarks, "
+            "and history."
         ),
         security_tier=SecurityTier.TIER_1,
         conditional_tier_rules=(

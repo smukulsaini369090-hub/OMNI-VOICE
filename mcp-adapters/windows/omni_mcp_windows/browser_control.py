@@ -28,11 +28,13 @@ from shared_contracts.tool_schemas import (
 
 from omni_mcp_windows.uia_control import (
     _BROWSER_PROCESS_STEMS,
+    BrowserTabActor,
     WindowActor,
     WindowLister,
     WindowSnapshot,
     WindowsToolError,
     _any_process_with_stems_running,
+    _compact_app_key,
     _default_browser_tab_actor,
     _default_spawn_process,
     _default_window_actor,
@@ -40,6 +42,7 @@ from omni_mcp_windows.uia_control import (
     _find_local_exe,
     _get_fallback_browser_exe,
     _normalize_stem,
+    _try_uia_close_or_select_tab,
 )
 
 _LOGGER = structlog.get_logger(__name__)
@@ -360,6 +363,7 @@ class WindowsBrowserController:
         window_actor: WindowActor | None = None,
         tab_switcher: TabSwitcher | None = None,
         text_typer: TextTyper | None = None,
+        browser_tab_actor: BrowserTabActor | None = None,
     ) -> None:
         self._platform_name = platform_name
         self._default_browser = default_browser
@@ -372,6 +376,7 @@ class WindowsBrowserController:
         self._window_actor = window_actor
         self._tab_switcher = tab_switcher
         self._text_typer = text_typer
+        self._browser_tab_actor = browser_tab_actor
 
     def _require_windows_or_mocked(self, has_custom_driver: bool) -> None:
         if not has_custom_driver and self._platform_name != "win32":
@@ -397,12 +402,12 @@ class WindowsBrowserController:
             remediation_hint=f"Install {target.value.title()} or specify an installed browser.",
         )
 
-    def _find_browser_window(
+    def _find_browser_windows(
         self,
         requested: BrowserTarget | None,
         *,
         prefer_title_keyword: str | None = None,
-    ) -> tuple[WindowSnapshot, BrowserTarget]:
+    ) -> list[tuple[WindowSnapshot, BrowserTarget]]:
         has_lister = self._window_lister is not None
         self._require_windows_or_mocked(has_lister)
         lister = self._window_lister or _default_window_lister
@@ -437,19 +442,51 @@ class WindowsBrowserController:
                 remediation_hint="Open Brave or another browser first, then retry.",
             )
 
-        if prefer_title_keyword:
-            kw = prefer_title_keyword.lower()
-            for win in candidates:
-                if kw in win.title.lower():
-                    return win, _browser_from_process_name(win.process_name, self._default_browser)
-
+        kw = prefer_title_keyword.lower() if prefer_title_keyword else ""
         default_stems = _BROWSER_PROCESS_STEM_MAP[self._default_browser]
-        for win in candidates:
-            if _normalize_stem(win.process_name) in default_stems:
-                return win, self._default_browser
+        ordered = sorted(
+            candidates,
+            key=lambda win: (
+                0 if (kw and kw in win.title.lower()) else 1,
+                0 if _normalize_stem(win.process_name) in default_stems else 1,
+            ),
+        )
+        return [
+            (win, _browser_from_process_name(win.process_name, self._default_browser))
+            for win in ordered
+        ]
 
-        first = candidates[0]
-        return first, _browser_from_process_name(first.process_name, self._default_browser)
+    def _find_browser_window(
+        self,
+        requested: BrowserTarget | None,
+        *,
+        prefer_title_keyword: str | None = None,
+    ) -> tuple[WindowSnapshot, BrowserTarget]:
+        return self._find_browser_windows(
+            requested,
+            prefer_title_keyword=prefer_title_keyword,
+        )[0]
+
+    def _filter_non_private_browser_windows(
+        self,
+        candidates: list[tuple[WindowSnapshot, BrowserTarget]],
+    ) -> list[tuple[WindowSnapshot, BrowserTarget]]:
+        allowed: list[tuple[WindowSnapshot, BrowserTarget]] = []
+        blocked_reasons: list[str] = []
+        for win, browser in candidates:
+            privacy = self._privacy_filter.check_window(win.process_name, win.title)
+            if privacy.allowed:
+                allowed.append((win, browser))
+            else:
+                blocked_reasons.append(privacy.reason or privacy.matched_rule or "protected window")
+        if not allowed:
+            reason = blocked_reasons[0] if blocked_reasons else "protected browser window"
+            raise WindowsToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                f"Blocked browser tab operation in protected window: {reason}",
+                retryable=False,
+            )
+        return allowed
 
     async def _focus_window(self, win: WindowSnapshot) -> None:
         actor = self._window_actor or _default_window_actor
@@ -492,6 +529,10 @@ class WindowsBrowserController:
             return await self._youtube_search_play(params)
         if action == BrowserControlAction.YOUTUBE_CONTROL:
             return await self._youtube_control(params)
+        if action == BrowserControlAction.CLOSE_TAB:
+            return await self._close_tab(params)
+        if action == BrowserControlAction.CLOSE_YOUTUBE_TAB:
+            return await self._close_youtube_tab(params)
         if action == BrowserControlAction.REOPEN_CLOSED_TAB:
             return await self._reopen_closed_tab(params)
         if action == BrowserControlAction.SWITCH_TAB:
@@ -570,6 +611,191 @@ class WindowsBrowserController:
             detail=sanitize_plain_text(
                 f"Dispatched YouTube '{params.youtube_command.value}' to {win.title}",
                 max_chars=240,
+            ),
+        )
+
+    @staticmethod
+    def _title_matches_needles(title: str, needle: str, extra_needle: str = "") -> bool:
+        low_title = title.lower()
+        compact_title = _compact_app_key(low_title)
+        compact_needle = _compact_app_key(needle) if needle else ""
+        primary_ok = not needle or needle in low_title or (
+            bool(compact_needle) and compact_needle in compact_title
+        )
+        if not primary_ok:
+            return False
+        if not extra_needle:
+            return True
+        compact_extra = _compact_app_key(extra_needle)
+        return extra_needle in low_title or (
+            bool(compact_extra) and compact_extra in compact_title
+        )
+
+    async def _close_matching_tab_across_windows(
+        self,
+        *,
+        action: BrowserControlAction,
+        requested_browser: BrowserTarget | None,
+        needle: str,
+        extra_needle: str = "",
+        not_found_message: str,
+        remediation_hint: str | None = None,
+    ) -> BrowserControlOutput:
+        candidates = self._find_browser_windows(
+            requested_browser,
+            prefer_title_keyword=extra_needle or needle,
+        )
+        allowed = self._filter_non_private_browser_windows(candidates)
+
+        for win, browser in allowed:
+            if self._browser_tab_actor is not None:
+                closed_title = await asyncio.to_thread(
+                    self._browser_tab_actor,
+                    win,
+                    needle,
+                    AppFocusAction.CLOSE.value,
+                )
+                if closed_title and (
+                    not extra_needle
+                    or self._title_matches_needles(closed_title, needle, extra_needle)
+                ):
+                    return BrowserControlOutput(
+                        executed=True,
+                        action=action.value,
+                        browser=browser.value,
+                        target_url=None,
+                        detail=sanitize_plain_text(
+                            f"Closed tab: {closed_title}", max_chars=200
+                        ),
+                    )
+                continue
+
+            if self._tab_switcher is not None:
+                query_arg = extra_needle or needle
+                found, matched_title = await asyncio.to_thread(
+                    self._tab_switcher,
+                    win.hwnd,
+                    query_arg,
+                )
+                if found and matched_title and self._title_matches_needles(
+                    matched_title, needle, extra_needle
+                ):
+                    await self._focus_window(win)
+                    await self._send_chord(build_key_chord((VK_CONTROL,), ord("W")))
+                    return BrowserControlOutput(
+                        executed=True,
+                        action=action.value,
+                        browser=browser.value,
+                        target_url=None,
+                        detail=sanitize_plain_text(f"Closed tab: {matched_title}", max_chars=200),
+                    )
+                continue
+
+            if self._window_lister is None:
+                status, uia_title = await asyncio.to_thread(
+                    _try_uia_close_or_select_tab,
+                    win,
+                    needle,
+                    extra_needle=extra_needle,
+                )
+                if status == "closed" and uia_title:
+                    return BrowserControlOutput(
+                        executed=True,
+                        action=action.value,
+                        browser=browser.value,
+                        target_url=None,
+                        detail=sanitize_plain_text(f"Closed tab: {uia_title}", max_chars=200),
+                    )
+                if status == "selected" and uia_title:
+                    await self._focus_window(win)
+                    await self._send_chord(build_key_chord((VK_CONTROL,), ord("W")))
+                    return BrowserControlOutput(
+                        executed=True,
+                        action=action.value,
+                        browser=browser.value,
+                        target_url=None,
+                        detail=sanitize_plain_text(f"Closed tab: {uia_title}", max_chars=200),
+                    )
+
+            if self._title_matches_needles(win.title, needle, extra_needle):
+                await self._focus_window(win)
+                await self._send_chord(build_key_chord((VK_CONTROL,), ord("W")))
+                return BrowserControlOutput(
+                    executed=True,
+                    action=action.value,
+                    browser=browser.value,
+                    target_url=None,
+                    detail=sanitize_plain_text(f"Closed tab: {win.title}", max_chars=200),
+                )
+
+        raise WindowsToolError(
+            ToolErrorCode.TARGET_NOT_FOUND,
+            not_found_message,
+            retryable=False,
+            remediation_hint=remediation_hint,
+        )
+
+    async def _close_youtube_tab(self, params: BrowserControlInput) -> BrowserControlOutput:
+        if params.query is not None:
+            self._validate_safe_query_or_raise(params.query, "query")
+        extra_needle = ""
+        needle = "youtube"
+        if params.tab_query is not None:
+            cleaned = self._validate_safe_query_or_raise(params.tab_query, "tabQuery").lower()
+            if "youtube" in cleaned:
+                needle = cleaned
+            else:
+                extra_needle = cleaned
+
+        return await self._close_matching_tab_across_windows(
+            action=BrowserControlAction.CLOSE_YOUTUBE_TAB,
+            requested_browser=params.browser,
+            needle=needle,
+            extra_needle=extra_needle,
+            not_found_message="No open YouTube tab found",
+            remediation_hint="Open a YouTube tab first or verify it is not in a private window.",
+        )
+
+    async def _close_tab(self, params: BrowserControlInput) -> BrowserControlOutput:
+        if params.query is not None:
+            self._validate_safe_query_or_raise(params.query, "query")
+        if params.tab_query is not None:
+            cleaned = self._validate_safe_query_or_raise(params.tab_query, "tabQuery")
+            return await self._close_matching_tab_across_windows(
+                action=BrowserControlAction.CLOSE_TAB,
+                requested_browser=params.browser,
+                needle=cleaned.lower(),
+                not_found_message=f"No browser tab matched '{cleaned}'",
+            )
+
+        candidates = self._find_browser_windows(params.browser)
+        allowed = self._filter_non_private_browser_windows(candidates)
+        win, browser = allowed[0]
+
+        await self._focus_window(win)
+        if params.tab_index is not None:
+            vk_digit = ord(str(params.tab_index))
+            await self._send_chord(build_key_chord((VK_CONTROL,), vk_digit))
+            if self._key_chord_sender is None and self._window_actor is None:
+                await asyncio.sleep(0.05)
+            await self._send_chord(build_key_chord((VK_CONTROL,), ord("W")))
+            return BrowserControlOutput(
+                executed=True,
+                action=BrowserControlAction.CLOSE_TAB.value,
+                browser=browser.value,
+                target_url=None,
+                detail=f"Closed tab {params.tab_index} in {browser.value}",
+            )
+
+        await self._send_chord(build_key_chord((VK_CONTROL,), ord("W")))
+        return BrowserControlOutput(
+            executed=True,
+            action=BrowserControlAction.CLOSE_TAB.value,
+            browser=browser.value,
+            target_url=None,
+            detail=sanitize_plain_text(
+                f"Closed active tab in {browser.value}: {win.title}",
+                max_chars=200,
             ),
         )
 

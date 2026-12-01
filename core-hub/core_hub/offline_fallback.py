@@ -188,6 +188,10 @@ def format_tool_result_for_speech(
             return f"{browser_name} mein YouTube chala diya hai."
         if action == "youtube_control":
             return detail or "YouTube player updated."
+        if action == "close_youtube_tab":
+            return f"{browser_name} mein YouTube tab band kar diya hai."
+        if action == "close_tab":
+            return f"{browser_name} mein tab band kar diya hai."
         if action == "reopen_closed_tab":
             return f"{browser_name} mein pichhla closed tab wapas khol diya hai."
         if action == "switch_tab":

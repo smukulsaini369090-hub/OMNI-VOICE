@@ -77,6 +77,21 @@ _DANGEROUS_ARG_RE = re.compile(
     r"|(?:^|\s)/[ck]\b"
     r"|\b(?:invoke-expression|iex|sekurlsa|mimikatz|eval|exec)\b)"
 )
+_BROWSER_DANGEROUS_QUERY_RE = re.compile(
+    r"(?i)(?:^\s*(?:file|javascript|data|vbscript|smb|ftp|ms-msdt|search-ms|hcp):|"
+    r"(?:chrome|brave|edge|msedge|vivaldi|opera|about)://(?:settings/passwords|"
+    r"password-manager|flags|config|logins|extensions)|"
+    r"(?:^|\s)--(?:disable-web-security|user-data-dir|proxy-server|remote-debugging-port|"
+    r"load-extension|ignore-certificate-errors)\b|"
+    r"\b(?:127\.0\.0\.1|169\.254\.169\.254|localhost|0\.0\.0\.0)\b)"
+)
+_LINUX_BROWSER_STEM_MAP: dict[BrowserTarget, frozenset[str]] = {
+    BrowserTarget.BRAVE: frozenset({"brave", "brave-browser"}),
+    BrowserTarget.CHROME: frozenset({"chrome", "google-chrome", "chromium", "chromium-browser"}),
+    BrowserTarget.MSEDGE: frozenset({"msedge", "microsoft-edge", "microsoft-edge-stable"}),
+    BrowserTarget.FIREFOX: frozenset({"firefox", "firefox-esr"}),
+}
+_LINUX_ALL_BROWSER_STEMS: frozenset[str] = frozenset().union(*_LINUX_BROWSER_STEM_MAP.values())
 _BLOCKED_LAUNCH_STEMS: frozenset[str] = frozenset(
     {
         "sudo",
@@ -203,6 +218,7 @@ AtspiWalker = Callable[[int, int, str | None], list[LinuxUiNodeSnapshot]]
 NodeResolver = Callable[[str | None, str | None], tuple[str | None, str | None]]
 NodeClicker = Callable[[str | None, str | None, str], tuple[bool, str | None]]
 CoordClicker = Callable[[int, int, str], bool]
+TabCloser = Callable[[LinuxWindowSnapshot, str], tuple[bool, str | None]]
 
 
 def detect_display_server(env: Mapping[str, str] | None = None) -> DisplaySessionType:
@@ -542,6 +558,7 @@ class LinuxInputController:
         node_resolver: NodeResolver | None = None,
         node_clicker: NodeClicker | None = None,
         coord_clicker: CoordClicker | None = None,
+        tab_closer: TabCloser | None = None,
         platform_name: str | None = None,
     ) -> None:
         self._privacy_filter = privacy_filter or PrivacyFilter()
@@ -555,6 +572,7 @@ class LinuxInputController:
         self._node_resolver = node_resolver
         self._node_clicker = node_clicker
         self._coord_clicker = coord_clicker
+        self._tab_closer = tab_closer
         self._platform_name = platform_name or sys.platform
         self._node_cache: dict[str, tuple[LinuxUiNodeSnapshot, object | None]] = {}
 
@@ -1078,6 +1096,204 @@ class LinuxInputController:
             "Target accessibility element could not be resolved",
         )
 
+    @staticmethod
+    def _validate_browser_query(raw_value: str | None, field_name: str) -> str:
+        if raw_value is None or not raw_value.strip():
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                f"Missing required parameter '{field_name}'",
+            )
+        cleaned = raw_value.strip()
+        if (
+            any(ch in cleaned for ch in ("\x00", "\r", "\n"))
+            or "$(" in cleaned
+            or _BROWSER_DANGEROUS_QUERY_RE.search(cleaned)
+        ):
+            raise LinuxToolError(
+                ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                f"Blocked Tier-3 unsafe scheme, SSRF host, or injection inside '{field_name}'",
+            )
+        return cleaned
+
+    @staticmethod
+    def _browser_from_process_name(proc_name: str, fallback: BrowserTarget) -> BrowserTarget:
+        stem = _normalize_stem(proc_name)
+        for target, stems in _LINUX_BROWSER_STEM_MAP.items():
+            if stem in stems:
+                return target
+        return fallback
+
+    async def _dispatch_linux_hotkey(self, combo: str) -> None:
+        session = self._session_detector()
+        xdotool = shutil.which("xdotool")
+        wtype = shutil.which("wtype")
+        if session != DisplaySessionType.WAYLAND and xdotool:
+            proc = await asyncio.create_subprocess_exec(
+                xdotool,
+                "key",
+                "--clearmodifiers",
+                combo,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+            return
+        if wtype and combo.startswith("ctrl+"):
+            key_name = combo.split("+", 1)[1]
+            proc = await asyncio.create_subprocess_exec(
+                wtype,
+                "-M",
+                "ctrl",
+                "-k",
+                key_name,
+                "-m",
+                "ctrl",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+            return
+        if xdotool:
+            proc = await asyncio.create_subprocess_exec(
+                xdotool,
+                "key",
+                "--clearmodifiers",
+                combo,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+            return
+        raise LinuxToolError(
+            ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+            "Browser hotkey automation on Linux requires xdotool (X11) or wtype (Wayland)",
+        )
+
+    async def _close_browser_tab(self, params: BrowserControlInput) -> BrowserControlOutput:
+        extra_needle = ""
+        if params.action == BrowserControlAction.CLOSE_YOUTUBE_TAB:
+            needle = "youtube"
+            if params.tab_query is not None:
+                cleaned = self._validate_browser_query(params.tab_query, "tabQuery").lower()
+                if "youtube" in cleaned:
+                    needle = cleaned
+                else:
+                    extra_needle = cleaned
+            not_found_msg = "No open YouTube tab found"
+        else:
+            needle = (
+                self._validate_browser_query(params.tab_query, "tabQuery").lower()
+                if params.tab_query is not None
+                else ""
+            )
+            not_found_msg = (
+                f"No browser tab matched '{params.tab_query.strip()}'"
+                if params.tab_query is not None
+                else "No open browser window found"
+            )
+
+        lister = self._window_lister or _default_window_lister
+        windows = await asyncio.to_thread(lister)
+        target_stems = (
+            _LINUX_BROWSER_STEM_MAP[params.browser]
+            if params.browser is not None
+            else _LINUX_ALL_BROWSER_STEMS
+        )
+        candidates = [win for win in windows if _normalize_stem(win.process_name) in target_stems]
+        if not candidates:
+            raise LinuxToolError(
+                ToolErrorCode.TARGET_NOT_FOUND,
+                "No open browser window found",
+                retryable=False,
+            )
+
+        allowed: list[tuple[LinuxWindowSnapshot, BrowserTarget]] = []
+        blocked_reasons: list[str] = []
+        fallback_browser = params.browser or BrowserTarget.BRAVE
+        for win in candidates:
+            priv = self._privacy_filter.check_window(win.process_name, win.title)
+            if priv.allowed:
+                resolved = self._browser_from_process_name(win.process_name, fallback_browser)
+                allowed.append((win, resolved))
+            else:
+                blocked_reasons.append(priv.reason or priv.matched_rule or "protected window")
+
+        if not allowed:
+            raise LinuxToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                f"Blocked browser tab operation in protected window: {blocked_reasons[0]}",
+                retryable=False,
+            )
+
+        query_for_hook = extra_needle or needle
+        for win, resolved_browser in allowed:
+            if self._tab_closer is not None:
+                matched, matched_title = await asyncio.to_thread(
+                    self._tab_closer,
+                    win,
+                    query_for_hook,
+                )
+                if matched and matched_title:
+                    low_title = matched_title.lower()
+                    if (not needle or needle in low_title) and (
+                        not extra_needle or extra_needle in low_title
+                    ):
+                        if self._window_actor is not None:
+                            await asyncio.to_thread(
+                                self._window_actor,
+                                win.window_id,
+                                AppFocusAction.FOCUS.value,
+                            )
+                        return BrowserControlOutput(
+                            executed=True,
+                            action=params.action.value,
+                            browser=resolved_browser.value,
+                            target_url=None,
+                            detail=sanitize_plain_text(
+                                f"Closed tab: {matched_title}", max_chars=200
+                            ),
+                        )
+                continue
+
+            low_win_title = win.title.lower()
+            title_matches = (not needle or needle in low_win_title) and (
+                not extra_needle or extra_needle in low_win_title
+            )
+            atspi_matched_label: str | None = None
+            if not title_matches and self._atspi_walker is not None and needle:
+                nodes = await asyncio.to_thread(self._atspi_walker, 0, win.pid, None)
+                for node in nodes:
+                    if node.role.lower() in {"page tab", "tab", "page_tab"}:
+                        low_lbl = node.label.lower()
+                        if needle in low_lbl and (not extra_needle or extra_needle in low_lbl):
+                            atspi_matched_label = node.label
+                            break
+            if not title_matches and atspi_matched_label is None:
+                continue
+
+            actor = self._window_actor or _default_window_actor
+            await asyncio.to_thread(actor, win.window_id, AppFocusAction.FOCUS.value)
+            if params.action == BrowserControlAction.CLOSE_TAB and params.tab_index is not None:
+                await self._dispatch_linux_hotkey(f"ctrl+{params.tab_index}")
+            await self._dispatch_linux_hotkey("ctrl+w")
+            closed_label = atspi_matched_label or win.title
+            return BrowserControlOutput(
+                executed=True,
+                action=params.action.value,
+                browser=resolved_browser.value,
+                target_url=None,
+                detail=sanitize_plain_text(f"Closed tab: {closed_label}", max_chars=200),
+            )
+
+        raise LinuxToolError(
+            ToolErrorCode.TARGET_NOT_FOUND,
+            not_found_msg,
+            retryable=False,
+        )
+
     async def browser_control(self, params: BrowserControlInput) -> BrowserControlOutput:
         """Execute validated browser.control actions cleanly on Linux (X11/Wayland)."""
         target_browser = params.browser or BrowserTarget.BRAVE
@@ -1094,6 +1310,11 @@ class LinuxInputController:
                     ToolErrorCode.POLICY_TIER_3_BLOCKED,
                     f"Blocked Tier-3 unsafe browser URL: {exc}",
                 ) from exc
+
+        if params.query is not None:
+            self._validate_browser_query(params.query, "query")
+        if params.tab_query is not None:
+            self._validate_browser_query(params.tab_query, "tabQuery")
 
         if params.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY and not (
             (params.url and params.url.strip()) or (params.query and params.query.strip())
@@ -1117,11 +1338,19 @@ class LinuxInputController:
                 "switch_tab requires 'tabQuery', 'tabIndex', or 'tabDirection'",
             )
 
-        if self._platform_name != "linux":
+        close_actions = {
+            BrowserControlAction.CLOSE_TAB,
+            BrowserControlAction.CLOSE_YOUTUBE_TAB,
+        }
+        has_custom_tab_driver = params.action in close_actions and self._tab_closer is not None
+        if self._platform_name != "linux" and not has_custom_tab_driver:
             raise LinuxToolError(
                 ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
                 "Linux browser automation requires a Linux host",
             )
+
+        if params.action in close_actions:
+            return await self._close_browser_tab(params)
 
         bin_candidates = {
             BrowserTarget.BRAVE: ("brave-browser", "brave"),
@@ -1217,12 +1446,18 @@ class LinuxInputController:
             shortcut_combo = "ctrl+shift+O"
         elif params.action == BrowserControlAction.OPEN_HISTORY:
             shortcut_combo = "ctrl+h"
-        elif params.tab_index is not None:
-            shortcut_combo = f"ctrl+{params.tab_index}"
-        elif params.tab_direction == TabSwitchDirection.PREV:
-            shortcut_combo = "ctrl+shift+Tab"
+        elif params.action == BrowserControlAction.SWITCH_TAB:
+            if params.tab_index is not None:
+                shortcut_combo = f"ctrl+{params.tab_index}"
+            elif params.tab_direction == TabSwitchDirection.PREV:
+                shortcut_combo = "ctrl+shift+Tab"
+            else:
+                shortcut_combo = "ctrl+Tab"
         else:
-            shortcut_combo = "ctrl+Tab"
+            raise LinuxToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                f"Unsupported browser.control action: {params.action.value}",
+            )
 
         proc = await asyncio.create_subprocess_exec(
             xdotool,

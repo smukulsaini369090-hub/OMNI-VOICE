@@ -69,6 +69,32 @@ _DANGEROUS_ARG_RE = re.compile(
     r"|(?:^|\s)/[ck]\b"
     r"|\b(?:invoke-expression|iex|sekurlsa|mimikatz|eval|exec)\b)"
 )
+_BROWSER_DANGEROUS_QUERY_RE = re.compile(
+    r"(?i)(?:^\s*(?:file|javascript|data|vbscript|smb|ftp|ms-msdt|search-ms|hcp):|"
+    r"(?:chrome|brave|edge|msedge|vivaldi|opera|about)://(?:settings/passwords|"
+    r"password-manager|flags|config|logins|extensions)|"
+    r"(?:^|\s)--(?:disable-web-security|user-data-dir|proxy-server|remote-debugging-port|"
+    r"load-extension|ignore-certificate-errors)\b|"
+    r"\b(?:127\.0\.0\.1|169\.254\.169\.254|localhost|0\.0\.0\.0)\b)"
+)
+_MACOS_BROWSER_STEM_MAP: dict[BrowserTarget, frozenset[str]] = {
+    BrowserTarget.BRAVE: frozenset({"brave", "brave browser"}),
+    BrowserTarget.CHROME: frozenset({"chrome", "google chrome", "chromium"}),
+    BrowserTarget.MSEDGE: frozenset({"msedge", "microsoft edge", "edge"}),
+    BrowserTarget.FIREFOX: frozenset({"firefox"}),
+}
+_MACOS_ALL_BROWSER_STEMS: frozenset[str] = frozenset().union(*_MACOS_BROWSER_STEM_MAP.values())
+_MACOS_DIGIT_VKEYS: dict[int, int] = {
+    1: 0x12,
+    2: 0x13,
+    3: 0x14,
+    4: 0x15,
+    5: 0x17,
+    6: 0x16,
+    7: 0x1A,
+    8: 0x1C,
+    9: 0x19,
+}
 _BLOCKED_LAUNCH_STEMS: frozenset[str] = frozenset(
     {
         "sudo",
@@ -208,6 +234,7 @@ AxWalker = Callable[[int, int, str | None], list[MacosUiNodeSnapshot]]
 NodeResolver = Callable[[str | None, str | None], tuple[str | None, str | None]]
 NodeClicker = Callable[[str | None, str | None, str], tuple[bool, str | None]]
 CoordClicker = Callable[[int, int, str], bool]
+TabCloser = Callable[[MacosWindowSnapshot, str], tuple[bool, str | None]]
 
 
 def _normalize_stem(identifier: str) -> str:
@@ -517,6 +544,7 @@ class MacosAxController:
         node_resolver: NodeResolver | None = None,
         node_clicker: NodeClicker | None = None,
         coord_clicker: CoordClicker | None = None,
+        tab_closer: TabCloser | None = None,
         platform_name: str | None = None,
     ) -> None:
         self._privacy_filter = privacy_filter or PrivacyFilter()
@@ -529,6 +557,7 @@ class MacosAxController:
         self._node_resolver = node_resolver
         self._node_clicker = node_clicker
         self._coord_clicker = coord_clicker
+        self._tab_closer = tab_closer
         self._platform_name = platform_name or sys.platform
         self._node_cache: dict[str, tuple[MacosUiNodeSnapshot, object | None]] = {}
 
@@ -1009,6 +1038,178 @@ class MacosAxController:
             "Target accessibility element could not be resolved",
         )
 
+    @staticmethod
+    def _validate_browser_query(raw_value: str | None, field_name: str) -> str:
+        if raw_value is None or not raw_value.strip():
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                f"Missing required parameter '{field_name}'",
+            )
+        cleaned = raw_value.strip()
+        if (
+            any(ch in cleaned for ch in ("\x00", "\r", "\n"))
+            or "$(" in cleaned
+            or _BROWSER_DANGEROUS_QUERY_RE.search(cleaned)
+        ):
+            raise MacosToolError(
+                ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                f"Blocked Tier-3 unsafe scheme, SSRF host, or injection inside '{field_name}'",
+            )
+        return cleaned
+
+    @staticmethod
+    def _browser_from_process_name(proc_name: str, fallback: BrowserTarget) -> BrowserTarget:
+        stem = _normalize_stem(proc_name)
+        for target, stems in _MACOS_BROWSER_STEM_MAP.items():
+            if stem in stems:
+                return target
+        return fallback
+
+    async def _close_browser_tab(self, params: BrowserControlInput) -> BrowserControlOutput:
+        extra_needle = ""
+        if params.action == BrowserControlAction.CLOSE_YOUTUBE_TAB:
+            needle = "youtube"
+            if params.tab_query is not None:
+                cleaned = self._validate_browser_query(params.tab_query, "tabQuery").lower()
+                if "youtube" in cleaned:
+                    needle = cleaned
+                else:
+                    extra_needle = cleaned
+            not_found_msg = "No open YouTube tab found"
+        else:
+            needle = (
+                self._validate_browser_query(params.tab_query, "tabQuery").lower()
+                if params.tab_query is not None
+                else ""
+            )
+            not_found_msg = (
+                f"No browser tab matched '{params.tab_query.strip()}'"
+                if params.tab_query is not None
+                else "No open browser window found"
+            )
+
+        lister = self._window_lister or _default_window_lister
+        windows = await asyncio.to_thread(lister)
+        target_stems = (
+            _MACOS_BROWSER_STEM_MAP[params.browser]
+            if params.browser is not None
+            else _MACOS_ALL_BROWSER_STEMS
+        )
+        candidates = [win for win in windows if _normalize_stem(win.process_name) in target_stems]
+        if not candidates:
+            raise MacosToolError(
+                ToolErrorCode.TARGET_NOT_FOUND,
+                "No open browser window found",
+                retryable=False,
+            )
+
+        allowed: list[tuple[MacosWindowSnapshot, BrowserTarget]] = []
+        blocked_reasons: list[str] = []
+        fallback_browser = params.browser or BrowserTarget.BRAVE
+        for win in candidates:
+            priv = self._privacy_filter.check_window(win.process_name, win.title)
+            if priv.allowed:
+                resolved = self._browser_from_process_name(win.process_name, fallback_browser)
+                allowed.append((win, resolved))
+            else:
+                blocked_reasons.append(priv.reason or priv.matched_rule or "protected window")
+
+        if not allowed:
+            raise MacosToolError(
+                ToolErrorCode.PRIVACY_REDACTED,
+                f"Blocked browser tab operation in protected window: {blocked_reasons[0]}",
+                retryable=False,
+            )
+
+        query_for_hook = extra_needle or needle
+        for win, resolved_browser in allowed:
+            if self._tab_closer is not None:
+                matched, matched_title = await asyncio.to_thread(
+                    self._tab_closer,
+                    win,
+                    query_for_hook,
+                )
+                if matched and matched_title:
+                    low_title = matched_title.lower()
+                    if (not needle or needle in low_title) and (
+                        not extra_needle or extra_needle in low_title
+                    ):
+                        if self._window_actor is not None:
+                            await asyncio.to_thread(
+                                self._window_actor,
+                                win.window_id,
+                                win.pid,
+                                AppFocusAction.FOCUS.value,
+                            )
+                        return BrowserControlOutput(
+                            executed=True,
+                            action=params.action.value,
+                            browser=resolved_browser.value,
+                            target_url=None,
+                            detail=sanitize_plain_text(
+                                f"Closed tab: {matched_title}", max_chars=200
+                            ),
+                        )
+                continue
+
+            low_win_title = win.title.lower()
+            title_matches = (not needle or needle in low_win_title) and (
+                not extra_needle or extra_needle in low_win_title
+            )
+            ax_matched_label: str | None = None
+            if not title_matches and self._ax_walker is not None and needle:
+                nodes = await asyncio.to_thread(self._ax_walker, win.window_id, win.pid, None)
+                for node in nodes:
+                    if node.role in {"AXRadioButton", "AXTab", "TabItem"}:
+                        low_lbl = node.label.lower()
+                        if needle in low_lbl and (not extra_needle or extra_needle in low_lbl):
+                            ax_matched_label = node.label
+                            break
+            if not title_matches and ax_matched_label is None:
+                continue
+
+            quartz = _load_darwin_module("Quartz")
+            if quartz is None:
+                raise MacosToolError(
+                    ToolErrorCode.PERMISSION_REQUIRED,
+                    "macOS Quartz framework is unavailable for hotkey dispatch",
+                )
+            await self._check_accessibility_or_platform(require_custom_driver=False)
+            actor = self._window_actor or _default_window_actor
+            await asyncio.to_thread(actor, win.window_id, win.pid, AppFocusAction.FOCUS.value)
+            cmd_mask = getattr(quartz, "kCGEventFlagMaskCommand", 0)
+            tap = getattr(quartz, "kCGHIDEventTap", 0)
+            if params.action == BrowserControlAction.CLOSE_TAB and params.tab_index is not None:
+                digit_vk = _MACOS_DIGIT_VKEYS.get(params.tab_index, 0x12)
+                d_down = quartz.CGEventCreateKeyboardEvent(None, digit_vk, True)
+                d_up = quartz.CGEventCreateKeyboardEvent(None, digit_vk, False)
+                if cmd_mask:
+                    quartz.CGEventSetFlags(d_down, cmd_mask)
+                    quartz.CGEventSetFlags(d_up, cmd_mask)
+                quartz.CGEventPost(tap, d_down)
+                quartz.CGEventPost(tap, d_up)
+            w_down = quartz.CGEventCreateKeyboardEvent(None, 0x0D, True)
+            w_up = quartz.CGEventCreateKeyboardEvent(None, 0x0D, False)
+            if cmd_mask:
+                quartz.CGEventSetFlags(w_down, cmd_mask)
+                quartz.CGEventSetFlags(w_up, cmd_mask)
+            quartz.CGEventPost(tap, w_down)
+            quartz.CGEventPost(tap, w_up)
+            closed_label = ax_matched_label or win.title
+            return BrowserControlOutput(
+                executed=True,
+                action=params.action.value,
+                browser=resolved_browser.value,
+                target_url=None,
+                detail=sanitize_plain_text(f"Closed tab: {closed_label}", max_chars=200),
+            )
+
+        raise MacosToolError(
+            ToolErrorCode.TARGET_NOT_FOUND,
+            not_found_msg,
+            retryable=False,
+        )
+
     async def browser_control(self, params: BrowserControlInput) -> BrowserControlOutput:
         """Execute validated browser.control actions natively on macOS."""
         target_browser = params.browser or BrowserTarget.BRAVE
@@ -1025,6 +1226,11 @@ class MacosAxController:
                     ToolErrorCode.POLICY_TIER_3_BLOCKED,
                     f"Blocked Tier-3 unsafe browser URL: {exc}",
                 ) from exc
+
+        if params.query is not None:
+            self._validate_browser_query(params.query, "query")
+        if params.tab_query is not None:
+            self._validate_browser_query(params.tab_query, "tabQuery")
 
         if params.action == BrowserControlAction.YOUTUBE_SEARCH_PLAY and not (
             (params.url and params.url.strip()) or (params.query and params.query.strip())
@@ -1048,11 +1254,19 @@ class MacosAxController:
                 "switch_tab requires 'tabQuery', 'tabIndex', or 'tabDirection'",
             )
 
-        if self._platform_name != "darwin":
+        close_actions = {
+            BrowserControlAction.CLOSE_TAB,
+            BrowserControlAction.CLOSE_YOUTUBE_TAB,
+        }
+        has_custom_tab_driver = params.action in close_actions and self._tab_closer is not None
+        if self._platform_name != "darwin" and not has_custom_tab_driver:
             raise MacosToolError(
                 ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
                 "macOS browser automation requires a darwin host",
             )
+
+        if params.action in close_actions:
+            return await self._close_browser_tab(params)
 
         app_map = {
             BrowserTarget.BRAVE: "Brave Browser",
@@ -1144,10 +1358,15 @@ class MacosAxController:
             vkey, flags = 0x0B, cmd_mask | getattr(quartz, "kCGEventFlagMaskAlternate", 0)
         elif params.action == BrowserControlAction.OPEN_HISTORY:
             vkey, flags = 0x22, cmd_mask
-        else:
+        elif params.action == BrowserControlAction.SWITCH_TAB:
             vkey = 0x30
             flags = getattr(quartz, "kCGEventFlagMaskControl", 0) | (
                 shift_mask if params.tab_direction == TabSwitchDirection.PREV else 0
+            )
+        else:
+            raise MacosToolError(
+                ToolErrorCode.VALIDATION_ERROR,
+                f"Unsupported browser.control action: {params.action.value}",
             )
         down = quartz.CGEventCreateKeyboardEvent(None, vkey, True)
         up = quartz.CGEventCreateKeyboardEvent(None, vkey, False)

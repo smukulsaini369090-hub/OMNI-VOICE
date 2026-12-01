@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 from security_policy import quarantine_untrusted_text, redact_secrets, sanitize_plain_text
 from shared_contracts.tool_schemas import (
@@ -45,13 +45,63 @@ _SILENT_KEYWORDS_RE = re.compile(
 
 _CRITICAL_KEYWORDS_RE = re.compile(
     r"(?i)\b(?:"
-    r"urgent|emergency|critical|sev1|p0|outage|server down|"
+    r"urgent|emergency|critical|sev1|p0(?!\s*[-–/]\s*p[0-9])|outage|server down|"
     r"incoming call|911|sos|security alert|intrusion|alarm"
     r")\b"
 )
 
 _VIP_EMERGENCY_RE = re.compile(
     r"(?i)\b(?:emergency|911|sos|incoming call|urgent|please pick up|hospital)\b"
+)
+
+_MAX_SCRIPT_PAYLOAD_CHARS: Final[int] = 320
+_MAX_PROSE_SEGMENT_CHARS: Final[int] = 1024
+
+_IDE_OR_AGENT_APP_RE = re.compile(
+    r"(?i)(?:^|\b)(?:"
+    r"antigravity|vscode|vs\s*code|visual studio code|cursor|windsurf|"
+    r"pycharm|intellij|webstorm|goland|clion|rider|zed|neovim|"
+    r"windows terminal|terminal|powershell|pwsh|iterm2|warp|alacritty|wezterm|"
+    r"claude(?:\s+code)?|github desktop"
+    r")(?:\b|$)"
+)
+_IDE_EXACT_APPS: Final[frozenset[str]] = frozenset({"code", "code.exe", "antigravity.exe"})
+
+_AGENT_PROMPT_RE = re.compile(
+    r"(?i)(?:^|\b)(?:"
+    r"new notification from\s+(?:antigravity|visual studio code|vs\s*code|code|"
+    r"cursor|windsurf|pycharm|intellij|windows terminal|terminal|powershell|claude)\b|"
+    r"requesting your permission\s*:?|"
+    r"agent finished\s*:?|"
+    r"needs your approval\s*:?|"
+    r"waiting for approval\s*:?|"
+    r"approve command\s*:?"
+    r")"
+)
+
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?(?:```|$)")
+_INLINE_BACKTICK_SPAN_RE = re.compile(r"`[^`\r\n]+`")
+_POWERSHELL_HERE_STRING_RE = re.compile(r"@['\"][\s\S]*?(?:['\"]@|$)")
+
+_SCRIPT_INDICATOR_RE = re.compile(
+    r"(?m)(?:"
+    r"```"
+    r"|^\s*#!/"
+    r"|\$ErrorActionPreference\b"
+    r"|(?:^|\s)@['\"]"
+    r"|^\s*['\"]@"
+    r"|\$(?:env:[A-Za-z_][A-Za-z0-9_]*|PWD\b)"
+    r"|(?<![A-Za-z0-9_])\$[A-Za-z_][A-Za-z0-9_]*\s*="
+    r"|\b(?:Remove-Item|Get-ChildItem|Set-Location|Test-Path|Where-Object|"
+    r"ForEach-Object|Start-Process|Invoke-Expression|Get-Content|Set-Content|"
+    r"Write-Output|Write-Host|Select-String)\b"
+    r"|^\s*(?:from\s+[A-Za-z0-9_.]+\s+import\s+|import\s+[A-Za-z0-9_.]+|"
+    r"(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(|"
+    r"class\s+[A-Za-z_][A-Za-z0-9_]*\s*[:(]|"
+    r"if\s+__name__\s*==)"
+    r"|^\s*(?:const|let|var|function|export\s+(?:default|const|function))\s+[A-Za-z_$]"
+    r"|^\s*\|(?:\s*:?-{3,}:?\s*\|)+"
+    r")"
 )
 
 
@@ -128,21 +178,80 @@ def _sanitize_app_name(raw_app_name: str) -> str:
     return cleaned or "unknown"
 
 
+def _is_ide_or_agent_context(raw: RawNotification) -> tuple[bool, bool]:
+    app_norm = raw.app_name.strip().lower()
+    is_ide_app = app_norm in _IDE_EXACT_APPS or bool(_IDE_OR_AGENT_APP_RE.search(app_norm))
+    header_text = f"{raw.title}\n{raw.body[:240]}"
+    is_agent_prompt = bool(_AGENT_PROMPT_RE.search(header_text))
+    return (is_ide_app or is_agent_prompt, is_agent_prompt)
+
+
+def _looks_like_code_or_script(text: str, *, ide_context: bool = False) -> bool:
+    if not text.strip():
+        return False
+    if _SCRIPT_INDICATOR_RE.search(text):
+        return True
+    return ide_context and bool(_INLINE_BACKTICK_SPAN_RE.search(text))
+
+
+def _strip_code_segments_for_triage(text: str) -> str:
+    if not text.strip():
+        return ""
+    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    stripped = _POWERSHELL_HERE_STRING_RE.sub(" ", stripped)
+    return stripped.strip()
+
+
+def _truncate_at_word_boundary(text: str, max_chars: int, suffix: str) -> str:
+    if len(text) <= max_chars:
+        return text
+    head = text[:max_chars]
+    cut = head.rfind(" ")
+    if cut >= max_chars // 2:
+        head = head[:cut]
+    return f"{head.rstrip()}{suffix}"
+
+
+def _sanitize_and_cap_segment(segment: str, *, is_ide_context: bool) -> str:
+    stripped = segment.strip()
+    if not stripped:
+        return ""
+    redacted = redact_secrets(stripped)
+    safe_limit = max(len(redacted) * 3, len(redacted) + 1024)
+    cleaned = sanitize_plain_text(redacted, max_chars=safe_limit)
+    if _looks_like_code_or_script(cleaned, ide_context=is_ide_context) and (
+        len(cleaned) > _MAX_SCRIPT_PAYLOAD_CHARS
+    ):
+        collapsed = _WHITESPACE_RE.sub(" ", cleaned).strip()
+        if len(collapsed) > _MAX_SCRIPT_PAYLOAD_CHARS:
+            return _truncate_at_word_boundary(
+                collapsed, _MAX_SCRIPT_PAYLOAD_CHARS, " ... [truncated script]"
+            )
+        return collapsed
+    if len(cleaned) > _MAX_PROSE_SEGMENT_CHARS:
+        return _truncate_at_word_boundary(cleaned, _MAX_PROSE_SEGMENT_CHARS, " ... [truncated]")
+    return cleaned
+
+
 def _format_quarantined_payload(
     raw: RawNotification, *, duplicate_count: int = 1
 ) -> str:
+    is_ide_or_agent, _ = _is_ide_or_agent_context(raw)
+    sender_clean = _sanitize_and_cap_segment(raw.sender, is_ide_context=False)
+    title_clean = _sanitize_and_cap_segment(raw.title, is_ide_context=is_ide_or_agent)
+    body_clean = _sanitize_and_cap_segment(raw.body, is_ide_context=is_ide_or_agent)
+
     parts: list[str] = []
-    if raw.sender.strip():
-        parts.append(f"From {raw.sender.strip()}")
-    if raw.title.strip() and raw.title.strip().lower() != raw.sender.strip().lower():
-        parts.append(raw.title.strip())
-    if raw.body.strip():
-        parts.append(raw.body.strip())
+    if sender_clean:
+        parts.append(f"From {sender_clean}")
+    if title_clean and title_clean.lower() != sender_clean.lower():
+        parts.append(title_clean)
+    if body_clean and body_clean.lower() != title_clean.lower():
+        parts.append(body_clean)
     raw_text = " — ".join(parts) if parts else "(empty notification)"
     if duplicate_count > 1:
         raw_text = f"[{duplicate_count}x burst] {raw_text}"
-    redacted = redact_secrets(raw_text)
-    return quarantine_untrusted_text(f"notification:{_sanitize_app_name(raw.app_name)}", redacted)
+    return quarantine_untrusted_text(f"notification:{_sanitize_app_name(raw.app_name)}", raw_text)
 
 
 class NotificationTriageWorker:
@@ -177,16 +286,46 @@ class NotificationTriageWorker:
         return bool(sender_norm and sender_norm in self._vip_senders)
 
     def _classify_base_urgency(self, raw: RawNotification, is_vip: bool) -> NotificationUrgency:
+        if raw.is_vip_override:
+            return NotificationUrgency.CRITICAL
+
         app_norm = raw.app_name.strip().lower()
+        is_ide_or_agent, is_agent_prompt = _is_ide_or_agent_context(raw)
         combined = " ".join(part for part in (raw.sender, raw.title, raw.body) if part.strip())
 
-        if _CRITICAL_KEYWORDS_RE.search(combined):
+        if is_ide_or_agent and (
+            is_agent_prompt or _looks_like_code_or_script(combined, ide_context=True)
+        ):
+            if app_norm in _SILENT_APPS:
+                return NotificationUrgency.SILENT
+            return NotificationUrgency.DIGEST
+
+        prose_title = _strip_code_segments_for_triage(raw.title)
+        if _looks_like_code_or_script(prose_title, ide_context=is_ide_or_agent):
+            prose_title = ""
+
+        prose_body = ""
+        if raw.body.strip():
+            if not _looks_like_code_or_script(raw.body, ide_context=is_ide_or_agent):
+                prose_body = raw.body
+            else:
+                unfenced = _strip_code_segments_for_triage(raw.body)
+                if unfenced and not _looks_like_code_or_script(
+                    unfenced, ide_context=is_ide_or_agent
+                ):
+                    prose_body = unfenced
+
+        triage_text = " ".join(
+            part for part in (raw.sender, prose_title, prose_body) if part.strip()
+        )
+
+        if _CRITICAL_KEYWORDS_RE.search(triage_text):
             return NotificationUrgency.CRITICAL
 
-        if is_vip and _VIP_EMERGENCY_RE.search(combined):
+        if is_vip and _VIP_EMERGENCY_RE.search(triage_text):
             return NotificationUrgency.CRITICAL
 
-        if app_norm in _SILENT_APPS or _SILENT_KEYWORDS_RE.search(combined):
+        if app_norm in _SILENT_APPS or _SILENT_KEYWORDS_RE.search(triage_text):
             return NotificationUrgency.SILENT
 
         return NotificationUrgency.DIGEST

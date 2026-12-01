@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -836,28 +837,43 @@ def _send_ctrl_w() -> None:
         win32api.keybd_event(ctrl, 0, keyup, 0)
 
 
-def _find_browser_tab_node(root: object, tab_needle: str) -> tuple[object, str] | None:
+def _find_browser_tab_node(
+    root: object,
+    tab_needle: str,
+    *,
+    extra_needle: str = "",
+) -> tuple[object, str] | None:
     """Walk UIA tree of a browser window to locate matching TabItemControl."""
-    queue: list[tuple[object, int]] = [(root, 0)]
+    queue: deque[tuple[object, int]] = deque([(root, 0)])
     compact_needle = _compact_app_key(tab_needle) if tab_needle else ""
+    compact_extra = _compact_app_key(extra_needle) if extra_needle else ""
     first_tab: tuple[object, str] | None = None
     visited = 0
 
-    while queue and visited < 260:
-        ctrl, depth = queue.pop(0)
+    while queue and visited < 400:
+        ctrl, depth = queue.popleft()
         visited += 1
         role = str(getattr(ctrl, "ControlTypeName", "") or "")
         ctype = getattr(ctrl, "ControlType", 0)
+        if role == "DocumentControl" or ctype == 50030:
+            continue
         if role == "TabItemControl" or ctype == 50019:
             name = str(getattr(ctrl, "Name", "") or "").strip()
             if name:
                 if first_tab is None:
                     first_tab = (ctrl, name)
                 low_name = name.lower()
+                compact_low = _compact_app_key(low_name)
                 if tab_needle:
-                    if tab_needle in low_name or (
-                        compact_needle and compact_needle in _compact_app_key(low_name)
-                    ):
+                    primary_match = tab_needle in low_name or (
+                        bool(compact_needle) and compact_needle in compact_low
+                    )
+                    extra_match = (
+                        not extra_needle
+                        or extra_needle in low_name
+                        or (bool(compact_extra) and compact_extra in compact_low)
+                    )
+                    if primary_match and extra_match:
                         return ctrl, name
                 else:
                     get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
@@ -883,10 +899,10 @@ def _find_browser_tab_node(root: object, tab_needle: str) -> tuple[object, str] 
 
 def _find_tab_close_button(tab_ctrl: object) -> object | None:
     """Find the inner Close button inside a browser TabItemControl."""
-    queue: list[tuple[object, int]] = [(tab_ctrl, 0)]
+    queue: deque[tuple[object, int]] = deque([(tab_ctrl, 0)])
     visited = 0
     while queue and visited < 25:
-        ctrl, depth = queue.pop(0)
+        ctrl, depth = queue.popleft()
         visited += 1
         role = str(getattr(ctrl, "ControlTypeName", "") or "")
         ctype = getattr(ctrl, "ControlType", 0)
@@ -905,6 +921,62 @@ def _find_tab_close_button(tab_ctrl: object) -> object | None:
     return None
 
 
+def _try_uia_close_or_select_tab(
+    browser_win: WindowSnapshot,
+    tab_needle: str,
+    *,
+    extra_needle: str = "",
+) -> tuple[str, str | None]:
+    """Try closing a matching UIA TabItemControl via Close button Invoke, else Select it."""
+    if sys.platform != "win32":
+        return "not_found", None
+    with com_thread_scope():
+        root: object | None = None
+        matched_tab: tuple[object, str] | None = None
+        tab_ctrl: object | None = None
+        close_btn: object | None = None
+        inv: object | None = None
+        sel: object | None = None
+        try:
+            import uiautomation as auto
+
+            root = auto.ControlFromHandle(browser_win.hwnd)
+            matched_tab = (
+                _find_browser_tab_node(root, tab_needle, extra_needle=extra_needle)
+                if root is not None
+                else None
+            )
+            if matched_tab is None:
+                return "not_found", None
+            tab_ctrl, tab_title = matched_tab
+            close_btn = _find_tab_close_button(tab_ctrl)
+            if close_btn is not None:
+                get_inv = getattr(close_btn, "GetInvokePattern", None)
+                if callable(get_inv):
+                    try:
+                        inv = get_inv()
+                        if inv is not None:
+                            invoke_fn = getattr(inv, "Invoke", None)
+                            if callable(invoke_fn):
+                                invoke_fn()
+                                return "closed", tab_title
+                    except Exception as exc:
+                        _LOGGER.debug("tab_close_invoke_fallback", error=str(exc))
+            get_sel = getattr(tab_ctrl, "GetSelectionItemPattern", None)
+            if callable(get_sel):
+                try:
+                    sel = get_sel()
+                    if sel is not None:
+                        select_fn = getattr(sel, "Select", None)
+                        if callable(select_fn):
+                            select_fn()
+                except Exception as exc:
+                    _LOGGER.debug("tab_select_for_ctrl_w_skipped", error=str(exc))
+            return "selected", tab_title
+        finally:
+            del inv, sel, close_btn, tab_ctrl, matched_tab, root
+
+
 def _default_browser_tab_actor(
     browser_win: WindowSnapshot, tab_needle: str, action: str
 ) -> str | None:
@@ -913,48 +985,63 @@ def _default_browser_tab_actor(
         return None
     compact_needle = _compact_app_key(tab_needle) if tab_needle else ""
     with com_thread_scope():
-        import uiautomation as auto
+        root: object | None = None
+        matched_tab: tuple[object, str] | None = None
+        tab_ctrl: object | None = None
+        close_btn: object | None = None
+        inv: object | None = None
+        sel: object | None = None
+        try:
+            import uiautomation as auto
 
-        root = auto.ControlFromHandle(browser_win.hwnd)
-        matched_tab = _find_browser_tab_node(root, tab_needle) if root is not None else None
-        if matched_tab is not None:
-            tab_ctrl, tab_title = matched_tab
-            if action == AppFocusAction.FOCUS.value:
-                get_sel = getattr(tab_ctrl, "GetSelectionItemPattern", None)
-                if callable(get_sel):
-                    try:
-                        sel = get_sel()
-                        if sel is not None:
-                            sel.Select()
-                    except Exception as exc:
-                        _LOGGER.debug("tab_select_skipped", error=str(exc))
-                _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value)
-                return tab_title
-
-            if action == AppFocusAction.CLOSE.value:
-                close_btn = _find_tab_close_button(tab_ctrl)
-                if close_btn is not None:
-                    get_inv = getattr(close_btn, "GetInvokePattern", None)
-                    if callable(get_inv):
+            root = auto.ControlFromHandle(browser_win.hwnd)
+            matched_tab = _find_browser_tab_node(root, tab_needle) if root is not None else None
+            if matched_tab is not None:
+                tab_ctrl, tab_title = matched_tab
+                if action == AppFocusAction.FOCUS.value:
+                    get_sel = getattr(tab_ctrl, "GetSelectionItemPattern", None)
+                    if callable(get_sel):
                         try:
-                            inv = get_inv()
-                            if inv is not None:
-                                inv.Invoke()
-                                return tab_title
+                            sel = get_sel()
+                            if sel is not None:
+                                select_fn = getattr(sel, "Select", None)
+                                if callable(select_fn):
+                                    select_fn()
                         except Exception as exc:
-                            _LOGGER.debug("tab_close_invoke_fallback", error=str(exc))
-                get_sel = getattr(tab_ctrl, "GetSelectionItemPattern", None)
-                if callable(get_sel):
-                    try:
-                        sel = get_sel()
-                        if sel is not None:
-                            sel.Select()
-                    except Exception as exc:
-                        _LOGGER.debug("tab_select_for_ctrl_w_skipped", error=str(exc))
-                _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value)
-                time.sleep(0.06)
-                _send_ctrl_w()
-                return tab_title
+                            _LOGGER.debug("tab_select_skipped", error=str(exc))
+                    _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value)
+                    return tab_title
+
+                if action == AppFocusAction.CLOSE.value:
+                    close_btn = _find_tab_close_button(tab_ctrl)
+                    if close_btn is not None:
+                        get_inv = getattr(close_btn, "GetInvokePattern", None)
+                        if callable(get_inv):
+                            try:
+                                inv = get_inv()
+                                if inv is not None:
+                                    invoke_fn = getattr(inv, "Invoke", None)
+                                    if callable(invoke_fn):
+                                        invoke_fn()
+                                        return tab_title
+                            except Exception as exc:
+                                _LOGGER.debug("tab_close_invoke_fallback", error=str(exc))
+                    get_sel = getattr(tab_ctrl, "GetSelectionItemPattern", None)
+                    if callable(get_sel):
+                        try:
+                            sel = get_sel()
+                            if sel is not None:
+                                select_fn = getattr(sel, "Select", None)
+                                if callable(select_fn):
+                                    select_fn()
+                        except Exception as exc:
+                            _LOGGER.debug("tab_select_for_ctrl_w_skipped", error=str(exc))
+                    _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value)
+                    time.sleep(0.06)
+                    _send_ctrl_w()
+                    return tab_title
+        finally:
+            del inv, sel, close_btn, tab_ctrl, matched_tab, root
 
     win_low = browser_win.title.lower()
     active_matches = (

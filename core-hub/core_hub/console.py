@@ -899,13 +899,81 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         return false;
       }
 
+      let localFeedSeq = 0;
+      let lastExportTsMs = 0;
+
+      function nextTimestampUtc() {
+        const nowMs = Math.max(Date.now(), lastExportTsMs);
+        lastExportTsMs = nowMs;
+        return new Date(nowMs).toISOString();
+      }
+
+      function stampFeedItem(item) {
+        if (!item || typeof item !== "object") return item;
+        const out = Object.assign({}, item);
+        if (typeof out.seq !== "number" || !Number.isFinite(out.seq)) {
+          localFeedSeq += 1;
+          out.seq = localFeedSeq;
+        } else if (out.seq > localFeedSeq) {
+          localFeedSeq = out.seq;
+        }
+        if (typeof out.timestampUtc !== "string" || !out.timestampUtc.trim()) {
+          out.timestampUtc = nextTimestampUtc();
+        }
+        return out;
+      }
+
+      function mergeTranscriptText(prevText, incomingText) {
+        const prev = String(prevText || "");
+        const inc = String(incomingText || "");
+        if (!inc) return prev;
+        if (!prev) return inc;
+        const prevTrim = prev.trim();
+        const incTrim = inc.trim();
+        if (!incTrim) return prev;
+        if (incTrim === prevTrim) return prev;
+        if (prevTrim.length >= 4 && (inc.startsWith(prev) || inc.trimStart().startsWith(prevTrim))) {
+          return inc;
+        }
+        if (incTrim.length >= 8 && prev.endsWith(inc)) {
+          return prev;
+        }
+        const parts = prevTrim.split(/(?<=[.!?।])\\s+/).filter(Boolean);
+        if (parts.length > 0 && parts[parts.length - 1].trim() === incTrim) {
+          return prev;
+        }
+        const maxOv = Math.min(prev.length, inc.length);
+        for (let k = maxOv; k >= 6; k -= 1) {
+          if (prev.endsWith(inc.slice(0, k))) {
+            return prev + inc.slice(k);
+          }
+        }
+        let needSpace = false;
+        if (!/\\s$/.test(prev) && !/^\\s/.test(inc)) {
+          const lastCh = prev.slice(-1);
+          const firstCh = inc.charAt(0);
+          if ((lastCh === "!" || lastCh === "?" || lastCh === "।") && /[A-Za-z\u0900-\u097F]/.test(firstCh)) {
+            needSpace = true;
+          } else if (lastCh === "." && /[A-Z\u0900-\u097F]/.test(firstCh)) {
+            needSpace = true;
+          }
+        }
+        return needSpace ? (prev + " " + inc) : (prev + inc);
+      }
+
       function buildTranscriptKey(item) {
         if (!item || typeof item !== "object") return "";
         const typ = String(item.type || "notification");
+        if (typ === "transcript" && item.turnId) {
+          return "transcript|" + String(item.turnId);
+        }
+        if (typ === "notification" && item.id) {
+          return "notification|" + String(item.id);
+        }
         const role = String(item.role || "");
         const src = String(item.source || item.appName || "");
-        const txt = String(item.text || item.payload || "");
-        return typ + "|" + role + "|" + src + "|" + txt;
+        const seqPart = typeof item.seq === "number" ? ("seq:" + item.seq) : String(item.text || item.payload || "");
+        return typ + "|" + role + "|" + src + "|" + seqPart;
       }
 
       function createTranscriptRow(item) {
@@ -914,7 +982,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const typ = String(item.type || "notification");
         const roleRaw = String(item.role || typ || "event");
         const srcRaw = String(item.source || item.appName || "");
-        if (typ === "transcript" && (srcRaw === "live_tts" || srcRaw === "live_stt")) {
+        if (item.turnId) {
+          row.dataset.turnId = String(item.turnId);
+        }
+        if (typ === "transcript" && (srcRaw === "live_tts" || srcRaw === "live_stt" || srcRaw === "live_text")) {
           row.dataset.streamKey = roleRaw + "|" + srcRaw;
         }
         const meta = document.createElement("div");
@@ -1344,39 +1415,63 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         populateDeviceSelect("output-device-select", data.outputDevices || audio.outputDevices || [], data.activeOutputDevice);
 
         if (Array.isArray(data.recentTranscripts) || Array.isArray(data.recentNotifications)) {
-          const serverItems = [];
-          const serverKeys = new Set();
+          const mergedMap = new Map();
+          for (const localItem of transcriptItems) {
+            const stampedLocal = stampFeedItem(localItem);
+            const lk = buildTranscriptKey(stampedLocal);
+            if (lk) mergedMap.set(lk, stampedLocal);
+          }
           if (Array.isArray(data.recentTranscripts)) {
-            for (const t of data.recentTranscripts) {
-              const k = buildTranscriptKey(t);
-              if (!serverKeys.has(k)) {
-                serverKeys.add(k);
-                serverItems.push(t);
+            for (const rawT of data.recentTranscripts) {
+              const t = stampFeedItem(Object.assign({ type: "transcript" }, rawT));
+              if (!String(t.text || "").trim()) continue;
+              const tk = buildTranscriptKey(t);
+              const existing = mergedMap.get(tk);
+              if (existing) {
+                existing.text = mergeTranscriptText(existing.text, t.text);
+                if (typeof t.seq === "number" && t.seq > (existing.seq || 0)) existing.seq = t.seq;
+                if (t.timestampUtc) existing.timestampUtc = t.timestampUtc;
+                if (t.turnFinal) existing.turnFinal = true;
+              } else {
+                mergedMap.set(tk, t);
               }
             }
           }
           if (Array.isArray(data.recentNotifications)) {
-            for (const n of data.recentNotifications) {
-              const norm = Object.assign({ type: "notification" }, n);
-              const k = buildTranscriptKey(norm);
-              if (!serverKeys.has(k)) {
-                serverKeys.add(k);
-                serverItems.push(norm);
+            for (const rawN of data.recentNotifications) {
+              const norm = stampFeedItem(Object.assign({ type: "notification" }, rawN));
+              const nk = buildTranscriptKey(norm);
+              if (!mergedMap.has(nk)) {
+                mergedMap.set(nk, norm);
               }
             }
           }
-          const preservedLocal = [];
-          for (const localItem of transcriptItems) {
-            const lk = buildTranscriptKey(localItem);
-            if (!serverKeys.has(lk)) {
-              serverKeys.add(lk);
-              preservedLocal.push(localItem);
-            }
-          }
-          transcriptItems = preservedLocal.concat(serverItems).slice(-MAX_FEED_ITEMS);
+          const combined = Array.from(mergedMap.values());
+          combined.sort((a, b) => {
+            const sa = typeof a.seq === "number" ? a.seq : 0;
+            const sb = typeof b.seq === "number" ? b.seq : 0;
+            if (sa !== sb) return sa - sb;
+            const ta = String(a.timestampUtc || "");
+            const tb = String(b.timestampUtc || "");
+            return ta < tb ? -1 : (ta > tb ? 1 : 0);
+          });
+          transcriptItems = combined.slice(-MAX_FEED_ITEMS);
         }
         if (Array.isArray(data.recentTools)) {
-          toolItems = data.recentTools.slice(-MAX_FEED_ITEMS);
+          const toolMap = new Map();
+          for (const lt of toolItems) {
+            const slt = stampFeedItem(lt);
+            const tk = "tool|" + String(slt.seq) + "|" + String(slt.toolName || "");
+            toolMap.set(tk, slt);
+          }
+          for (const rt of data.recentTools) {
+            const srt = stampFeedItem(rt);
+            const tk = "tool|" + String(srt.seq) + "|" + String(srt.toolName || "");
+            toolMap.set(tk, srt);
+          }
+          const sortedTools = Array.from(toolMap.values());
+          sortedTools.sort((a, b) => (Number(a.seq || 0) - Number(b.seq || 0)));
+          toolItems = sortedTools.slice(-MAX_FEED_ITEMS);
         }
         renderMemories(Array.isArray(data.memories) ? data.memories : memoryItems);
         if ("pendingTier2" in data) updateTier2Banner(data.pendingTier2);
@@ -1493,36 +1588,87 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             updateRmsMeter(msg.rms);
             if (msg.fsmState) renderFsm(msg.fsmState);
           } else if (msg.type === "transcript" || msg.type === "notification") {
-            const last = transcriptItems.length ? transcriptItems[transcriptItems.length - 1] : null;
-            if (
+            const isStreamingTranscript = (
               msg.type === "transcript" &&
-              (msg.source === "live_tts" || msg.source === "live_stt") &&
-              last &&
-              last.type === "transcript" &&
-              last.role === msg.role &&
-              last.source === msg.source
-            ) {
-              last.text = String(last.text || "") + String(msg.text || "");
-              const tFeed = document.getElementById("transcript-feed");
-              const streamKey = String(msg.role || "") + "|" + String(msg.source || "");
-              const lastNode = tFeed ? tFeed.lastElementChild : null;
-              if (lastNode && lastNode.dataset && lastNode.dataset.streamKey === streamKey) {
-                const txtNode = lastNode.querySelector(".feed-text");
-                if (txtNode) {
-                  txtNode.textContent = last.text;
-                  tFeed.scrollTop = tFeed.scrollHeight;
-                  return;
+              (msg.source === "live_tts" || msg.source === "live_stt" || msg.source === "live_text")
+            );
+            const stampedMsg = stampFeedItem(msg);
+            if (stampedMsg.type === "transcript") {
+              const incText = String(stampedMsg.text || "");
+              const targetIdx = stampedMsg.turnId
+                ? transcriptItems.findIndex((it) => it && it.type === "transcript" && it.turnId === stampedMsg.turnId)
+                : -1;
+              if (targetIdx >= 0) {
+                const target = transcriptItems[targetIdx];
+                target.text = mergeTranscriptText(target.text, incText);
+                if (typeof stampedMsg.seq === "number" && stampedMsg.seq > (target.seq || 0)) {
+                  target.seq = stampedMsg.seq;
+                }
+                if (stampedMsg.timestampUtc) target.timestampUtc = stampedMsg.timestampUtc;
+                const tFeed = document.getElementById("transcript-feed");
+                const matchingRow = tFeed
+                  ? Array.from(tFeed.children).find(
+                      (n) => n.dataset && n.dataset.turnId === String(stampedMsg.turnId)
+                    )
+                  : null;
+                if (matchingRow) {
+                  const txtNode = matchingRow.querySelector(".feed-text");
+                  if (txtNode) {
+                    txtNode.textContent = target.text;
+                    tFeed.scrollTop = tFeed.scrollHeight;
+                    return;
+                  }
+                }
+              } else {
+                if (!incText.trim()) return;
+                const last = transcriptItems.length ? transcriptItems[transcriptItems.length - 1] : null;
+                if (
+                  isStreamingTranscript &&
+                  !stampedMsg.turnId &&
+                  last &&
+                  last.type === "transcript" &&
+                  last.role === stampedMsg.role &&
+                  last.source === stampedMsg.source
+                ) {
+                  last.text = mergeTranscriptText(last.text, incText);
+                  if (typeof stampedMsg.seq === "number") last.seq = stampedMsg.seq;
+                  if (stampedMsg.timestampUtc) last.timestampUtc = stampedMsg.timestampUtc;
+                  const tFeed = document.getElementById("transcript-feed");
+                  const streamKey = String(stampedMsg.role || "") + "|" + String(stampedMsg.source || "");
+                  const lastNode = tFeed ? tFeed.lastElementChild : null;
+                  if (lastNode && lastNode.dataset && lastNode.dataset.streamKey === streamKey) {
+                    const txtNode = lastNode.querySelector(".feed-text");
+                    if (txtNode) {
+                      txtNode.textContent = last.text;
+                      tFeed.scrollTop = tFeed.scrollHeight;
+                      return;
+                    }
+                  }
+                } else {
+                  transcriptItems.push(stampedMsg);
+                  if (transcriptItems.length > MAX_FEED_ITEMS) {
+                    transcriptItems = transcriptItems.slice(-MAX_FEED_ITEMS);
+                  }
                 }
               }
             } else {
-              transcriptItems.push(msg);
-              if (transcriptItems.length > MAX_FEED_ITEMS) {
-                transcriptItems = transcriptItems.slice(-MAX_FEED_ITEMS);
+              const nk = buildTranscriptKey(stampedMsg);
+              const existingNotifIdx = nk
+                ? transcriptItems.findIndex((it) => buildTranscriptKey(it) === nk)
+                : -1;
+              if (existingNotifIdx >= 0) {
+                transcriptItems[existingNotifIdx] = stampedMsg;
+              } else {
+                transcriptItems.push(stampedMsg);
+                if (transcriptItems.length > MAX_FEED_ITEMS) {
+                  transcriptItems = transcriptItems.slice(-MAX_FEED_ITEMS);
+                }
               }
             }
             renderFeedItems();
           } else if (msg.type === "tool_event") {
-            toolItems.push(msg);
+            const stampedTool = stampFeedItem(msg);
+            toolItems.push(stampedTool);
             if (toolItems.length > MAX_FEED_ITEMS) {
               toolItems = toolItems.slice(-MAX_FEED_ITEMS);
             }
@@ -1632,10 +1778,52 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       });
 
       document.getElementById("export-transcript-btn").addEventListener("click", () => {
+        const mergedEvents = [];
+        for (const item of transcriptItems) {
+          if (!item || typeof item !== "object") continue;
+          const stamped = stampFeedItem(item);
+          if (stamped.type === "transcript" && !String(stamped.text || "").trim()) continue;
+          mergedEvents.push(stamped);
+        }
+        for (const t of toolItems) {
+          if (!t || typeof t !== "object") continue;
+          const st = stampFeedItem(t);
+          mergedEvents.push({
+            type: "tool",
+            toolName: String(st.toolName || "unknown"),
+            securityTier: String(st.securityTier || "TIER_1"),
+            latencyMs: Number(st.latencyMs || 0),
+            ok: Boolean(st.ok),
+            error: st.error || null,
+            seq: st.seq,
+            timestampUtc: st.timestampUtc
+          });
+        }
+        mergedEvents.sort((a, b) => {
+          const sa = typeof a.seq === "number" ? a.seq : 0;
+          const sb = typeof b.seq === "number" ? b.seq : 0;
+          if (sa !== sb) return sa - sb;
+          const ta = String(a.timestampUtc || "");
+          const tb = String(b.timestampUtc || "");
+          return ta < tb ? -1 : (ta > tb ? 1 : 0);
+        });
+        let prevSeq = 0;
+        let prevTs = "";
+        const finalizedEvents = mergedEvents.slice(-MAX_FEED_ITEMS).map((ev) => {
+          const copy = Object.assign({}, ev);
+          const rawSeq = typeof copy.seq === "number" && Number.isFinite(copy.seq) ? copy.seq : prevSeq + 1;
+          copy.seq = rawSeq > prevSeq ? rawSeq : prevSeq + 1;
+          prevSeq = copy.seq;
+          let ts = typeof copy.timestampUtc === "string" && copy.timestampUtc.trim() ? copy.timestampUtc : nextTimestampUtc();
+          if (prevTs && ts < prevTs) ts = prevTs;
+          copy.timestampUtc = ts;
+          prevTs = ts;
+          return copy;
+        });
         const exportObj = {
           exportedUtc: new Date().toISOString(),
           activeModel: latestState ? latestState.activeModel : null,
-          events: transcriptItems
+          events: finalizedEvents
         };
         const blob = new Blob([JSON.stringify(exportObj, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);

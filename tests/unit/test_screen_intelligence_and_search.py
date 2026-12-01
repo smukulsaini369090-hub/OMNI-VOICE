@@ -54,6 +54,8 @@ from shared_contracts import (
     verify_registry_against_canonical_json,
 )
 
+from workers import FocusGuard, NotificationTriageWorker
+
 
 def _make_policy_engine(tmp_path: Path, name: str = "screen_intel_audit.jsonl") -> PolicyEngine:
     return PolicyEngine(
@@ -521,6 +523,7 @@ async def test_macos_and_linux_screen_find_and_ui_search_parity(
 
 async def test_orchestrator_vision_streaming_hinglish_enter_send_and_ui(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lower_sys = DEFAULT_SYSTEM_INSTRUCTION.lower()
     assert "screen.find_text" in lower_sys
@@ -607,7 +610,7 @@ async def test_orchestrator_vision_streaming_hinglish_enter_send_and_ui(
     orch.mcp_router.register_spoke(OsPlatform.WINDOWS, transport)
     orch.mcp_router.register_spoke(detect_host_platform(), transport)
 
-    orch._live_client = _FakeLive()  # type: ignore[assignment]
+    monkeypatch.setattr(orch, "_live_client", _FakeLive())
     orch._foreground_process = "brave.exe"
     orch._foreground_window_title = "Docs - Brave"
     await orch.start(connect_live=False)
@@ -693,3 +696,135 @@ async def test_orchestrator_vision_streaming_hinglish_enter_send_and_ui(
         assert 'id="sb-tools">21<' in html
         assert "Find &amp; Click Word" in html
         assert "Search Screen" in html
+
+
+async def test_orchestrator_probes_foreground_on_demand_for_sensitive_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When foreground metadata is uninitialized or probe-sourced, capture probes on-demand."""
+    probe_results: list[tuple[str | None, str | None, bool]] = [
+        ("chrome.exe", "Dashboard - Google Chrome", False),
+        ("Bitwarden.exe", "Bitwarden Vault", False),
+        (None, None, False),
+        ("Bitwarden.exe", "Bitwarden Vault", False),
+    ]
+    probe_calls = 0
+
+    def fake_probe() -> tuple[str | None, str | None, bool]:
+        nonlocal probe_calls
+        idx = min(probe_calls, len(probe_results) - 1)
+        probe_calls += 1
+        return probe_results[idx]
+
+    guard = FocusGuard(foreground_probe=fake_probe)
+    orch = OmniOrchestrator(
+        settings=HubSettings(
+            sqlite_db_path=tmp_path / "probe_orch.db",
+            audit_log_path=tmp_path / "probe_orch_audit.jsonl",
+            auto_register_host_spoke=False,
+            local_only_mode=False,
+        ),
+        notification_triage_worker=NotificationTriageWorker(focus_guard=guard),
+    )
+
+    vision_frames: list[bytes] = []
+    tool_responses: list[dict[str, Any]] = []
+    capture_calls = 0
+
+    class _FakeLive:
+        connected = True
+        active_model = "gemini-3.8-live"
+
+        async def stream_vision_jpeg(self, jpeg_bytes: bytes) -> bool:
+            vision_frames.append(jpeg_bytes)
+            return True
+
+        async def close(self) -> None:
+            self.connected = False
+
+        async def send_tool_response(
+            self,
+            *,
+            call_id: str,
+            name: str,
+            result_dict: dict[str, Any],
+            scheduling: Any,
+            parts: Any = None,
+        ) -> None:
+            tool_responses.append(
+                {
+                    "call_id": call_id,
+                    "name": name,
+                    "result": result_dict,
+                    "parts": parts,
+                }
+            )
+
+    sample_b64 = base64.b64encode(b"\xff\xd8\xff\xe0probe-vision").decode("ascii")
+
+    async def fake_capture(_args: dict[str, Any]) -> ToolResultEnvelope:
+        nonlocal capture_calls
+        capture_calls += 1
+        return ToolResultEnvelope(
+            ok=True,
+            toolName="screen.capture_safe",
+            platform=OsPlatform.WINDOWS,
+            securityTier=SecurityTier.TIER_1,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latencyMs=6.0,
+            quarantined=False,
+            data={
+                "captured": True,
+                "mimeType": "image/jpeg",
+                "width": 1280,
+                "height": 720,
+                "windowTitle": "Dashboard - Google Chrome",
+                "imageBase64": sample_b64,
+            },
+        )
+
+    transport = LocalInProcessTransport(platform=OsPlatform.WINDOWS)
+    transport.register_tool("screen.capture_safe", fake_capture)
+    orch.mcp_router.register_spoke(OsPlatform.WINDOWS, transport)
+    orch.mcp_router.register_spoke(detect_host_platform(), transport)
+    monkeypatch.setattr(orch, "_live_client", _FakeLive())
+
+    await orch.start(connect_live=False)
+    try:
+        # 1. Initially None -> lazy probe finds Chrome and streams JPEG vision cleanly.
+        await orch._run_proposed_tool_call("c_probe_ok", "screen.capture_safe", {"reason": "see"})
+        assert probe_calls == 1
+        assert capture_calls == 1
+        assert len(vision_frames) == 1
+        assert tool_responses[-1]["result"]["ok"] is True
+
+        # 2. Switching to Bitwarden before triage tick re-probes and fails closed immediately.
+        await orch._run_proposed_tool_call("c_probe_bw", "screen.capture_safe", {"reason": "see"})
+        assert probe_calls == 2
+        assert capture_calls == 1
+        assert tool_responses[-1]["result"]["ok"] is False
+        assert tool_responses[-1]["result"]["error"]["code"] == ToolErrorCode.PRIVACY_REDACTED.value
+
+        # 3. Switching to unavailable metadata (None, None) clears probe state and fails closed.
+        await orch._run_proposed_tool_call("c_probe_none", "screen.capture_safe", {"reason": "see"})
+        assert probe_calls == 3
+        assert capture_calls == 1
+        assert tool_responses[-1]["result"]["ok"] is False
+        assert tool_responses[-1]["result"]["error"]["code"] == ToolErrorCode.PRIVACY_REDACTED.value
+
+        # 4. Explicit non-probe pin preserves caller-specified metadata without overwriting it.
+        orch._turn_failed_tool_counts.clear()
+        orch._turn_total_non_retryable_failures = 0
+        orch.update_foreground_metadata(
+            foreground_process="brave.exe",
+            foreground_window_title="Pinned - Brave",
+        )
+        await orch._run_proposed_tool_call(
+            "c_probe_pinned", "screen.capture_safe", {"reason": "see"}
+        )
+        assert probe_calls == 3
+        assert capture_calls == 2
+        assert tool_responses[-1]["result"]["ok"] is True
+    finally:
+        await orch.close()

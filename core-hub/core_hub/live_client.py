@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import structlog
 from audio_pipeline.wire_spec import INPUT_MIME_TYPE, validate_input_frame
@@ -467,14 +467,18 @@ class LiveSessionClient:
             audio=types.Blob(data=frame_640b, mime_type=INPUT_MIME_TYPE)
         )
 
-    async def stream_vision_jpeg(self, jpeg_bytes: bytes) -> None:
+    async def stream_vision_jpeg(self, jpeg_bytes: bytes) -> bool:
         """Stream an active-window privacy-cleared JPEG frame to Gemini Live."""
         if not jpeg_bytes:
             raise ValueError("jpeg_bytes must not be empty")
         session = self._require_session()
-        await session.send_realtime_input(
-            video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
-        )
+        blob = types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+        try:
+            await session.send_realtime_input(video=blob)
+            return True
+        except TypeError:
+            await cast(Any, session).send_realtime_input(media=blob)
+            return True
 
     async def send_context_update(
         self,
@@ -497,6 +501,8 @@ class LiveSessionClient:
         scheduling: SchedulingPolicy | types.FunctionResponseScheduling = (
             SchedulingPolicy.WHEN_IDLE
         ),
+        *,
+        parts: list[types.FunctionResponsePart] | None = None,
     ) -> None:
         """Send a non-blocking FunctionResponse with explicit scheduling semantics."""
         session = self._require_session()
@@ -505,6 +511,7 @@ class LiveSessionClient:
             name=name,
             response=result_dict,
             scheduling=_to_sdk_scheduling(scheduling),
+            parts=parts,
         )
         await session.send_tool_response(function_responses=[fn_response])
 

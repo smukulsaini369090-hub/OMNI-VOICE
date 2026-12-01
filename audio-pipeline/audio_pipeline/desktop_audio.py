@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import math
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -15,6 +16,11 @@ import structlog
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 
+from audio_pipeline.acoustic_frontend import (
+    AcousticFrontend,
+    AudioProfileName,
+    normalize_audio_profile,
+)
 from audio_pipeline.ring_buffer import RingBufferPCM
 from audio_pipeline.wire_spec import (
     INPUT_FRAME_BYTES,
@@ -26,10 +32,10 @@ from audio_pipeline.wire_spec import (
     float32_to_pcm16,
     hostapi_priority,
     names_match_or_truncated,
-    pcm16_rms,
     pcm16_to_float32,
     silence_frame,
     slice_pcm_frames,
+    validate_output_pcm,
 )
 
 try:
@@ -49,6 +55,7 @@ StreamFactoryFn = Callable[..., Any]
 InputFrameCallback = Callable[[bytes], Awaitable[Any] | Any]
 PlaybackRefCallback = Callable[[bytes], Any]
 RecoveryEventCallback = Callable[[str, bool], Awaitable[Any] | Any]
+TelemetryCallback = Callable[[dict[str, Any]], Awaitable[Any] | Any]
 
 
 class DesktopAudioConfig(BaseModel):
@@ -62,6 +69,7 @@ class DesktopAudioConfig(BaseModel):
     preferred_output_rate: int = Field(default=OUTPUT_SAMPLE_RATE, gt=0)
     block_ms: int = Field(default=20, ge=10, le=50)
     max_queue_frames: int = Field(default=128, ge=16, le=2048)
+    audio_profile: AudioProfileName = Field(default="headphones_full_duplex")
 
 
 def _entry_rank(dev: dict[str, Any], hostapis: list[Any]) -> int:
@@ -268,6 +276,8 @@ class DesktopAudioEngine:
         on_playback_ref: PlaybackRefCallback | None = None,
         on_rms: Callable[[float], Any] | None = None,
         on_recovery_event: RecoveryEventCallback | None = None,
+        on_telemetry: TelemetryCallback | None = None,
+        acoustic_frontend: AcousticFrontend | None = None,
         config: DesktopAudioConfig | None = None,
         rate_checker_in: RateCheckerFn | None = None,
         rate_checker_out: RateCheckerFn | None = None,
@@ -279,7 +289,28 @@ class DesktopAudioEngine:
         self._on_playback_ref = on_playback_ref
         self._on_rms = on_rms
         self._on_recovery_event = on_recovery_event
-        self._config = config or DesktopAudioConfig()
+        self._on_telemetry = on_telemetry
+        self._acoustic_frontend = acoustic_frontend
+        if config is None:
+            self._config = DesktopAudioConfig(
+                audio_profile=(
+                    acoustic_frontend.audio_profile
+                    if acoustic_frontend is not None
+                    else "headphones_full_duplex"
+                )
+            )
+        else:
+            self._config = config
+            if (
+                self._acoustic_frontend is not None
+                and self._acoustic_frontend.audio_profile != self._config.audio_profile
+            ):
+                if "audio_profile" in self._config.model_fields_set:
+                    self._acoustic_frontend.set_audio_profile(self._config.audio_profile)
+                else:
+                    self._config = self._config.model_copy(
+                        update={"audio_profile": self._acoustic_frontend.audio_profile}
+                    )
         self._rate_checker_in = rate_checker_in
         self._rate_checker_out = rate_checker_out
         self._input_factory = (
@@ -313,6 +344,8 @@ class DesktopAudioEngine:
         self._recovering = False
         self._input_xrun_count: int = 0
         self._output_xrun_count: int = 0
+        self._last_raw_capture_rms: float = 0.0
+        self._last_dc_offset: float = 0.0
         self._silence_output_frame: bytes = silence_frame(OUTPUT_FRAME_BYTES)
         self._capture_resampler = StatefulPolyphaseResampler(
             INPUT_SAMPLE_RATE, INPUT_SAMPLE_RATE
@@ -355,6 +388,44 @@ class DesktopAudioEngine:
     def config(self) -> DesktopAudioConfig:
         """Return active DesktopAudioConfig."""
         return self._config
+
+    @property
+    def audio_profile(self) -> AudioProfileName:
+        """Return active speaker/headphone duplex profile."""
+        return self._config.audio_profile
+
+    @property
+    def capture_telemetry(self) -> dict[str, Any]:
+        """Return live capture RMS, DC offset, xrun counts, and attached frontend snapshot."""
+        return {
+            "audioProfile": self._config.audio_profile,
+            "running": self._running,
+            "rawCaptureRms": round(self._last_raw_capture_rms, 2),
+            "dcOffset": round(self._last_dc_offset, 2),
+            "captureSampleRate": self._capture_rate,
+            "playbackSampleRate": self._playback_rate,
+            "inputXruns": self._input_xrun_count,
+            "outputXruns": self._output_xrun_count,
+            "frontend": (
+                self._acoustic_frontend.telemetry_snapshot()
+                if self._acoustic_frontend is not None
+                else None
+            ),
+        }
+
+    def set_audio_profile(self, profile: str) -> AudioProfileName:
+        """Update active audio profile and propagate to attached AcousticFrontend if present."""
+        normalized = normalize_audio_profile(profile)
+        self._config = self._config.model_copy(update={"audio_profile": normalized})
+        if self._acoustic_frontend is not None:
+            self._acoustic_frontend.set_audio_profile(normalized)
+        return normalized
+
+    def update_playback_reference(self, ref_pcm_24khz: bytes) -> None:
+        """Forward a 24 kHz PCM playback reference chunk to the registered callback."""
+        validate_output_pcm(ref_pcm_24khz, allow_empty=True)
+        if ref_pcm_24khz and self._on_playback_ref is not None:
+            self._on_playback_ref(ref_pcm_24khz)
 
     def halt_playback_immediate(self) -> int:
         """Flush buffered playback audio and reset resampler filter state immediately."""
@@ -478,8 +549,18 @@ class DesktopAudioEngine:
 
             combined = self._capture_remainder + pcm_16k
             frames, self._capture_remainder = slice_pcm_frames(combined, INPUT_FRAME_BYTES)
-            if frames and self._on_rms is not None:
-                self._on_rms(pcm16_rms(frames[-1]))
+            if frames:
+                last_samples = pcm16_to_float32(frames[-1])
+                if last_samples.size > 0:
+                    self._last_dc_offset = float(np.mean(last_samples))
+                    self._last_raw_capture_rms = math.sqrt(
+                        float(np.mean(last_samples.astype(np.float64) ** 2))
+                    )
+                else:
+                    self._last_dc_offset = 0.0
+                    self._last_raw_capture_rms = 0.0
+                if self._on_rms is not None:
+                    self._on_rms(self._last_raw_capture_rms)
             for frame in frames:
                 if not self._running:
                     break
@@ -487,8 +568,15 @@ class DesktopAudioEngine:
                     maybe = self._on_capture_frame(frame)
                     if asyncio.iscoroutine(maybe) or hasattr(maybe, "__await__"):
                         await maybe
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     _LOGGER.warning("desktop_audio.capture_callback_failed", error=str(exc))
+            if frames and self._running and self._on_telemetry is not None:
+                try:
+                    maybe_tel = self._on_telemetry(self.capture_telemetry)
+                    if asyncio.iscoroutine(maybe_tel) or hasattr(maybe_tel, "__await__"):
+                        await maybe_tel
+                except Exception as exc:
+                    _LOGGER.debug("desktop_audio.telemetry_cb_failed", error=str(exc))
 
     def _create_stream_with_finished_hook(
         self,
@@ -529,7 +617,7 @@ class DesktopAudioEngine:
             maybe = cb(message, recovered)
             if inspect.isawaitable(maybe):
                 await maybe
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _LOGGER.debug("desktop_audio.recovery_cb_failed", error=str(exc))
 
     async def _reinitialize_portaudio_if_real(self) -> None:
@@ -579,7 +667,7 @@ class DesktopAudioEngine:
                             True,
                         )
                         return
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         self._last_error = str(exc)
                         _LOGGER.warning(
                             "desktop_audio.recovery_retry_failed",

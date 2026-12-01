@@ -1165,6 +1165,15 @@ class RealAndroidPlatformBridge(
                     )
                 }
             }
+            "close_tab", "close_youtube_tab" -> return BridgeExecutionOutcome(
+                ok = false,
+                securityTier = SecurityTier.TIER_1,
+                error = ToolErrorPayload(
+                    code = ToolErrorCode.UNSUPPORTED_ON_PLATFORM.wireValue,
+                    message = "Browser tab closing ('$action') requires desktop tab automation",
+                    retryable = false,
+                ),
+            )
             else -> return BridgeExecutionOutcome(
                 ok = false,
                 securityTier = SecurityTier.TIER_1,
@@ -3113,7 +3122,7 @@ class ToolRegistry(
             ),
             ToolSpec(
                 name = "browser.control",
-                description = "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: YouTube search & direct play, player controls, tab switching, closed tab recovery, private windows, bookmarks, and history.",
+                description = "Hands-free browser and YouTube control across Brave, Chrome, Edge, and Firefox: YouTube search & direct play, player controls, tab switching, tab closing (including YouTube tabs), closed tab recovery, private windows, bookmarks, and history.",
                 securityTier = SecurityTier.TIER_1,
                 defaultScheduling = SchedulingPolicy.WHEN_IDLE,
                 timeoutMs = 5000,
@@ -3127,6 +3136,8 @@ class ToolRegistry(
                         enumValues = listOf(
                             "youtube_search_play",
                             "youtube_control",
+                            "close_tab",
+                            "close_youtube_tab",
                             "reopen_closed_tab",
                             "switch_tab",
                             "new_private_window",

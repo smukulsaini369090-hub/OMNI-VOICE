@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
 import importlib
 import inspect
@@ -14,6 +15,7 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +23,7 @@ import structlog
 from audio_pipeline import (
     INPUT_FRAME_BYTES,
     OUTPUT_FRAME_BYTES,
+    AcousticConfig,
     AcousticFrontend,
     BargeInFsm,
     OpenWakeWordOnnxBackend,
@@ -69,7 +72,7 @@ from core_hub.offline_fallback import (
     OfflineTurnResult,
     format_tool_result_for_speech,
 )
-from core_hub.session_manager import SessionResilienceManager
+from core_hub.session_manager import SessionResilienceManager, compose_system_instruction
 
 UiEventCallback = Callable[[dict[str, Any]], Awaitable[Any] | Any]
 NotificationPollFn = Callable[[], list[RawNotification]]
@@ -95,6 +98,123 @@ _HINGLISH_NEGATIVE_CANCEL_RE = re.compile(
 _TRUSTED_MIC_ORIGINS: frozenset[ConfirmationOrigin] = frozenset(
     {ConfirmationOrigin.USER_MIC, ConfirmationOrigin.ANDROID_MIC}
 )
+_POLLUTED_HISTORY_MARKERS: tuple[str, ...] = (
+    "google dwara managed",
+    "aapke aas-paas chal raha gana nahi sun sakta",
+    "sirf aapke text padh sakta",
+    "i can only read text",
+    "cannot see your screen",
+    "only in english or hindi",
+)
+_PHANTOM_DIACRITICS_RE = re.compile(r"[¿¡ñçáéíóúàèìòùâêîôûüÁÉÍÓÚÑÇ]")
+_PHANTOM_SINGLE_WORDS: frozenset[str] = frozenset(
+    {
+        "del",
+        "el",
+        "la",
+        "le",
+        "de",
+        "un",
+        "une",
+        "se",
+        "te",
+        "que",
+        "et",
+        "en",
+        "um",
+        "uh",
+        "hmm",
+        "ah",
+        "oh",
+        "bano",
+    }
+)
+_SHELL_CHROME_TOKENS: tuple[str, ...] = (
+    "coreinput search - web content",
+    'search "search"',
+    "search box",
+)
+_FOREGROUND_SENSITIVE_TOOLS: frozenset[str] = frozenset(
+    {
+        "screen.capture_safe",
+        "ui.inspect",
+        "ui.click",
+        "screen.find_text",
+        "ui.search",
+        "input.dictate",
+        "input.shortcut",
+        "input.scroll",
+    }
+)
+
+
+def _is_phantom_noise_stt(text: str) -> bool:
+    """Return True for 1-2 word foreign-accented noise or isolated filler artifacts."""
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    tokens = [tok.strip(".,!?;:\"'()[]") for tok in cleaned.split() if tok.strip(".,!?;:\"'()[]")]
+    if len(tokens) == 0:
+        return True
+    if len(tokens) > 2 or len(cleaned) > 24:
+        return False
+    lowered_tokens = [tok.lower() for tok in tokens]
+    if _PHANTOM_DIACRITICS_RE.search(cleaned):
+        return True
+    if len(tokens) == 1 and (
+        lowered_tokens[0] in _PHANTOM_SINGLE_WORDS or len(lowered_tokens[0]) <= 1
+    ):
+        return True
+    return len(tokens) == 2 and all(t in _PHANTOM_SINGLE_WORDS for t in lowered_tokens)
+
+
+def _is_polluted_history_turn(role: str, text: str) -> bool:
+    """Filter legacy capability-denial/amnesia replies or phantom noise from history."""
+    lowered = text.lower()
+    if any(marker in lowered for marker in _POLLUTED_HISTORY_MARKERS):
+        return True
+    if "main aapki screen" in lowered and "dekh nahi paa raha" in lowered:
+        return True
+    if "main abhi bhi aapki screen" in lowered and "nahi dekh paa raha" in lowered:
+        return True
+    return role == "user" and _is_phantom_noise_stt(text)
+
+
+def _merge_transcript_text(prev_text: str, incoming: str) -> str:
+    """Merge delta or cumulative transcription chunks cleanly without gluing sentences."""
+    if not incoming:
+        return prev_text
+    if not prev_text:
+        return incoming
+    prev_s = prev_text.strip()
+    inc_s = incoming.strip()
+    if not inc_s:
+        return prev_text
+    if inc_s == prev_s:
+        return prev_text
+    if len(prev_s) >= 4 and (
+        incoming.startswith(prev_text) or incoming.lstrip().startswith(prev_s)
+    ):
+        return incoming
+    if len(inc_s) >= 8 and prev_text.endswith(incoming):
+        return prev_text
+    # Collapse exact repeated last sentence (e.g. 'kar diya hai.' emitted twice)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", prev_s) if s.strip()]
+    if sentences and sentences[-1] == inc_s:
+        return prev_text
+    max_overlap = min(len(prev_text), len(incoming))
+    for k in range(max_overlap, 5, -1):
+        if prev_text.endswith(incoming[:k]):
+            return prev_text + incoming[k:]
+    need_space = False
+    if not prev_text[-1].isspace() and not incoming[0].isspace():
+        last_ch = prev_text[-1]
+        first_ch = incoming[0]
+        if (last_ch in {"!", "?", "।"} and first_ch.isalpha()) or (
+            last_ch == "." and first_ch.isupper()
+        ):
+            need_space = True
+    return f"{prev_text} {incoming}" if need_space else f"{prev_text}{incoming}"
 
 
 _UNSET = object()
@@ -207,7 +327,9 @@ class OmniOrchestrator:
                 else None
             ),
         )
-        self._acoustic_frontend = acoustic_frontend or AcousticFrontend()
+        self._acoustic_frontend = acoustic_frontend or AcousticFrontend(
+            config=AcousticConfig(audio_profile=settings.audio_profile.value)
+        )
         self._circuit_breaker = circuit_breaker or OfflineCircuitBreaker(settings=settings)
         self._focus_guard = (
             notification_triage_worker.focus_guard
@@ -249,9 +371,14 @@ class OmniOrchestrator:
         self._recent_transcripts: deque[dict[str, Any]] = deque(maxlen=40)
         self._recent_tools: deque[dict[str, Any]] = deque(maxlen=40)
         self._recent_notifications: deque[dict[str, Any]] = deque(maxlen=25)
+        self._event_seq: int = 0
+        self._last_event_ts_ms: int = 0
+        self._turn_counter: int = 0
+        self._active_turn_ids: dict[tuple[str, str], str] = {}
 
         self._foreground_process: str | None = None
         self._foreground_window_title: str | None = None
+        self._foreground_from_probe: bool = False
         self._resolved_target_label: str | None = None
         self._target_app_allowlisted: bool = True
         self._target_may_have_unsaved_state: bool = False
@@ -360,29 +487,89 @@ class OmniOrchestrator:
         with contextlib.suppress(ValueError):
             self._ui_subscribers.remove(callback)
 
+    def _next_event_stamp(self) -> tuple[int, str]:
+        self._event_seq += 1
+        now_ms = max(int(time.time() * 1000), self._last_event_ts_ms)
+        self._last_event_ts_ms = now_ms
+        iso_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).isoformat(
+            timespec="milliseconds"
+        )
+        return self._event_seq, iso_utc.replace("+00:00", "Z")
+
+    def _seal_active_turns(self, *, role: str | None = None) -> None:
+        keys = [k for k in self._active_turn_ids if role is None or k[0] == role]
+        for k in keys:
+            tid = self._active_turn_ids.pop(k, None)
+            if tid:
+                for entry in reversed(self._recent_transcripts):
+                    if entry.get("turnId") == tid:
+                        entry["turnFinal"] = True
+                        break
+
     def _emit_ui_event(self, payload: dict[str, Any]) -> None:
-        ev_type = payload.get("type")
+        stamped = dict(payload)
+        ev_type = stamped.get("type")
+        if ev_type in {"transcript", "tool_event", "notification"} and (
+            "seq" not in stamped or "timestampUtc" not in stamped
+        ):
+            seq, ts_utc = self._next_event_stamp()
+            stamped.setdefault("seq", seq)
+            stamped.setdefault("timestampUtc", ts_utc)
+
         if ev_type == "transcript":
-            src = payload.get("source")
-            role = payload.get("role")
-            if (
-                src in {"live_tts", "live_stt"}
-                and self._recent_transcripts
-                and self._recent_transcripts[-1].get("role") == role
-                and self._recent_transcripts[-1].get("source") == src
-            ):
-                prev_text = str(self._recent_transcripts[-1].get("text") or "")
-                self._recent_transcripts[-1]["text"] = prev_text + str(payload.get("text") or "")
+            src = str(stamped.get("source") or "console")
+            role = str(stamped.get("role") or "assistant")
+            raw_text = str(stamped.get("text") or "")
+            is_streaming = src in {"live_tts", "live_stt", "live_text"}
+            turn_key = (role, src)
+            existing_tid = self._active_turn_ids.get(turn_key) if is_streaming else None
+
+            if is_streaming and not raw_text.strip() and existing_tid is None:
+                return
+
+            if is_streaming:
+                if existing_tid is None:
+                    self._seal_active_turns(
+                        role="user" if role == "assistant" else "assistant"
+                    )
+                    self._turn_counter += 1
+                    existing_tid = f"turn_{self._turn_counter}"
+                    self._active_turn_ids[turn_key] = existing_tid
+                stamped.setdefault("turnId", existing_tid)
+
+                merged_entry: dict[str, Any] | None = None
+                for entry in reversed(self._recent_transcripts):
+                    if entry.get("turnId") == existing_tid:
+                        merged_entry = entry
+                        break
+                if merged_entry is not None:
+                    merged_entry["text"] = _merge_transcript_text(
+                        str(merged_entry.get("text") or ""),
+                        raw_text,
+                    )
+                    merged_entry["seq"] = stamped["seq"]
+                    merged_entry["timestampUtc"] = stamped["timestampUtc"]
+                else:
+                    self._recent_transcripts.append(dict(stamped))
             else:
-                self._recent_transcripts.append(dict(payload))
+                self._seal_active_turns()
+                if not stamped.get("turnId"):
+                    self._turn_counter += 1
+                    stamped["turnId"] = f"turn_{self._turn_counter}"
+                if raw_text.strip():
+                    self._recent_transcripts.append(dict(stamped))
+                else:
+                    return
         elif ev_type == "tool_event":
-            self._recent_tools.append(dict(payload))
+            self._seal_active_turns()
+            self._recent_tools.append(dict(stamped))
         elif ev_type == "notification":
-            self._recent_notifications.append(dict(payload))
+            self._seal_active_turns()
+            self._recent_notifications.append(dict(stamped))
 
         for cb in list(self._ui_subscribers):
             try:
-                res = cb(dict(payload))
+                res = cb(dict(stamped))
                 if inspect.isawaitable(res):
                     self._track_aux_awaitable(res)
             except Exception as exc:  # noqa: BLE001
@@ -462,6 +649,7 @@ class OmniOrchestrator:
         parsed = profile if isinstance(profile, AudioProfile) else AudioProfile(profile)
         self._audio_profile = parsed
         self._echo_safe_streak = 0
+        self._acoustic_frontend.set_audio_profile(parsed.value)
         self.emit_state_snapshot()
         return parsed
 
@@ -616,12 +804,15 @@ class OmniOrchestrator:
             t_lines: list[str] = []
             for t in turns:
                 txt = t.quarantined_text
+                if _is_polluted_history_turn(t.role, txt):
+                    continue
                 if txt.startswith("<untrusted_os_data ") and txt.endswith("</untrusted_os_data>"):
                     formatted = txt
                 else:
                     formatted = quarantine_untrusted_text("recent_turn", txt, max_chars=200)
                 t_lines.append(f"- {t.role}: {formatted}")
-            sections.append("Recent Conversation Context:\n" + "\n".join(t_lines))
+            if t_lines:
+                sections.append("Recent Conversation Context:\n" + "\n".join(t_lines))
 
         return "\n\n".join(sections)
 
@@ -630,11 +821,11 @@ class OmniOrchestrator:
         if not self._live_client.connected or self._circuit_breaker.is_open:
             return
         ctx = await self._build_session_context_instruction()
-        if ctx:
-            try:
-                await self._live_client.send_context_update(system_instruction=ctx)
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug("orchestrator.refresh_context_failed", error=type(exc).__name__)
+        full_instruction = compose_system_instruction(ctx)
+        try:
+            await self._live_client.send_context_update(system_instruction=full_instruction)
+        except Exception as exc:
+            _LOGGER.debug("orchestrator.refresh_context_failed", error=type(exc).__name__)
 
     async def _connect_live_with_context(self) -> None:
         ctx = await self._build_session_context_instruction()
@@ -713,9 +904,17 @@ class OmniOrchestrator:
         if not self._recent_transcripts:
             saved_turns = await self._memory_store.recent_turns(self._session_id, limit=30)
             for turn in saved_turns:
+                if _is_polluted_history_turn(turn.role, turn.quarantined_text):
+                    continue
+                seq, ts_utc = self._next_event_stamp()
+                self._turn_counter += 1
                 self._recent_transcripts.append(
                     {
                         "type": "transcript",
+                        "turnId": f"turn_{self._turn_counter}",
+                        "turnFinal": True,
+                        "seq": seq,
+                        "timestampUtc": ts_utc,
                         "role": "assistant" if turn.role == "assistant" else "user",
                         "text": turn.quarantined_text,
                         "source": "history",
@@ -752,9 +951,36 @@ class OmniOrchestrator:
                 _LOGGER.debug("orchestrator.triage_tick_failed", error=str(exc))
             await asyncio.sleep(self._triage_interval_s)
 
+    def _sanitize_polled_notifications(
+        self, raw_items: list[RawNotification]
+    ) -> list[RawNotification]:
+        if not raw_items:
+            return []
+        try:
+            mod = importlib.import_module("omni_mcp_windows.notifications")
+            obs_cls = mod.WindowsNotificationObserver
+            if not hasattr(self, "_win_notif_observer"):
+                self._win_notif_observer = obs_cls(triage_worker=self._notification_triage_worker)
+            sanitize_fn = getattr(self._win_notif_observer, "_sanitize_batch", None)
+            if callable(sanitize_fn):
+                sanitized = sanitize_fn(raw_items)
+                return list(sanitized)
+        except Exception as exc:
+            _LOGGER.debug("orchestrator.notif_sanitize_fallback", error=str(exc))
+        cleaned: list[RawNotification] = []
+        for item in raw_items:
+            app_low = item.app_name.strip().lower()
+            combined_low = f"{item.app_name} {item.title} {item.body}".lower()
+            if app_low in {"search", "search box", "widgets"} or any(
+                tok in combined_low for tok in _SHELL_CHROME_TOKENS
+            ):
+                continue
+            cleaned.append(item)
+        return cleaned
+
     def _poll_raw_notifications_sync(self) -> list[RawNotification]:
         if self._notification_poll_fn is not None:
-            return self._notification_poll_fn()
+            return self._sanitize_polled_notifications(list(self._notification_poll_fn()))
         if sys.platform != "win32":
             return []
         try:
@@ -775,6 +1001,7 @@ class OmniOrchestrator:
         self.update_foreground_metadata(
             foreground_process=fg_proc,
             foreground_window_title=fg_title,
+            _from_probe=True,
         )
         raw_items = await asyncio.to_thread(self._poll_raw_notifications_sync)
         surfaced: list[dict[str, Any]] = []
@@ -806,7 +1033,9 @@ class OmniOrchestrator:
                     f"{triaged.quarantined_payload}"
                 )
                 try:
-                    await self._live_client.send_context_update(system_instruction=safe_alert)
+                    await self._live_client.send_context_update(
+                        system_instruction=compose_system_instruction(safe_alert)
+                    )
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug(
                         "orchestrator.notif_context_push_failed",
@@ -853,7 +1082,10 @@ class OmniOrchestrator:
     async def _flush_pending_live_assistant_turn(self) -> None:
         if not self._pending_live_assistant_chunks:
             return
-        full_reply = "".join(self._pending_live_assistant_chunks).strip()
+        merged = ""
+        for piece in self._pending_live_assistant_chunks:
+            merged = _merge_transcript_text(merged, piece)
+        full_reply = merged.strip()
         self._pending_live_assistant_chunks.clear()
         if full_reply and self._memory_store.is_initialized:
             await self._memory_store.append_turn(
@@ -1002,6 +1234,7 @@ class OmniOrchestrator:
         resolved_target_label: Any = _UNSET,
         target_app_allowlisted: bool | None = None,
         target_may_have_unsaved_state: bool | None = None,
+        _from_probe: bool = False,
     ) -> None:
         """Update cached foreground OS context while preserving omitted flags for same process."""
         proc_changed = (
@@ -1011,6 +1244,7 @@ class OmniOrchestrator:
         )
         self._foreground_process = foreground_process
         self._foreground_window_title = foreground_window_title
+        self._foreground_from_probe = _from_probe
         if resolved_target_label is not _UNSET:
             self._resolved_target_label = resolved_target_label
         elif proc_changed:
@@ -1023,6 +1257,23 @@ class OmniOrchestrator:
             self._target_may_have_unsaved_state = target_may_have_unsaved_state
         elif proc_changed:
             self._target_may_have_unsaved_state = False
+
+    async def _refresh_foreground_metadata_if_needed(self, tool_name: str) -> None:
+        """Probe active foreground window metadata lazily before screen/UI/input calls."""
+        if tool_name not in _FOREGROUND_SENSITIVE_TOOLS:
+            return
+        uninitialized = (
+            self._foreground_process is None and self._foreground_window_title is None
+        )
+        if not uninitialized and not self._foreground_from_probe:
+            return
+        fg_proc, fg_title, _ = await asyncio.to_thread(self._focus_guard._foreground_probe)
+        if fg_proc is not None or fg_title is not None or self._foreground_from_probe:
+            self.update_foreground_metadata(
+                foreground_process=fg_proc,
+                foreground_window_title=fg_title,
+                _from_probe=True,
+            )
 
     async def push_context_update(
         self,
@@ -1056,7 +1307,9 @@ class OmniOrchestrator:
             f"- Active Spokes: {platforms_str}"
         )
         if self._live_client.connected and not self._circuit_breaker.is_open:
-            await self._live_client.send_context_update(system_instruction=context_text)
+            await self._live_client.send_context_update(
+                system_instruction=compose_system_instruction(context_text)
+            )
         return context_text
 
     async def trigger_manual_barge_in(self) -> bool:
@@ -1078,7 +1331,7 @@ class OmniOrchestrator:
         self.emit_state_snapshot()
         return False
 
-    def _should_trigger_speaker_barge_in(
+    def _should_trigger_echo_safe_speech_onset(
         self,
         *,
         vad_active: bool,
@@ -1089,6 +1342,10 @@ class OmniOrchestrator:
             return False
         if self._audio_profile == AudioProfile.HEADPHONES_FULL_DUPLEX:
             return True
+        tel = self._acoustic_frontend.last_telemetry
+        if tel.audio_profile == "laptop_echo_safe" and tel.bleed_suppressed:
+            self._echo_safe_streak = 0
+            return False
         if conditioned_rms >= 450.0:
             self._echo_safe_streak += 1
             if self._echo_safe_streak >= 3:
@@ -1097,6 +1354,17 @@ class OmniOrchestrator:
         else:
             self._echo_safe_streak = 0
         return False
+
+    def _should_trigger_speaker_barge_in(
+        self,
+        *,
+        vad_active: bool,
+        conditioned_rms: float,
+    ) -> bool:
+        return self._should_trigger_echo_safe_speech_onset(
+            vad_active=vad_active,
+            conditioned_rms=conditioned_rms,
+        )
 
     def _utterance_buf_for(self, origin: ConfirmationOrigin) -> bytearray:
         return (
@@ -1220,7 +1488,11 @@ class OmniOrchestrator:
                         self.emit_state_snapshot()
                     return conditioned
                 vad_event = vad_inst.process_frame(conditioned)
-                if not (vad_event.just_started or vad_event.speech_active):
+                vad_active = vad_event.just_started or vad_event.speech_active
+                if not self._should_trigger_echo_safe_speech_onset(
+                    vad_active=vad_active,
+                    conditioned_rms=self._last_input_rms,
+                ):
                     return conditioned
                 self._fsm.transition_if(
                     frozenset({VoiceState.IDLE_WAKEWORD}),
@@ -1265,20 +1537,23 @@ class OmniOrchestrator:
                         )
                 return conditioned
 
-            if self._fsm.state in {VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW} and (
-                vad_event.just_started or vad_event.speech_active
-            ):
-                if self._ring_buffer.available_bytes() > 0:
-                    self._playback_ref_queue.clear()
-                    self._ring_buffer.flush()
-                buf.clear()
-                self._reset_turn_tool_loop_guard()
-                self._fsm.transition_if(
-                    frozenset({VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW}),
-                    VoiceState.STREAMING_AUDIO,
-                    reason="vad_speech_onset",
-                )
-                self.emit_state_snapshot()
+            if self._fsm.state in {VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW}:
+                vad_active = vad_event.just_started or vad_event.speech_active
+                if self._should_trigger_echo_safe_speech_onset(
+                    vad_active=vad_active,
+                    conditioned_rms=self._last_input_rms,
+                ):
+                    if self._ring_buffer.available_bytes() > 0:
+                        self._playback_ref_queue.clear()
+                        self._ring_buffer.flush()
+                    buf.clear()
+                    self._reset_turn_tool_loop_guard()
+                    self._fsm.transition_if(
+                        frozenset({VoiceState.LISTENING, VoiceState.FOLLOWUP_WINDOW}),
+                        VoiceState.STREAMING_AUDIO,
+                        reason="vad_speech_onset",
+                    )
+                    self.emit_state_snapshot()
 
             if self._fsm.state == VoiceState.STREAMING_AUDIO:
                 await self._stream_or_buffer_frame(
@@ -1743,15 +2018,27 @@ class OmniOrchestrator:
         self._turn_total_non_retryable_failures = 0
 
     @staticmethod
-    def _sanitize_tool_result_for_llm(envelope: ToolResultEnvelope) -> dict[str, Any]:
+    def _sanitize_tool_result_for_llm(
+        envelope: ToolResultEnvelope,
+        *,
+        vision_streamed: bool = False,
+        vision_error: str | None = None,
+    ) -> dict[str, Any]:
         payload = envelope.model_dump(by_alias=True, mode="json")
         challenge = payload.get("confirmationChallenge")
         if isinstance(challenge, dict) and "nonce" in challenge:
             challenge["nonce"] = "[USER_VOICE_OR_UI_ONLY]"
         if payload.get("toolName") == "screen.capture_safe":
             data_obj = payload.get("data")
-            if isinstance(data_obj, dict) and isinstance(data_obj.get("imageBase64"), str):
-                data_obj["imageBase64"] = "[IMAGE_STREAMED_TO_LIVE_VISION]"
+            if isinstance(data_obj, dict):
+                if isinstance(data_obj.get("imageBase64"), str):
+                    if vision_streamed:
+                        data_obj["imageBase64"] = "[IMAGE_STREAMED_TO_LIVE_VISION]"
+                    else:
+                        data_obj["imageBase64"] = "[IMAGE_OMITTED_NOT_STREAMED]"
+                data_obj["visionStreamed"] = vision_streamed
+                if vision_error:
+                    data_obj["visionError"] = vision_error
         return payload
 
     async def _run_proposed_tool_call(
@@ -1799,6 +2086,7 @@ class OmniOrchestrator:
                     consecutive_failures=prev_count,
                 )
             else:
+                await self._refresh_foreground_metadata_if_needed(tool_name)
                 envelope = await self.evaluate_and_dispatch(
                     tool_name=tool_name,
                     args=args,
@@ -1834,6 +2122,9 @@ class OmniOrchestrator:
                 )
                 return
             if self._live_client.connected and not self._circuit_breaker.is_open:
+                vision_streamed = False
+                vision_error: str | None = None
+                response_parts: list[types.FunctionResponsePart] | None = None
                 if (
                     envelope.ok
                     and tool_name == "screen.capture_safe"
@@ -1844,17 +2135,65 @@ class OmniOrchestrator:
                     if (
                         callable(stream_fn)
                         and isinstance(raw_b64, str)
-                        and raw_b64
+                        and raw_b64.strip()
                         and raw_b64 != "[IMAGE_STREAMED_TO_LIVE_VISION]"
                     ):
-                        with contextlib.suppress(Exception):
-                            await stream_fn(base64.b64decode(raw_b64))
-                await self._live_client.send_tool_response(
-                    call_id=call_id,
-                    name=tool_name,
-                    result_dict=self._sanitize_tool_result_for_llm(envelope),
-                    scheduling=envelope.scheduling,
+                        try:
+                            jpeg_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+                        except (binascii.Error, ValueError) as exc:
+                            vision_error = f"Invalid captured JPEG payload: {type(exc).__name__}"
+                            _LOGGER.warning(
+                                "orchestrator.vision_decode_failed",
+                                call_id=call_id,
+                                error=vision_error,
+                            )
+                            jpeg_bytes = b""
+                        if jpeg_bytes:
+                            try:
+                                streamed_res = await stream_fn(jpeg_bytes)
+                                vision_streamed = streamed_res is not False
+                                if vision_streamed:
+                                    response_parts = [
+                                        types.FunctionResponsePart(
+                                            inline_data=types.FunctionResponseBlob(
+                                                data=jpeg_bytes,
+                                                mime_type="image/jpeg",
+                                                display_name="screen_capture.jpg",
+                                            )
+                                        )
+                                    ]
+                            except Exception as exc:
+                                vision_streamed = False
+                                vision_error = f"{type(exc).__name__}: {exc}"
+                                _LOGGER.warning(
+                                    "orchestrator.vision_stream_failed",
+                                    call_id=call_id,
+                                    error=vision_error,
+                                )
+                        elif vision_error is None:
+                            vision_error = "Captured JPEG payload was empty"
+                send_fn = self._live_client.send_tool_response
+                sanitized_dict = self._sanitize_tool_result_for_llm(
+                    envelope,
+                    vision_streamed=vision_streamed,
+                    vision_error=vision_error,
                 )
+                send_sig = inspect.signature(send_fn)
+                if response_parts is not None and "parts" in send_sig.parameters:
+                    await send_fn(
+                        call_id=call_id,
+                        name=tool_name,
+                        result_dict=sanitized_dict,
+                        scheduling=envelope.scheduling,
+                        parts=response_parts,
+                    )
+                else:
+                    await send_fn(
+                        call_id=call_id,
+                        name=tool_name,
+                        result_dict=sanitized_dict,
+                        scheduling=envelope.scheduling,
+                    )
         except asyncio.CancelledError:
             _LOGGER.info("orchestrator.tool_task_cancelled", call_id=call_id, tool_name=tool_name)
             return
@@ -1916,47 +2255,67 @@ class OmniOrchestrator:
         sc = msg.server_content
         if sc is not None:
             if sc.interrupted:
+                self._seal_active_turns()
                 await self.trigger_manual_barge_in()
             if sc.input_transcription is not None and sc.input_transcription.text:
                 in_text = sc.input_transcription.text
-                self._emit_ui_event(
-                    {
-                        "type": "transcript",
-                        "role": "user",
-                        "text": in_text,
-                        "source": "live_stt",
-                    }
-                )
-                await self.handle_user_transcript(
-                    in_text,
-                    origin=ConfirmationOrigin.USER_MIC,
-                )
+                if in_text.strip():
+                    pending_active = self._pending_challenge is not None and (
+                        self._matches_tier2_affirmative(in_text)
+                        or self._matches_tier2_negative(in_text)
+                        or self._wake_word.matches_sleep_phrase(in_text)
+                    )
+                    if not pending_active and _is_phantom_noise_stt(in_text):
+                        _LOGGER.debug(
+                            "orchestrator.phantom_noise_stt_ignored",
+                            snippet=in_text[:32],
+                        )
+                    else:
+                        self._emit_ui_event(
+                            {
+                                "type": "transcript",
+                                "role": "user",
+                                "text": in_text,
+                                "source": "live_stt",
+                            }
+                        )
+                        await self.handle_user_transcript(
+                            in_text,
+                            origin=ConfirmationOrigin.USER_MIC,
+                        )
             out_trans = getattr(sc, "output_transcription", None)
             if out_trans is not None and getattr(out_trans, "text", None):
                 out_piece = str(out_trans.text)
-                self._pending_live_assistant_chunks.append(out_piece)
-                self._emit_ui_event(
-                    {
-                        "type": "transcript",
-                        "role": "assistant",
-                        "text": out_piece,
-                        "source": "live_tts",
-                    }
-                )
+                if out_piece.strip() or ("assistant", "live_tts") in self._active_turn_ids:
+                    if out_piece.strip():
+                        self._pending_live_assistant_chunks.append(out_piece)
+                    self._emit_ui_event(
+                        {
+                            "type": "transcript",
+                            "role": "assistant",
+                            "text": out_piece,
+                            "source": "live_tts",
+                        }
+                    )
             if sc.model_turn is not None and sc.model_turn.parts:
                 wrote_audio = False
                 for part in sc.model_turn.parts:
                     if part.text:
                         text_piece = str(part.text)
-                        self._pending_live_assistant_chunks.append(text_piece)
-                        self._emit_ui_event(
-                            {
-                                "type": "transcript",
-                                "role": "assistant",
-                                "text": text_piece,
-                                "source": "live_text",
-                            }
-                        )
+                        if (
+                            text_piece.strip()
+                            or ("assistant", "live_text") in self._active_turn_ids
+                        ):
+                            if text_piece.strip():
+                                self._pending_live_assistant_chunks.append(text_piece)
+                            self._emit_ui_event(
+                                {
+                                    "type": "transcript",
+                                    "role": "assistant",
+                                    "text": text_piece,
+                                    "source": "live_text",
+                                }
+                            )
                     if part.inline_data is not None and part.inline_data.data:
                         self._ring_buffer.write(bytes(part.inline_data.data))
                         wrote_audio = True
@@ -1976,6 +2335,7 @@ class OmniOrchestrator:
                     self.emit_state_snapshot()
             if sc.turn_complete:
                 await self._flush_pending_live_assistant_turn()
+                self._seal_active_turns()
                 if (
                     self._fsm.transition_if(
                         frozenset(
