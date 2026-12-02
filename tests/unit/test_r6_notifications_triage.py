@@ -694,7 +694,7 @@ def test_notifications_module_respects_com_and_zero_suppression_guardrails() -> 
 def test_uia_probe_survives_missing_comtypes_when_win32_mocked_on_linux(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mocked win32 UIA tests on ubuntu-latest (no comtypes) must not raise ModuleNotFoundError."""
+    """Mocked win32 UIA + FocusGuard tests on ubuntu-latest survive missing comtypes & winreg."""
     root = _FakeUiaNode(
         "Desktop",
         "#32769",
@@ -713,8 +713,14 @@ def test_uia_probe_survives_missing_comtypes_when_win32_mocked_on_linux(
     )
     _patch_uia_tree(monkeypatch, root, {999: "ShellExperienceHost.exe"})
     monkeypatch.setitem(sys.modules, "comtypes", None)
+    monkeypatch.setitem(sys.modules, "winreg", None)
 
     items = win_notif._default_uia_toast_probe()
     assert len(items) == 1
     assert items[0].app_name == "Teams"
+
+    # Also exercise NotificationTriageWorker -> FocusGuard path under win32-on-Linux mock
+    worker = NotificationTriageWorker()
+    triaged = worker.ingest(items[0])
+    assert "Deploy complete" in triaged.quarantined_payload
 

@@ -1057,6 +1057,11 @@ async def test_cancelled_tier2_challenge_is_cleared_and_never_dispatched(
         mcp_router=router,
         policy_engine=PolicyEngine(audit_logger=HashChainedAuditLogger(settings.audit_log_path)),
     )
+    # Isolate unit test from the live host/CI runner's foreground window (e.g. pwsh.exe)
+    orchestrator.update_foreground_metadata(
+        foreground_process="notepad.exe",
+        foreground_window_title="notes.txt",
+    )
 
     await orchestrator.handle_live_message(
         types.LiveServerMessage(
@@ -1152,6 +1157,11 @@ async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
         live_client=live_client,
         mcp_router=router,
         policy_engine=PolicyEngine(audit_logger=HashChainedAuditLogger(settings.audit_log_path)),
+    )
+    # Isolate unit test from the live host/CI runner's foreground window (e.g. pwsh.exe)
+    orchestrator.update_foreground_metadata(
+        foreground_process="notepad.exe",
+        foreground_window_title="notes.txt",
     )
 
     async def _wait_for_call_response(call_id: str) -> dict[str, Any]:

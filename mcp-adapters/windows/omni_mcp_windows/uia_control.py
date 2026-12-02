@@ -1126,7 +1126,10 @@ def _is_safe_exe_stem(exe_or_name: str) -> bool:
 def _lookup_app_paths_registry(candidate: str) -> str | None:
     if sys.platform != "win32":
         return None
-    import winreg
+    try:
+        import winreg
+    except ImportError:
+        return None
 
     exe_name = candidate if candidate.lower().endswith(".exe") else f"{candidate}.exe"
     subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"

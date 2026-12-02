@@ -197,14 +197,17 @@ def _default_mic_active_probe() -> bool:
             r"\ConsentStore\microphone"
         )
         return _scan_mic_reg_key(winreg.HKEY_CURRENT_USER, base_path)
-    except OSError:
+    except (ImportError, OSError):
         return False
 
 
 def _scan_mic_reg_key(root: int, subkey_path: str) -> bool:
     if sys.platform != "win32":
         return False
-    import winreg
+    try:
+        import winreg
+    except ImportError:
+        return False
 
     try:
         with winreg.OpenKey(root, subkey_path, 0, winreg.KEY_READ) as key:
