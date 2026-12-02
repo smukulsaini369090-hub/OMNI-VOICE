@@ -319,7 +319,7 @@
     },
     {
       "name": "ui.inspect",
-      "description": "Inspect the active window's accessibility UI tree (UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction.",
+      "description": "Inspect ONLY the active window's visible accessibility UI tree (UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction; cannot inspect browser DevTools console errors, JavaScript memory, network payloads, or unexported/on-disk files.",
       "securityTier": "TIER_1",
       "conditionalTierRules": "Privacy-redacted windows abort before node extraction; password/secret input fields are always masked as '[REDACTED_PASSWORD]'.",
       "nonBlocking": true,
@@ -606,7 +606,7 @@
         "properties": {
           "reason": { "type": "string", "minLength": 3, "maxLength": 200, "default": "accessibility_target_unresolved" },
           "maxDimensionPx": { "type": "integer", "minimum": 256, "maximum": 1024, "default": 1024 },
-          "jpegQuality": { "type": "integer", "minimum": 40, "maximum": 85, "default": 75 }
+          "jpegQuality": { "type": "integer", "minimum": 40, "maximum": 85, "default": 85 }
         }
       },
       "outputSchema": {

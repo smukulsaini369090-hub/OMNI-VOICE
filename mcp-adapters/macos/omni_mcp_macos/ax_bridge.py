@@ -58,6 +58,7 @@ from shared_contracts.tool_schemas import (
     UiSearchInput,
     UiSearchMode,
     UiSearchOutput,
+    canonicalize_app_alias,
 )
 
 _LOGGER = structlog.get_logger(__name__)
@@ -176,6 +177,9 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "finder": ("Finder",),
     "preview": ("Preview",),
     "textedit": ("TextEdit",),
+    "camera": ("Photo Booth", "FaceTime"),
+    "photobooth": ("Photo Booth",),
+    "webcam": ("Photo Booth",),
     "settings": ("System Settings",),
     "system settings": ("System Settings",),
 }
@@ -502,7 +506,7 @@ async def _default_app_launcher(target: str, launch_args: list[str]) -> tuple[in
 
 
 def _resolve_app_target(app_identifier: str) -> tuple[str, bool]:
-    ident_clean = app_identifier.strip()
+    ident_clean = canonicalize_app_alias(app_identifier)
     stem = _normalize_stem(ident_clean)
     if stem in ALLOWED_APP_ALIASES:
         return ALLOWED_APP_ALIASES[stem][0], True

@@ -34,6 +34,7 @@ from shared_contracts.tool_schemas import (
     UiElementNode,
     UiInspectInput,
     UiInspectOutput,
+    canonicalize_app_alias,
 )
 
 _LOGGER = structlog.get_logger(__name__)
@@ -196,6 +197,8 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "weather": ("bingweather:",),
     "photos": ("ms-photos:",),
     "camera": ("microsoft.windows.camera:",),
+    "windowscamera": ("microsoft.windows.camera:",),
+    "webcam": ("microsoft.windows.camera:",),
     "settings": ("ms-settings:",),
     # ── File / System ─────────────────────────────────────────
     "explorer": ("explorer.exe",),
@@ -1313,7 +1316,7 @@ def _resolve_executable(
         (launch_kind, target_or_exe, is_allowlisted, web_fallback_url)
         launch_kind is one of 'exe', 'uri', 'aumid', or 'web'.
     """
-    ident_clean = app_identifier.strip()
+    ident_clean = canonicalize_app_alias(app_identifier)
     stem = _normalize_stem(ident_clean)
     compact = _compact_app_key(ident_clean)
     app_finder = installed_app_finder or _discover_installed_app_target
@@ -1778,7 +1781,8 @@ class WindowsUiaController:
                 ToolErrorCode.POLICY_TIER_3_BLOCKED,
                 "Unsafe application identifier path, URI, or shell metacharacters rejected",
             )
-        stem = _normalize_stem(ident)
+        canonical_ident = canonicalize_app_alias(ident)
+        stem = _normalize_stem(canonical_ident)
         if stem in _BLOCKED_LAUNCH_STEMS:
             raise WindowsToolError(
                 ToolErrorCode.POLICY_TIER_3_BLOCKED,
@@ -1792,7 +1796,7 @@ class WindowsUiaController:
                 )
 
         launch_kind, target, is_allowlisted, brave_fallback_url = _resolve_executable(
-            ident,
+            canonical_ident,
             require_on_disk=(self._spawn_process is _default_spawn_process),
             installed_app_finder=self._installed_app_finder,
             browser_finder=self._browser_finder,
@@ -1822,7 +1826,7 @@ class WindowsUiaController:
         elif launch_kind == "uri":
             spawn_exe = "explorer.exe"
             spawn_args = [target]
-            focus_needle = stem
+            focus_needle = "camera" if target.startswith("microsoft.windows.camera:") else stem
         else:
             spawn_exe = target
             spawn_args = list(params.launch_args)

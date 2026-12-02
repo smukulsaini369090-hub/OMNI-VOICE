@@ -208,6 +208,8 @@ class HubSettings(BaseModel):
     dictation_preserve_clipboard: bool = Field(default=True)
     dictation_max_chars: int = Field(default=1000, ge=100, le=2000)
     enable_hinglish_tier2_voice_confirm: bool = Field(default=True)
+    bluetooth_protect_audio_quality: bool = Field(default=True)
+    headphone_confirmation_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
 
     @field_validator("default_browser")
     @classmethod
@@ -308,6 +310,12 @@ class HubSettings(BaseModel):
         hinglish_t2 = _parse_bool_env(
             os.environ.get("OMNI_ENABLE_HINGLISH_TIER2_CONFIRM"), True
         )
+        bt_protect_quality = _parse_bool_env(
+            os.environ.get("OMNI_BLUETOOTH_PROTECT_AUDIO_QUALITY"), True
+        )
+        headphone_timeout_s = float(
+            _env_or_default("OMNI_HEADPHONE_CONFIRMATION_TIMEOUT_S", "20.0")
+        )
 
         return cls(
             primary_model=primary,
@@ -344,4 +352,6 @@ class HubSettings(BaseModel):
             dictation_preserve_clipboard=preserve_clip,
             dictation_max_chars=dict_max,
             enable_hinglish_tier2_voice_confirm=hinglish_t2,
+            bluetooth_protect_audio_quality=bt_protect_quality,
+            headphone_confirmation_timeout_s=headphone_timeout_s,
         )

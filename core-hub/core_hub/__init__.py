@@ -51,6 +51,7 @@ from core_hub.offline_fallback import (
 )
 from core_hub.orchestrator import OmniOrchestrator, PendingTier2Challenge
 from core_hub.session_manager import RttHealthSnapshot, SessionResilienceManager
+from core_hub.version import get_app_version, resolve_app_version
 
 __all__ = [
     "AdaptiveModelRouter",
@@ -92,7 +93,9 @@ __all__ = [
     "build_genai_client",
     "create_app",
     "detect_host_platform",
+    "get_app_version",
     "load_clean_env",
     "mask_api_key",
+    "resolve_app_version",
     "validate_live_model_id",
 ]

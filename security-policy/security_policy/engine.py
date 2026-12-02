@@ -39,6 +39,7 @@ from shared_contracts.tool_schemas import (
     SystemControlCenterInput,
     SystemPowerInput,
     UiClickInput,
+    canonicalize_app_alias,
 )
 
 from security_policy.audit_log import HashChainedAuditLogger
@@ -130,6 +131,7 @@ ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
         "weather",
         "photos",
         "camera",
+        "webcam",
         "settings",
         "explorer",
         "taskmgr",
@@ -874,7 +876,10 @@ class PolicyEngine:
 
         elif tool_name == "app.launch":
             raw_ident = _extract_optional_str(args.get("appIdentifier", args.get("app_identifier")))
-            stem = normalize_exec_stem(raw_ident) if raw_ident is not None else ""
+            canonical_ident = (
+                canonicalize_app_alias(raw_ident) if raw_ident is not None else None
+            )
+            stem = normalize_exec_stem(canonical_ident) if canonical_ident is not None else ""
             if raw_ident is not None:
                 if (
                     "\x00" in raw_ident
@@ -1091,7 +1096,8 @@ class PolicyEngine:
                 "target_app_allowlisted" in request.model_fields_set
                 and not request.target_app_allowlisted
             )
-            stem = normalize_exec_stem(parsed_input.app_identifier)
+            canonical_ident = canonicalize_app_alias(parsed_input.app_identifier)
+            stem = normalize_exec_stem(canonical_ident)
             is_allowlisted = (
                 stem in ALLOWLISTED_APP_STEMS
                 if request.platform != OsPlatform.ANDROID
@@ -1102,7 +1108,7 @@ class PolicyEngine:
                 and self._allow_safe_unlisted_app_launch
                 and request.platform != OsPlatform.ANDROID
                 and not parsed_input.launch_args
-                and _is_safe_dynamic_app_identifier(parsed_input.app_identifier, stem)
+                and _is_safe_dynamic_app_identifier(canonical_ident, stem)
             ):
                 is_allowlisted = True
             if explicitly_flagged or not is_allowlisted:

@@ -543,7 +543,7 @@ async def test_cross_platform_macos_linux_browser_dictate_and_console_v21_surfac
     assert lin_unavail.error is not None
     assert lin_unavail.error.code == ToolErrorCode.UNSUPPORTED_ON_PLATFORM
 
-    # Console /health + "/" HTML v2.1 checks
+    # Console /health + "/" HTML dynamic version checks
     settings = HubSettings(
         sqlite_db_path=tmp_path / "ui_v21.db",
         audit_log_path=tmp_path / "ui_v21_audit.jsonl",
@@ -554,10 +554,13 @@ async def test_cross_platform_macos_linux_browser_dictate_and_console_v21_surfac
     with TestClient(app) as client:
         h = client.get("/health")
         assert h.status_code == 200
-        assert h.json()["toolCount"] == 21
+        health_data = h.json()
+        assert health_data["toolCount"] == 21
+        assert health_data["version"] == app.version
 
         html = client.get("/", headers={"Accept": "text/html"}).text
-        assert "v2.1.0" in html
+        assert f"v{health_data['version']}" in html
+        assert "v2.1.0" not in html
         assert "demo-chip" in html
         assert "sb-tools" in html
         assert "prefers-reduced-motion" in html

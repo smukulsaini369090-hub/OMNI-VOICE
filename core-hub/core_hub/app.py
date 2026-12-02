@@ -36,6 +36,7 @@ from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.mcp_router import build_host_stdio_spoke_client
 from core_hub.orchestrator import OmniOrchestrator
 from core_hub.pairing import PairingWindowManager, build_pairing_qr_bundle
+from core_hub.version import get_app_version
 
 
 class _AdminControlRequest(BaseModel):
@@ -297,16 +298,25 @@ def create_app(
         snap["outputDevices"] = list(probe.output_devices) if probe else []
         snap["defaultInput"] = probe.default_input if probe else None
         snap["defaultOutput"] = probe.default_output if probe else None
-        snap["activeInputDevice"] = selected_devices["input"] or (
-            probe.default_input if probe else None
+        snap["activeInputDevice"] = (
+            selected_devices["input"]
+            or (
+                getattr(engine, "current_input_device_name", None)
+                if engine is not None
+                else None
+            )
+            or (probe.default_input if probe else None)
         )
-        snap["activeOutputDevice"] = selected_devices["output"] or (
-            probe.default_output if probe else None
+        snap["activeOutputDevice"] = (
+            snap.get("activeOutputDevice")
+            or selected_devices["output"]
+            or (probe.default_output if probe else None)
         )
         p_stat = pairing_manager.status()
         snap["pairingActive"] = p_stat["pairingActive"]
         snap["pairingRemainingS"] = p_stat["pairingRemainingS"]
         snap["tlsEnabled"] = _is_tls_ready()
+        snap["version"] = get_app_version()
         return snap
 
     def _create_desktop_audio_engine(
@@ -344,9 +354,13 @@ def create_app(
             ),
             on_playback_ref=active_orchestrator.push_playback_reference,
             on_recovery_event=_on_audio_recovery,
+            on_stream_restarted=active_orchestrator.handle_audio_stream_restarted,
+            on_topology_event=active_orchestrator.handle_topology_event,
             config=DesktopAudioConfig(
                 input_device=input_device,
                 output_device=output_device,
+                audio_profile=active_orchestrator.audio_profile.value,
+                bluetooth_protect_audio_quality=cfg.bluetooth_protect_audio_quality,
             ),
         )
 
@@ -387,6 +401,7 @@ def create_app(
                 try:
                     await engine.start()
                     desktop_audio_holder[0] = engine
+                    active_orchestrator.set_desktop_audio_engine(engine)
                     active_orchestrator.fsm.set_on_halt_playback(engine.halt_playback_immediate)
                     desktop_audio_error[0] = None
                 except Exception as exc:
@@ -425,6 +440,7 @@ def create_app(
             eng_inst = desktop_audio_holder[0]
             if eng_inst is not None:
                 desktop_audio_holder[0] = None
+                active_orchestrator.set_desktop_audio_engine(None)
                 with contextlib.suppress(Exception):
                     await eng_inst.stop()
             for task in list(probe_bg_tasks):
@@ -440,7 +456,7 @@ def create_app(
 
     app = FastAPI(
         title="OMNI-VOICE Core Hub",
-        version="1.0.0",
+        version=get_app_version(),
         lifespan=_lifespan,
     )
 
@@ -510,6 +526,7 @@ def create_app(
         capabilities = active_orchestrator.model_router.discovered_capabilities()
         return {
             "status": "ok",
+            "version": get_app_version(),
             "primaryModel": cfg.primary_model,
             "escalationModel": cfg.escalation_model,
             "activeModel": active_orchestrator.live_client.active_model,
@@ -1261,7 +1278,7 @@ def create_app(
                     continue
                 if not isinstance(event, dict):
                     continue
-                ev_type = event.get("type")
+                ev_type = event.get("type") or event.get("action")
                 if ev_type in {"get_snapshot", "refresh_devices"}:
                     cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
                     _enqueue_event({"type": "state_snapshot"})
@@ -1292,7 +1309,10 @@ def create_app(
                 elif ev_type == "set_audio_profile":
                     prof_val = str(event.get("profile") or "")
                     try:
-                        active_orchestrator.set_audio_profile(prof_val)
+                        parsed_prof = active_orchestrator.set_audio_profile(prof_val)
+                        eng_prof = desktop_audio_holder[0]
+                        if eng_prof is not None:
+                            eng_prof.set_audio_profile(parsed_prof.value)
                     except ValueError as exc:
                         await websocket.send_text(
                             json.dumps({"type": "error", "message": str(exc)})
@@ -1318,6 +1338,7 @@ def create_app(
                             )
                             await eng.start()
                             desktop_audio_holder[0] = eng
+                            active_orchestrator.set_desktop_audio_engine(eng)
                             active_orchestrator.fsm.set_on_halt_playback(
                                 eng.halt_playback_immediate
                             )
@@ -1351,6 +1372,39 @@ def create_app(
                     task.add_done_callback(bg_tasks.discard)
                 elif ev_type == "tier2_response":
                     await active_orchestrator.resolve_tier2_from_ui(bool(event.get("approved")))
+                elif ev_type == "headphone_response":
+                    raw_approved = event.get("approved")
+                    raw_req_id = event.get("requestId")
+                    if not isinstance(raw_approved, bool):
+                        await websocket.send_text(
+                            json.dumps(
+                                {
+                                    "type": "error",
+                                    "message": "headphone_response requires boolean 'approved'",
+                                }
+                            )
+                        )
+                    else:
+                        req_id_str = (
+                            str(raw_req_id).strip()
+                            if isinstance(raw_req_id, str)
+                            else ""
+                        )
+                        res = await active_orchestrator.handle_headphone_response(
+                            approved=raw_approved,
+                            request_id=req_id_str or None,
+                        )
+                        if not res.get("ok"):
+                            await websocket.send_text(
+                                json.dumps(
+                                    {
+                                        "type": "error",
+                                        "message": str(
+                                            res.get("error") or "Invalid headphone response"
+                                        ),
+                                    }
+                                )
+                            )
                 elif ev_type == "reload_keys":
                     await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
                     _enqueue_event({"type": "state_snapshot"})

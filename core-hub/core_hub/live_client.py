@@ -319,7 +319,7 @@ class LiveSessionClient:
                 supports_think = (
                     self._model_router.supports_thinking(target_model)
                     if self._model_router is not None
-                    else extended_thinking
+                    else (extended_thinking or "extended-thinking" in target_model.lower())
                 )
                 config = await self._session_manager.build_live_config_for_session(
                     session_id,

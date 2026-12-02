@@ -112,6 +112,7 @@ from shared_contracts.tool_schemas import (
     VolumeBrightnessMode,
     VolumeBrightnessTarget,
     YouTubeControlCommand,
+    canonicalize_app_alias,
 )
 
 __all__ = [
@@ -215,6 +216,7 @@ __all__ = [
     "VolumeBrightnessMode",
     "VolumeBrightnessTarget",
     "YouTubeControlCommand",
+    "canonicalize_app_alias",
     "compile_live_function_declarations",
     "export_json_schemas",
     "inline_schema_defs",

@@ -219,6 +219,7 @@ async def test_windows_control_center_pywinrt_idempotency_fallback_and_hardware_
         "wifi": ControlToggleState.ON,
         "bluetooth": ControlToggleState.OFF,
     }
+    night_light_state = ControlToggleState.ON
     radio_setter_calls: list[tuple[str, bool]] = []
     tether_calls: list[bool] = []
     qs_calls: list[tuple[ControlCenterTarget, ControlCenterAction]] = []
@@ -242,12 +243,24 @@ async def test_windows_control_center_pywinrt_idempotency_fallback_and_hardware_
     async def fake_qs_executor(
         target: ControlCenterTarget, action: ControlCenterAction
     ) -> QuickSettingsOutcome:
+        nonlocal night_light_state
         qs_calls.append((target, action))
+        next_state = (
+            ControlToggleState.ON
+            if action != ControlCenterAction.OFF
+            else ControlToggleState.OFF
+        )
+        if target == ControlCenterTarget.NIGHT_LIGHT:
+            if action == ControlCenterAction.TOGGLE:
+                next_state = (
+                    ControlToggleState.OFF
+                    if night_light_state == ControlToggleState.ON
+                    else ControlToggleState.ON
+                )
+            night_light_state = next_state
         return QuickSettingsOutcome(
             ok=True,
-            state=ControlToggleState.ON
-            if action != ControlCenterAction.OFF
-            else ControlToggleState.OFF,
+            state=next_state,
             changed=True,
             already_in_state=False,
             detail=f"Quick Settings updated {target.value}",
@@ -260,7 +273,7 @@ async def test_windows_control_center_pywinrt_idempotency_fallback_and_hardware_
         tethering_reader=fake_tethering_reader,
         tethering_setter=fake_tethering_setter,
         battery_saver_reader=lambda: ControlToggleState.OFF,
-        night_light_reader=lambda: ControlToggleState.ON,
+        night_light_reader=lambda: night_light_state,
         dark_theme_reader=lambda: ControlToggleState.ON,
         quick_settings_executor=fake_qs_executor,
         uri_opener=lambda uri: opened_uris.append(uri),

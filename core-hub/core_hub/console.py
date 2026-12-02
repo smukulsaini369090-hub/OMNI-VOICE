@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import html
+
+from core_hub.version import get_app_version
+
 FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
   <rect width="32" height="32" rx="7" fill="#14161a"/>
   <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="6.25"
@@ -294,6 +298,17 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .tier2-title { font-size: 14px; font-weight: 600; color: var(--warn); }
     .tier2-summary { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
+    .headphone-banner {
+      display: none;
+      background: #101822;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      border-radius: 12px;
+      padding: 16px 20px;
+      gap: 12px;
+      flex-direction: column;
+    }
+    .headphone-banner.visible { display: flex; }
+    .headphone-title { font-size: 14px; font-weight: 600; color: var(--accent); }
     .stats-row {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -561,7 +576,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <path d="M5 15V9M10 19V5M15 17V7M20 14v-4"/>
         </svg>
         <span class="brand-name">OMNI-VOICE</span>
-        <span class="brand-version">v2.1.0</span>
+        <span class="brand-version" id="brand-version">v__OMNI_VERSION__</span>
       </div>
       <div>
         <div class="nav-group-label">Workspace</div>
@@ -664,6 +679,18 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="actions">
           <button class="btn btn-primary" id="tier2-confirm-btn" type="button">Confirm Action</button>
           <button class="btn btn-danger" id="tier2-cancel-btn" type="button">Cancel</button>
+        </div>
+      </section>
+
+      <section class="headphone-banner" id="headphone-banner" role="region" aria-live="polite" aria-label="Headphone audio routing confirmation">
+        <div class="tier2-head">
+          <span class="headphone-title" id="headphone-title">Headphone Detected</span>
+          <span class="badge mono" id="headphone-countdown">20.0s remaining</span>
+        </div>
+        <div class="tier2-summary" id="headphone-summary">Switch audio to Headphones?</div>
+        <div class="actions">
+          <button class="btn btn-primary" id="headphone-approve-btn" type="button">Switch to Headphones</button>
+          <button class="btn" id="headphone-decline-btn" type="button">Keep Laptop Speakers</button>
         </div>
       </section>
 
@@ -869,6 +896,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       let reconnectAttempt = 0;
       let manualPageUnload = false;
       let tier2DeadlinePerfMs = 0;
+      let headphoneDeadlinePerfMs = 0;
+      let activeHeadphoneRequestId = null;
       let pairingDeadlinePerfMs = 0;
       let previousModalFocus = null;
       let transcriptItems = [];
@@ -1342,6 +1371,39 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         banner.classList.add("visible");
       }
 
+      function updateHeadphoneBanner(req) {
+        const banner = document.getElementById("headphone-banner");
+        const countdownEl = document.getElementById("headphone-countdown");
+        if (!banner) return;
+        if (!req || typeof req !== "object") {
+          headphoneDeadlinePerfMs = 0;
+          activeHeadphoneRequestId = null;
+          banner.classList.remove("visible");
+          if (countdownEl) countdownEl.textContent = "0.0s remaining";
+          return;
+        }
+        let remainingMs = 20000;
+        const rawExp = (typeof req.expiresAtUtc === "string" && req.expiresAtUtc.trim())
+          ? req.expiresAtUtc
+          : req.expiresAt;
+        if (typeof rawExp === "string" && rawExp.trim()) {
+          const expMs = Date.parse(rawExp);
+          if (Number.isFinite(expMs)) {
+            const delta = expMs - Date.now();
+            remainingMs = delta > 0 ? delta : 20000;
+          }
+        }
+        headphoneDeadlinePerfMs = performance.now() + remainingMs;
+        activeHeadphoneRequestId = req.requestId ? String(req.requestId) : null;
+        const devName = String(req.deviceName || "Headphones");
+        const titleEl = document.getElementById("headphone-title");
+        const sumEl = document.getElementById("headphone-summary");
+        if (titleEl) titleEl.textContent = "Headphone Connected: " + devName;
+        if (sumEl) sumEl.textContent = String(req.prompt || ("Switch audio to " + devName + "?"));
+        if (countdownEl) countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
+        banner.classList.add("visible");
+      }
+
       function updateRmsMeter(rmsVal) {
         const val = Number(rmsVal || 0);
         document.getElementById("rms-label").textContent = "Mic RMS: " + val.toFixed(1);
@@ -1355,6 +1417,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       function applyStatePayload(data) {
         latestState = data;
+        if (data.version) {
+          const verEl = document.getElementById("brand-version");
+          if (verEl) verEl.textContent = "v" + String(data.version).replace(/^v/i, "");
+        }
         document.getElementById("sb-proto").textContent = String(data.mcpProtocolVersion || "2025-03-26");
         const spokes = Array.isArray(data.registeredSpokes) ? data.registeredSpokes : [];
         document.getElementById("sb-spoke").textContent = spokes.length ? spokes.join(", ") : "none";
@@ -1475,6 +1541,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
         renderMemories(Array.isArray(data.memories) ? data.memories : memoryItems);
         if ("pendingTier2" in data) updateTier2Banner(data.pendingTier2);
+        if ("pendingHeadphoneSwitch" in data) updateHeadphoneBanner(data.pendingHeadphoneSwitch);
         if ("rms" in data) updateRmsMeter(data.rms);
         if ("pairingActive" in data && latestPairingBundle) {
           latestPairingBundle.pairingActive = Boolean(data.pairingActive);
@@ -1605,6 +1672,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                   target.seq = stampedMsg.seq;
                 }
                 if (stampedMsg.timestampUtc) target.timestampUtc = stampedMsg.timestampUtc;
+                if (stampedMsg.turnFinal) target.turnFinal = true;
                 const tFeed = document.getElementById("transcript-feed");
                 const matchingRow = tFeed
                   ? Array.from(tFeed.children).find(
@@ -1633,6 +1701,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                   last.text = mergeTranscriptText(last.text, incText);
                   if (typeof stampedMsg.seq === "number") last.seq = stampedMsg.seq;
                   if (stampedMsg.timestampUtc) last.timestampUtc = stampedMsg.timestampUtc;
+                  if (stampedMsg.turnFinal) last.turnFinal = true;
                   const tFeed = document.getElementById("transcript-feed");
                   const streamKey = String(stampedMsg.role || "") + "|" + String(stampedMsg.source || "");
                   const lastNode = tFeed ? tFeed.lastElementChild : null;
@@ -1666,6 +1735,20 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               }
             }
             renderFeedItems();
+          } else if (msg.type === "transcript_final" && msg.turnId) {
+            const finalIdx = transcriptItems.findIndex(
+              (it) => it && it.type === "transcript" && it.turnId === msg.turnId
+            );
+            if (finalIdx >= 0) {
+              const target = transcriptItems[finalIdx];
+              target.turnFinal = true;
+              if (typeof msg.seq === "number" && msg.seq > (target.seq || 0)) {
+                target.seq = msg.seq;
+              }
+              if (typeof msg.timestampUtc === "string" && msg.timestampUtc.trim()) {
+                target.timestampUtc = msg.timestampUtc;
+              }
+            }
           } else if (msg.type === "tool_event") {
             const stampedTool = stampFeedItem(msg);
             toolItems.push(stampedTool);
@@ -1677,6 +1760,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             updateTier2Banner(msg);
           } else if (msg.type === "tier2_resolved") {
             updateTier2Banner(null);
+          } else if (msg.type === "headphone_switch_prompt") {
+            updateHeadphoneBanner(msg);
+          } else if (msg.type === "headphone_switch_resolved") {
+            updateHeadphoneBanner(null);
           } else if (msg.type === "memories_list") {
             renderMemories(msg.memories || []);
           } else if (msg.type === "memories_updated") {
@@ -1693,6 +1780,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const rem = Math.max(0, (tier2DeadlinePerfMs - nowPerf) / 1000);
           document.getElementById("tier2-countdown").textContent = rem.toFixed(1) + "s remaining";
           if (rem <= 0) updateTier2Banner(null);
+        }
+        if (headphoneDeadlinePerfMs > 0) {
+          const hpRem = Math.max(0, (headphoneDeadlinePerfMs - nowPerf) / 1000);
+          const hpCountEl = document.getElementById("headphone-countdown");
+          if (hpCountEl) hpCountEl.textContent = hpRem.toFixed(1) + "s remaining";
+          if (hpRem <= 0) updateHeadphoneBanner(null);
         }
         if (pairingDeadlinePerfMs > 0) {
           const pRem = Math.max(0, (pairingDeadlinePerfMs - nowPerf) / 1000);
@@ -1748,6 +1841,28 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("tier2-cancel-btn").addEventListener("click", () => {
         sendUiCmd({ type: "tier2_response", approved: false }, "cancel Tier-2 action");
       });
+      document.getElementById("headphone-approve-btn").addEventListener("click", () => {
+        sendUiCmd(
+          {
+            action: "headphone_response",
+            type: "headphone_response",
+            approved: true,
+            requestId: activeHeadphoneRequestId
+          },
+          "switch audio to headphones"
+        );
+      });
+      document.getElementById("headphone-decline-btn").addEventListener("click", () => {
+        sendUiCmd(
+          {
+            action: "headphone_response",
+            type: "headphone_response",
+            approved: false,
+            requestId: activeHeadphoneRequestId
+          },
+          "keep laptop speakers"
+        );
+      });
 
       function submitQuickCommand() {
         const input = document.getElementById("quick-command-input");
@@ -1779,15 +1894,33 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       document.getElementById("export-transcript-btn").addEventListener("click", () => {
         const mergedEvents = [];
+        let minTranscriptSeq = Infinity;
         for (const item of transcriptItems) {
           if (!item || typeof item !== "object") continue;
           const stamped = stampFeedItem(item);
           if (stamped.type === "transcript" && !String(stamped.text || "").trim()) continue;
+          if (
+            stamped.type === "transcript" &&
+            typeof stamped.seq === "number" &&
+            Number.isFinite(stamped.seq) &&
+            stamped.seq < minTranscriptSeq
+          ) {
+            minTranscriptSeq = stamped.seq;
+          }
           mergedEvents.push(stamped);
         }
+        const hasTranscripts = Number.isFinite(minTranscriptSeq);
         for (const t of toolItems) {
           if (!t || typeof t !== "object") continue;
           const st = stampFeedItem(t);
+          if (
+            hasTranscripts &&
+            typeof st.seq === "number" &&
+            Number.isFinite(st.seq) &&
+            st.seq < minTranscriptSeq
+          ) {
+            continue;
+          }
           mergedEvents.push({
             type: "tool",
             toolName: String(st.toolName || "unknown"),
@@ -1999,6 +2132,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 """
 
 
-def render_operator_console_html() -> str:
-    """Return the self-contained dark operator console HTML."""
-    return OPERATOR_CONSOLE_HTML
+def render_operator_console_html(version: str | None = None) -> str:
+    """Return the self-contained dark operator console HTML with resolved app version."""
+    resolved = (version if version is not None else get_app_version()).strip().lstrip("vV")
+    safe_ver = html.escape(resolved or "0.0.0", quote=True)
+    return OPERATOR_CONSOLE_HTML.replace("__OMNI_VERSION__", safe_ver)

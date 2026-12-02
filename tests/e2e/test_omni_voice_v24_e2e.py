@@ -1271,6 +1271,7 @@ def _text_turn_msg(
     in_text: str | None = None,
     out_text: str | None = None,
     turn_complete: bool = False,
+    interrupted: bool = False,
 ) -> types.LiveServerMessage:
     return types.LiveServerMessage(
         server_content=types.LiveServerContent(
@@ -1281,6 +1282,7 @@ def _text_turn_msg(
                 types.Transcription(text=out_text) if out_text is not None else None
             ),
             turn_complete=turn_complete,
+            interrupted=interrupted,
         )
     )
 
@@ -1359,7 +1361,7 @@ async def test_t1_f1_02_tool_response_strips_base64_after_verified_delivery(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_2", "screen.capture_safe", {"reason": "read visible code"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         assert len(_extract_jpeg_blobs_from_session(session)) >= 1
         assert len(session.tool_responses) == 1
@@ -1406,7 +1408,7 @@ async def test_t1_f1_04_full_voice_turn_hindi_screen_summary_logs_tool_event(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_4", "screen.capture_safe", {"reason": "Section D summary"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         assert len(_extract_jpeg_blobs_from_session(session)) >= 1
         snap = harness.orchestrator.build_ui_snapshot()
@@ -1475,7 +1477,7 @@ async def test_t1_f1_06_screen_capture_records_foreground_metadata_without_disco
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_6", "screen.capture_safe", {"reason": "check active doc"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         assert harness.live_client.connected is True
         assert not session.closed
@@ -2423,7 +2425,7 @@ async def test_t2_f1_02_stream_vision_failure_not_silently_claimed_as_streamed(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_err", "screen.capture_safe", {"reason": "check screen"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(failing_session, expected_count=1)
 
         assert len(failing_session.tool_responses) == 1
         resp_payload = failing_session.tool_responses[0][0].response
@@ -2478,7 +2480,7 @@ async def test_t2_f1_04_window_title_prompt_injection_neutralized_during_vision(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_inj", "screen.capture_safe", {"reason": "read notepad"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         ctx_instr = str(session.context_updates[-1]["system_instruction"] or "")
         assert "[TAG_STRIPPED]" in ctx_instr
@@ -2536,7 +2538,7 @@ async def test_t2_f1_06_large_1024px_jpeg_base64_excluded_from_ui_and_export(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_big", "screen.capture_safe", {"reason": "inspect large IDE"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
 
         tool_events = [e for e in harness.ui_events if e.get("type") == "tool_event"]
         assert len(tool_events) == 1
@@ -3329,7 +3331,7 @@ async def test_t3_01_f1_f5_vision_jpeg_and_chronological_transcript_export(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t3_01", "screen.capture_safe", {"reason": "summarize screen"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="Screen pe ARCHITECTURE.md khula hai.")
         )
@@ -3410,7 +3412,7 @@ async def test_t3_03_f3_f1_reconnect_after_1008_preserves_vision_and_identity(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t3_03", "screen.capture_safe", {"reason": "post-reconnect read"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
         assert len(_extract_jpeg_blobs_from_session(session)) >= 1
     finally:
         await harness.close()
@@ -3642,7 +3644,7 @@ async def test_t4_01_hindi_section_d_screen_vision_journey(tmp_path: Path) -> No
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t4_01", "screen.capture_safe", {"reason": "Section D summary"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="Aapki screen par Section D ke 4 decision gate questions ")
         )
@@ -3818,7 +3820,7 @@ async def test_t4_04_long_session_reconnect_context_updates_memory_and_identity(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t4_04_vis", "screen.capture_safe", {"reason": "post-reconnect"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
         assert len(_extract_jpeg_blobs_from_session(session)) >= 1
     finally:
         await harness.close()
@@ -3909,7 +3911,7 @@ async def test_t4_06_high_frequency_streaming_barge_in_snapshot_and_export_journ
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_hf_1", "screen.capture_safe", {"reason": "hf check"})
         )
-        await asyncio.sleep(0.04)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         for chunk in TranscriptReferenceFixtures.STREAM_CHUNK_SEQ:
             await harness.orchestrator.handle_live_message(_text_turn_msg(out_text=chunk))
         snap_1 = harness.orchestrator.build_ui_snapshot()
@@ -3922,7 +3924,7 @@ async def test_t4_06_high_frequency_streaming_barge_in_snapshot_and_export_journ
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_hf_2", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.04)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=2)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="YouTube tab band kar diya.")
         )
@@ -3996,5 +3998,119 @@ async def test_t4_07_zero_trust_privacy_fail_closed_and_audit_chain_journey(
         assert "[TAG_STRIPPED]" in payload
 
         assert verify_chain(harness.settings.audit_log_path) is True
+    finally:
+        await harness.close()
+
+
+async def test_t4_08_offline_turnfinal_distinct_ts_pruned_export_and_barge_in_isolation(
+    tmp_path: Path,
+) -> None:
+    """T4-08: Offline turnFinal+distinct ts, pruned export, and barge-in tail guard."""
+    harness = HubE2EHarness(tmp_path)
+    await harness.start(connect_live=True)
+    try:
+        # 1. Streamed Live assistant turn receives turnFinal via sc.turn_complete
+        await harness.orchestrator.handle_live_message(_text_turn_msg(in_text="Hi"))
+        await harness.orchestrator.handle_live_message(_text_turn_msg(out_text="Hello there!"))
+        await harness.orchestrator.handle_live_message(_text_turn_msg(turn_complete=True))
+        assert any(
+            e.get("type") == "transcript_final" and e.get("turnFinal") is True
+            for e in harness.ui_events
+        )
+
+        # 2. Barge-in during partial speech seals active turn & suppresses stale trailing chunk
+        await harness.orchestrator.handle_live_message(
+            _text_turn_msg(out_text="Aapka bahut-bahut ")
+        )
+        harness.orchestrator.ring_buffer.write(b"\x01\x00" * 960)
+        harness.fsm.transition(VoiceState.LISTENING, reason="test_listening")
+        harness.fsm.transition(VoiceState.STREAMING_AUDIO, reason="test_streaming")
+        harness.fsm.transition(VoiceState.MODEL_SPEAKING, reason="test_speaking")
+        assert await harness.orchestrator.trigger_manual_barge_in() is True
+        assert harness.orchestrator.ring_buffer.available_bytes() == 0
+        # Stale post-barge-in trailing delta must be suppressed (no split 2nd bubble)
+        await harness.orchestrator.handle_live_message(_text_turn_msg(out_text="dhanyavaad!"))
+        assert not any(
+            e.get("type") == "transcript" and "dhanyavaad" in str(e.get("text", ""))
+            for e in harness.ui_events
+        )
+        # Server interrupted ack clears suppression so subsequent turn plays normally
+        await harness.orchestrator.handle_live_message(_text_turn_msg(interrupted=True))
+        await harness.orchestrator.handle_live_message(
+            _text_turn_msg(out_text="Naya jawab.", turn_complete=True)
+        )
+        assert any(
+            e.get("type") == "transcript" and "Naya jawab." in str(e.get("text", ""))
+            for e in harness.ui_events
+        )
+
+        # 3. Offline voice turn emits turnFinal=True and strictly distinct millisecond timestamps
+        harness.orchestrator.circuit_breaker.trip("E2E test offline mode")
+        await harness.orchestrator.handle_offline_voice_turn(
+            pcm_audio=b"\x02\x00" * 320,
+            origin=ConfirmationOrigin.USER_MIC,
+        )
+        whisper_evs = [e for e in harness.ui_events if e.get("source") == "whisper"]
+        ollama_evs = [e for e in harness.ui_events if e.get("source") == "ollama"]
+        assert len(whisper_evs) == 1 and whisper_evs[0].get("turnFinal") is True
+        assert len(ollama_evs) == 1 and ollama_evs[0].get("turnFinal") is True
+        assert whisper_evs[0]["timestampUtc"] != ollama_evs[0]["timestampUtc"]
+
+        # 4. Console JSON export prunes orphaned tool_events older than min retained transcript seq
+        orphaned_tool = {
+            "type": "tool_event",
+            "toolName": "system.power",
+            "securityTier": "TIER_1",
+            "latencyMs": 1.0,
+            "ok": True,
+            "error": None,
+            "seq": 1,
+            "timestampUtc": "2026-12-01T14:00:00.000Z",
+        }
+        kept_tool = {
+            "type": "tool_event",
+            "toolName": "app.launch",
+            "securityTier": "TIER_1",
+            "latencyMs": 2.0,
+            "ok": True,
+            "error": None,
+            "seq": 200,
+            "timestampUtc": "2026-12-01T15:00:02.000Z",
+        }
+        transcript_1 = {
+            "type": "transcript",
+            "role": "user",
+            "text": "Open camera",
+            "source": "live_stt",
+            "turnId": "turn_keep_1",
+            "seq": 100,
+            "timestampUtc": "2026-12-01T15:00:00.000Z",
+            "turnFinal": True,
+        }
+        transcript_2 = {
+            "type": "transcript",
+            "role": "assistant",
+            "text": "Camera open kar diya hai.",
+            "source": "live_tts",
+            "turnId": "turn_keep_2",
+            "seq": 201,
+            "timestampUtc": "2026-12-01T15:00:03.000Z",
+        }
+        final_marker = {
+            "type": "transcript_final",
+            "turnId": "turn_keep_2",
+            "turnFinal": True,
+            "seq": 201,
+            "timestampUtc": "2026-12-01T15:00:03.000Z",
+        }
+        dom_res = await run_console_dom_e2e(
+            harness.app,
+            [orphaned_tool, transcript_1, kept_tool, transcript_2, final_marker],
+        )
+        exported = _assert_exported_timeline_valid(dom_res["exported"])
+        exported_tools = [e for e in exported if e["type"] == "tool"]
+        assert [e["toolName"] for e in exported_tools] == ["app.launch"]
+        exported_turn2 = next(e for e in exported if e.get("turnId") == "turn_keep_2")
+        assert exported_turn2.get("turnFinal") is True
     finally:
         await harness.close()

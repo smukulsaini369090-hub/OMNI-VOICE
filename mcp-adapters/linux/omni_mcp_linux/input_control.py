@@ -64,6 +64,7 @@ from shared_contracts.tool_schemas import (
     UiSearchInput,
     UiSearchMode,
     UiSearchOutput,
+    canonicalize_app_alias,
 )
 
 from omni_mcp_linux.dbus_bridge import LinuxToolError
@@ -170,6 +171,8 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "slack": ("slack",),
     "gedit": ("gedit",),
     "kate": ("kate",),
+    "camera": ("snapshot", "cheese", "kamoso"),
+    "webcam": ("snapshot", "cheese", "kamoso"),
     "settings": ("gnome-control-center", "systemsettings"),
 }
 
@@ -527,7 +530,7 @@ async def _default_app_launcher(target: str, launch_args: list[str]) -> tuple[in
 
 
 def _resolve_app_target(app_identifier: str) -> tuple[str, bool]:
-    ident_clean = app_identifier.strip()
+    ident_clean = canonicalize_app_alias(app_identifier)
     stem = _normalize_stem(ident_clean)
     if stem in ALLOWED_APP_ALIASES:
         for cand in ALLOWED_APP_ALIASES[stem]:

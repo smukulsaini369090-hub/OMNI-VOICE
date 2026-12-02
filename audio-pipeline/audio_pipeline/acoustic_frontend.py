@@ -517,6 +517,10 @@ class AcousticFrontend:
         self._speech_onset_streak = 0
         self._last_telemetry = self._empty_telemetry()
 
+    def reset_state(self) -> None:
+        """Alias for reset() clearing delayed AEC, HPF, adaptive floor, and AGC state."""
+        self.reset()
+
     def refresh_devices(self) -> DeviceProbeResult:
         """Re-run device probe safely and update cached status."""
         self._device_status = self._probe_fn()

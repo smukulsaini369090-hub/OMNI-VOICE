@@ -96,7 +96,7 @@ def _encode_scaled_jpeg(
         rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
     buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+    rgb.save(buf, format="JPEG", quality=jpeg_quality, subsampling=0, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return rgb.width, rgb.height, b64
 

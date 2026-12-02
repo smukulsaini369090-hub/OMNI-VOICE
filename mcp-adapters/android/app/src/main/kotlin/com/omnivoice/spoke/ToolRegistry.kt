@@ -2637,7 +2637,7 @@ class ToolRegistry(
             "screen.capture_safe" -> bridge.screenCaptureSafe(
                 reason = strOrNull(args, "reason") ?: "accessibility_target_unresolved",
                 maxDimensionPx = intOrNull(args, "maxDimensionPx") ?: 1024,
-                jpegQuality = intOrNull(args, "jpegQuality") ?: 75,
+                jpegQuality = intOrNull(args, "jpegQuality") ?: 85,
             )
             "shell.safe_run" -> bridge.shellSafeRun(
                 commandId = strOrNull(args, "commandId").orEmpty(),
@@ -2935,7 +2935,7 @@ class ToolRegistry(
             ),
             ToolSpec(
                 name = "ui.inspect",
-                description = "Inspect the active window's accessibility UI tree (UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction.",
+                description = "Inspect ONLY the active window's visible accessibility UI tree (UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction; cannot inspect browser DevTools console errors, JavaScript memory, network payloads, or unexported/on-disk files.",
                 securityTier = SecurityTier.TIER_1,
                 defaultScheduling = SchedulingPolicy.WHEN_IDLE,
                 timeoutMs = 3000,

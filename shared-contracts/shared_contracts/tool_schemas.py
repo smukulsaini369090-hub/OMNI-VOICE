@@ -15,6 +15,36 @@ from shared_contracts.security_types import (
     strict_enum_validator,
 )
 
+_APP_ALIAS_CANONICAL_MAP: dict[str, str] = {
+    "camera": "camera",
+    "on camera": "camera",
+    "oncamera": "camera",
+    "open camera": "camera",
+    "opencamera": "camera",
+    "start camera": "camera",
+    "launch camera": "camera",
+    "turn on camera": "camera",
+    "windows camera": "camera",
+    "windowscamera": "camera",
+    "camera app": "camera",
+    "webcam": "camera",
+    "camera kholo": "camera",
+    "camera chalu karo": "camera",
+    "कैमरा": "camera",
+    "ओपन कैमरा": "camera",
+    "कैमरा खोलो": "camera",
+    "कैमरा ऑन करो": "camera",
+    "microsoft.windows.camera:": "camera",
+}
+
+
+def canonicalize_app_alias(app_identifier: str) -> str:
+    """Normalize localized or conversational app aliases (e.g. 'Open camera', 'ओपन कैमरा')."""
+    cleaned = " ".join(str(app_identifier or "").strip().strip("\"'").split())
+    lookup = cleaned.rstrip(".,!?।").strip()
+    mapped = _APP_ALIAS_CANONICAL_MAP.get(lookup.casefold())
+    return mapped if mapped is not None else cleaned
+
 
 class AppFocusAction(StrEnum):
     FOCUS = "focus"
@@ -458,7 +488,7 @@ class FileSearchOutput(StrictBaseModel):
 class ScreenCaptureSafeInput(StrictBaseModel):
     reason: str = Field(default="accessibility_target_unresolved", min_length=3, max_length=200)
     max_dimension_px: int = Field(alias="maxDimensionPx", default=1024, ge=256, le=1024)
-    jpeg_quality: int = Field(alias="jpegQuality", default=75, ge=40, le=85)
+    jpeg_quality: int = Field(alias="jpegQuality", default=85, ge=40, le=85)
 
 
 class ScreenCaptureSafeOutput(StrictBaseModel):
@@ -790,8 +820,10 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="ui.inspect",
         description=(
-            "Inspect the active window's accessibility UI tree "
-            "(UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction."
+            "Inspect ONLY the active window's visible accessibility UI tree "
+            "(UIA/AccessibilityService/AXUIElement/AT-SPI) with privacy redaction; "
+            "cannot inspect browser DevTools console errors, JavaScript memory, "
+            "network payloads, or unexported/on-disk files."
         ),
         security_tier=SecurityTier.TIER_1,
         conditional_tier_rules=(

@@ -251,20 +251,93 @@ def _default_night_light_reader() -> ControlToggleState:
         )
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
             raw, _ = winreg.QueryValueEx(key, "Data")
-        if isinstance(raw, (bytes, bytearray)) and len(raw) > 25:
-            # CloudStore bluelightreduction header toggles active state at offset 18 (0x15 vs 0x13).
+        if isinstance(raw, (bytes, bytearray)) and len(raw) >= 19:
+            # CloudStore bluelightreduction header toggles active state at offset 18 (0x15 vs 0x13)
+            # and Windows 11 inserts 0x10 0x00 at bytes 23:25 when Night Light is enabled.
             if raw[18] == 0x15:
                 return ControlToggleState.ON
             if raw[18] == 0x13:
                 return ControlToggleState.OFF
+            if len(raw) >= 25 and bytes(raw[23:25]) == b"\x10\x00":
+                return ControlToggleState.ON
+            if len(raw) >= 25 and bytes(raw[19:23]) == b"\x43\x42\x01\x00":
+                return ControlToggleState.OFF
         return ControlToggleState.UNKNOWN
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ControlToggleState.UNKNOWN
 
 
-def _read_uia_toggle_state(control: Any) -> ControlToggleState:
+def _suppress_uiautomation_file_log(auto_mod: Any) -> None:
+    """Disable uiautomation's default @AutomationLog.txt file logger."""
+    logger_cls: Any = getattr(auto_mod, "Logger", None)
+    if logger_cls is None:
+        return
+    set_log_file = getattr(logger_cls, "SetLogFile", None)
+    if callable(set_log_file):
+        set_log_file("")
+    if getattr(logger_cls, "FilePath", None):
+        logger_cls.FilePath = ""
+
+
+def _get_toggle_pattern(control: Any, auto_mod: Any | None = None) -> Any:
+    get_toggle = getattr(control, "GetTogglePattern", None)
+    if callable(get_toggle):
+        pat = get_toggle()
+        if pat is not None:
+            return pat
+    get_pattern = getattr(control, "GetPattern", None)
+    pattern_ids = getattr(auto_mod, "PatternId", None) if auto_mod is not None else None
+    toggle_pat_id = getattr(pattern_ids, "TogglePattern", None)
+    if callable(get_pattern) and toggle_pat_id is not None:
+        return get_pattern(toggle_pat_id)
+    return None
+
+
+def _get_invoke_pattern(control: Any, auto_mod: Any | None = None) -> Any:
+    get_invoke = getattr(control, "GetInvokePattern", None)
+    if callable(get_invoke):
+        pat = get_invoke()
+        if pat is not None:
+            return pat
+    get_pattern = getattr(control, "GetPattern", None)
+    pattern_ids = getattr(auto_mod, "PatternId", None) if auto_mod is not None else None
+    invoke_pat_id = getattr(pattern_ids, "InvokePattern", None)
+    if callable(get_pattern) and invoke_pat_id is not None:
+        return get_pattern(invoke_pat_id)
+    return None
+
+
+def _has_non_zero_bounds(control: Any) -> bool:
+    rect: Any = getattr(control, "BoundingRectangle", None)
+    if rect is None:
+        return False
+    if isinstance(rect, tuple) and len(rect) == 4:
+        left, top, right, bottom = rect
+        return bool(int(right) > int(left) and int(bottom) > int(top))
+    width_attr = getattr(rect, "width", None)
+    height_attr = getattr(rect, "height", None)
+    if width_attr is not None and height_attr is not None:
+        width = int(width_attr() if callable(width_attr) else width_attr)
+        height = int(height_attr() if callable(height_attr) else height_attr)
+        return width > 0 and height > 0
+    left_attr = getattr(rect, "left", None)
+    top_attr = getattr(rect, "top", None)
+    right_attr = getattr(rect, "right", None)
+    bottom_attr = getattr(rect, "bottom", None)
+    if (
+        left_attr is not None
+        and top_attr is not None
+        and right_attr is not None
+        and bottom_attr is not None
+    ):
+        return bool(int(right_attr) > int(left_attr) and int(bottom_attr) > int(top_attr))
+    return False
+
+
+def _read_uia_toggle_state(control: Any, auto_mod: Any | None = None) -> ControlToggleState:
+    pat: Any = None
     try:
-        pat = control.GetTogglePattern()
+        pat = _get_toggle_pattern(control, auto_mod)
         if pat is not None:
             t_state = int(getattr(pat, "ToggleState", -1))
             if t_state == 1:
@@ -273,7 +346,94 @@ def _read_uia_toggle_state(control: Any) -> ControlToggleState:
                 return ControlToggleState.OFF
     except Exception as exc:
         _LOGGER.debug("windows.uia_toggle_state_unavailable", error=str(exc))
+    finally:
+        if pat is not None:
+            del pat
     return ControlToggleState.UNKNOWN
+
+
+def _find_quick_settings_panel(root: Any) -> Any:
+    for child in root.GetChildren():
+        name = str(getattr(child, "Name", "") or "")
+        low = name.lower()
+        if "quick settings" in low or "control center" in low or "action center" in low:
+            return child
+    return None
+
+
+def _is_control_enabled_and_focusable(control: Any) -> bool:
+    return bool(getattr(control, "IsEnabled", True)) and bool(
+        getattr(control, "IsKeyboardFocusable", True)
+    )
+
+
+def _resolve_toggle_descendant(
+    container: Any, auto_mod: Any
+) -> tuple[Any | None, Any | None]:
+    """Return (ready_toggle_ctrl, fallback_toggle_ctrl) inside a matched tile container."""
+    toggle_pat = _get_toggle_pattern(container, auto_mod)
+    if toggle_pat is not None:
+        del toggle_pat
+        if _is_control_enabled_and_focusable(container):
+            return container, container
+        return None, container
+
+    desc_stack: list[Any] = list(container.GetChildren())
+    visited = 0
+    unready_match: Any = None
+    try:
+        while desc_stack and visited < 32:
+            desc = desc_stack.pop(0)
+            visited += 1
+            desc_pat = _get_toggle_pattern(desc, auto_mod)
+            if desc_pat is not None:
+                del desc_pat
+                if _is_control_enabled_and_focusable(desc):
+                    return desc, desc
+                if unready_match is None:
+                    unready_match = desc
+            for sub in desc.GetChildren():
+                desc_stack.append(sub)
+        return None, unready_match
+    finally:
+        desc_stack.clear()
+
+
+def _find_ready_quick_settings_tile(
+    panel: Any, aliases_low: tuple[str, ...], auto_mod: Any
+) -> tuple[Any | None, Any | None]:
+    """Search Quick Settings panel via BFS for an enabled, focusable, actionable tile."""
+    stack: list[Any] = [panel]
+    visited = 0
+    best_unready: Any = None
+    try:
+        while stack and visited < 250:
+            cur = stack.pop(0)
+            visited += 1
+            c_name = str(getattr(cur, "Name", "") or "").strip()
+            c_low = c_name.lower()
+            if c_low and any(c_low == a or c_low.startswith(a) for a in aliases_low):
+                ready_toggle, any_toggle = _resolve_toggle_descendant(cur, auto_mod)
+                if ready_toggle is not None:
+                    return ready_toggle, ready_toggle
+                if any_toggle is not None:
+                    if best_unready is None:
+                        best_unready = any_toggle
+                else:
+                    if _is_control_enabled_and_focusable(cur):
+                        if _has_non_zero_bounds(cur):
+                            return cur, cur
+                        inv_pat = _get_invoke_pattern(cur, auto_mod)
+                        if inv_pat is not None:
+                            del inv_pat
+                            return cur, cur
+                    if best_unready is None:
+                        best_unready = cur
+            for sub in cur.GetChildren():
+                stack.append(sub)
+        return None, best_unready
+    finally:
+        stack.clear()
 
 
 def _default_quick_settings_sync(
@@ -307,27 +467,42 @@ def _default_quick_settings_sync(
 
     with com_thread_scope():
         auto: Any = importlib.import_module("uiautomation")
-        # Open Windows 11 Quick Settings flyout via Win+A
-        send_shortcut_steps_win32(
-            [
-                ShortcutKeyStep(vk=VK_LWIN, is_key_up=False),
-                ShortcutKeyStep(vk=ord("A"), is_key_up=False),
-                ShortcutKeyStep(vk=ord("A"), is_key_up=True),
-                ShortcutKeyStep(vk=VK_LWIN, is_key_up=True),
-            ]
-        )
-        time.sleep(0.32)
+        _suppress_uiautomation_file_log(auto)
+        aliases_low = tuple(a.lower() for a in aliases)
+        root: Any = auto.GetRootControl()
         panel: Any = None
-        root = auto.GetRootControl()
+        found_ctrl: Any = None
+        last_candidate: Any = None
+        toggle_pattern: Any = None
+        invoke_pattern: Any = None
         try:
-            for child in root.GetChildren():
-                name = str(getattr(child, "Name", "") or "")
-                low = name.lower()
-                if "quick settings" in low or "control center" in low or "action center" in low:
-                    panel = child
-                    break
+            panel = _find_quick_settings_panel(root)
             if panel is None:
-                _press_escape()
+                # Open Windows 11 Quick Settings flyout via Win+A only if not already open.
+                send_shortcut_steps_win32(
+                    [
+                        ShortcutKeyStep(vk=VK_LWIN, is_key_up=False),
+                        ShortcutKeyStep(vk=ord("A"), is_key_up=False),
+                        ShortcutKeyStep(vk=ord("A"), is_key_up=True),
+                        ShortcutKeyStep(vk=VK_LWIN, is_key_up=True),
+                    ]
+                )
+
+            poll_deadline = time.monotonic() + 1.5
+            while True:
+                if panel is None:
+                    panel = _find_quick_settings_panel(root)
+                if panel is not None:
+                    found_ctrl, cand = _find_ready_quick_settings_tile(panel, aliases_low, auto)
+                    if cand is not None:
+                        last_candidate = cand
+                    if found_ctrl is not None:
+                        break
+                if time.monotonic() >= poll_deadline:
+                    break
+                time.sleep(0.06)
+
+            if panel is None:
                 return QuickSettingsOutcome(
                     ok=False,
                     state=ControlToggleState.UNKNOWN,
@@ -336,23 +511,30 @@ def _default_quick_settings_sync(
                     detail="Windows Quick Settings panel did not open.",
                 )
 
-            found_ctrl: Any = None
-            stack: list[Any] = [panel]
-            visited = 0
-            aliases_low = tuple(a.lower() for a in aliases)
-            while stack and visited < 120:
-                cur = stack.pop(0)
-                visited += 1
-                c_name = str(getattr(cur, "Name", "") or "").strip()
-                c_low = c_name.lower()
-                if c_low and any(c_low == a or c_low.startswith(a) for a in aliases_low):
-                    found_ctrl = cur
-                    break
-                for sub in cur.GetChildren():
-                    stack.append(sub)
-
             if found_ctrl is None:
+                if action == ControlCenterAction.STATUS and last_candidate is not None:
+                    status_state = _read_uia_toggle_state(last_candidate, auto)
+                    _press_escape()
+                    return QuickSettingsOutcome(
+                        ok=True,
+                        state=status_state,
+                        changed=False,
+                        already_in_state=False,
+                        detail=f"{aliases[0]} is currently {status_state.value}.",
+                    )
                 _press_escape()
+                if last_candidate is not None:
+                    before_state = _read_uia_toggle_state(last_candidate, auto)
+                    return QuickSettingsOutcome(
+                        ok=False,
+                        state=before_state,
+                        changed=False,
+                        already_in_state=False,
+                        detail=(
+                            f"Quick Settings tile '{aliases[0]}' did not become "
+                            "enabled/actionable before timeout."
+                        ),
+                    )
                 return QuickSettingsOutcome(
                     ok=False,
                     state=ControlToggleState.UNAVAILABLE,
@@ -361,7 +543,7 @@ def _default_quick_settings_sync(
                     detail=f"Quick Settings tile '{aliases[0]}' is unavailable or hidden.",
                 )
 
-            before_state = _read_uia_toggle_state(found_ctrl)
+            before_state = _read_uia_toggle_state(found_ctrl, auto)
             if action == ControlCenterAction.STATUS:
                 _press_escape()
                 return QuickSettingsOutcome(
@@ -396,27 +578,71 @@ def _default_quick_settings_sync(
                     detail=f"{aliases[0]} is already {before_state.value}.",
                 )
 
-            try:
+            invoked = False
+            toggle_pattern = _get_toggle_pattern(found_ctrl, auto)
+            if toggle_pattern is not None:
+                try:
+                    toggle_pattern.Toggle(waitTime=0.1)
+                except TypeError:
+                    toggle_pattern.Toggle()
+                invoked = True
+            elif _has_non_zero_bounds(found_ctrl):
                 found_ctrl.Click(simulateMove=False)
-            except Exception:  # noqa: BLE001
-                pat = found_ctrl.GetTogglePattern()
-                if pat is not None:
-                    pat.Toggle()
-                else:
-                    found_ctrl.GetInvokePattern().Invoke()
-            time.sleep(0.15)
-            after_state = _read_uia_toggle_state(found_ctrl)
-            if after_state == ControlToggleState.UNKNOWN:
-                after_state = desired
+                invoked = True
+            else:
+                invoke_pattern = _get_invoke_pattern(found_ctrl, auto)
+                if invoke_pattern is not None:
+                    try:
+                        invoke_pattern.Invoke(waitTime=0.1)
+                    except TypeError:
+                        invoke_pattern.Invoke()
+                    invoked = True
+
+            if not invoked:
+                _press_escape()
+                return QuickSettingsOutcome(
+                    ok=False,
+                    state=before_state,
+                    changed=False,
+                    already_in_state=False,
+                    detail=(
+                        f"Quick Settings tile '{aliases[0]}' cannot be toggled "
+                        "(no TogglePattern and non-clickable bounds)."
+                    ),
+                )
+
+            after_deadline = time.monotonic() + 0.6
+            after_state = _read_uia_toggle_state(found_ctrl, auto)
+            while after_state != desired:
+                if time.monotonic() >= after_deadline:
+                    break
+                time.sleep(0.06)
+                after_state = _read_uia_toggle_state(found_ctrl, auto)
+
             _press_escape()
+            if after_state == desired:
+                return QuickSettingsOutcome(
+                    ok=True,
+                    state=after_state,
+                    changed=(after_state != before_state),
+                    already_in_state=False,
+                    detail=f"{aliases[0]} set to {after_state.value} via Quick Settings.",
+                )
             return QuickSettingsOutcome(
-                ok=True,
+                ok=False,
                 state=after_state,
-                changed=True,
+                changed=False,
                 already_in_state=False,
-                detail=f"{aliases[0]} set to {after_state.value} via Quick Settings.",
+                detail=(
+                    f"{aliases[0]} remained {after_state.value} after Quick Settings toggle "
+                    f"(expected {desired.value})."
+                ),
             )
         finally:
+            del invoke_pattern
+            del toggle_pattern
+            del last_candidate
+            del found_ctrl
             del panel
             del root
             gc.collect(0)
@@ -911,6 +1137,127 @@ class WindowsControlCenterController:
                 detail=f"{target.value.replace('_', ' ').title()} is already {known_state.value}.",
                 toggles=[],
                 settings_uri_opened=None,
+            )
+
+        if target == ControlCenterTarget.NIGHT_LIGHT and action in {
+            ControlCenterAction.ON,
+            ControlCenterAction.OFF,
+            ControlCenterAction.TOGGLE,
+        }:
+            nl_desired_state: ControlToggleState | None = (
+                ControlToggleState.ON
+                if action == ControlCenterAction.ON
+                else ControlToggleState.OFF
+                if action == ControlCenterAction.OFF
+                else (
+                    ControlToggleState.OFF
+                    if known_state == ControlToggleState.ON
+                    else ControlToggleState.ON
+                    if known_state == ControlToggleState.OFF
+                    else None
+                )
+            )
+            max_attempts = (
+                2 if (self._platform_name == "win32" or self._qs_executor is not None) else 1
+            )
+            last_qs = QuickSettingsOutcome(
+                ok=False,
+                state=ControlToggleState.UNKNOWN,
+                changed=False,
+                already_in_state=False,
+                detail="Night Light toggle was not attempted.",
+            )
+            last_verified_state = (
+                known_state if known_state is not None else ControlToggleState.UNKNOWN
+            )
+            attempts_run = 0
+            for _attempt in range(max_attempts):
+                attempts_run += 1
+                qs_res = await self._invoke_qs(target, action)
+                last_qs = qs_res
+
+                post_nl = await asyncio.to_thread(self._night_light_reader)
+                if (
+                    self._night_light_reader is _default_night_light_reader
+                    and qs_res.ok
+                    and nl_desired_state is not None
+                    and post_nl in {ControlToggleState.ON, ControlToggleState.OFF}
+                    and post_nl != nl_desired_state
+                ):
+                    loop = asyncio.get_running_loop()
+                    nl_deadline = loop.time() + 0.3
+                    while post_nl != nl_desired_state and loop.time() < nl_deadline:
+                        await asyncio.sleep(0.06)
+                        post_nl = await asyncio.to_thread(self._night_light_reader)
+                        if post_nl not in {ControlToggleState.ON, ControlToggleState.OFF}:
+                            break
+
+                verified_state: ControlToggleState
+                if post_nl in {ControlToggleState.ON, ControlToggleState.OFF}:
+                    verified_state = post_nl
+                    effective_desired = nl_desired_state
+                    if (
+                        effective_desired is None
+                        and qs_res.ok
+                        and qs_res.state in {ControlToggleState.ON, ControlToggleState.OFF}
+                    ):
+                        effective_desired = qs_res.state
+                    verified_ok = (
+                        effective_desired is not None and verified_state == effective_desired
+                    ) or (effective_desired is None and qs_res.ok)
+                else:
+                    verified_state = qs_res.state
+                    if nl_desired_state is not None:
+                        verified_ok = qs_res.ok and qs_res.state == nl_desired_state
+                    else:
+                        verified_ok = qs_res.ok and qs_res.state in {
+                            ControlToggleState.ON,
+                            ControlToggleState.OFF,
+                        }
+
+                last_verified_state = verified_state
+                if verified_ok:
+                    changed_flag = (
+                        verified_state != known_state
+                        if known_state in {ControlToggleState.ON, ControlToggleState.OFF}
+                        else qs_res.changed
+                    )
+                    return SystemControlCenterOutput(
+                        executed=True,
+                        changed=changed_flag,
+                        already_in_state=False,
+                        target=target.value,
+                        action=action.value,
+                        state=verified_state,
+                        method_used="win_quick_settings_uia",
+                        detail=f"Night light verified {verified_state.value}.",
+                        toggles=[],
+                        settings_uri_opened=None,
+                    )
+
+            err_code = (
+                ToolErrorCode.UNSUPPORTED_ON_PLATFORM
+                if last_qs.state == ControlToggleState.UNAVAILABLE
+                else ToolErrorCode.TARGET_NOT_FOUND
+                if (
+                    not last_qs.ok
+                    and (
+                        "did not open" in last_qs.detail.lower()
+                        or "unavailable" in last_qs.detail.lower()
+                    )
+                )
+                else ToolErrorCode.INTERNAL_ERROR
+            )
+            expected_label = nl_desired_state.value if nl_desired_state is not None else "toggled"
+            raise WindowsToolError(
+                err_code,
+                (
+                    f"Night Light verification failed after {attempts_run} attempt(s): "
+                    f"expected '{expected_label}' but observed '{last_verified_state.value}' "
+                    f"({last_qs.detail})."
+                ),
+                retryable=False,
+                remediation_hint="Try action='open_settings' for night_light.",
             )
 
         qs_res = await self._invoke_qs(target, action)
