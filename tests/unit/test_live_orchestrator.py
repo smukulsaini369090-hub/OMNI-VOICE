@@ -1154,15 +1154,27 @@ async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
         policy_engine=PolicyEngine(audit_logger=HashChainedAuditLogger(settings.audit_log_path)),
     )
 
+    async def _wait_for_call_response(call_id: str) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        while loop.time() < deadline:
+            for batch in fake_session.tool_responses:
+                for item in batch:
+                    if item.id == call_id and isinstance(item.response, dict):
+                        return dict(item.response)
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"Timed out waiting for tool response {call_id!r}")
+
     try:
         # Gemini retries failing app.focus 5 times in one turn -> spoke invoked at most twice
         for idx in range(5):
+            call_id = f"call_loop_{idx}"
             await orchestrator.handle_live_message(
                 types.LiveServerMessage(
                     tool_call=types.LiveServerToolCall(
                         function_calls=[
                             types.FunctionCall(
-                                id=f"call_loop_{idx}",
+                                id=call_id,
                                 name="app.focus",
                                 args={"action": "close", "targetQuery": "Instagram"},
                             )
@@ -1170,14 +1182,10 @@ async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
                     )
                 )
             )
-            await asyncio.sleep(0.02)
+            await _wait_for_call_response(call_id)
 
         assert focus_calls == 2
-        fifth_resp = next(
-            r[0].response
-            for r in fake_session.tool_responses
-            if r[0].id == "call_loop_4"
-        )
+        fifth_resp = await _wait_for_call_response("call_loop_4")
         assert fifth_resp["ok"] is False
         assert "Loop guard stopped repeating" in fifth_resp["error"]["message"]
 
@@ -1196,7 +1204,7 @@ async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
                 )
             )
         )
-        await asyncio.sleep(0.02)
+        await _wait_for_call_response("call_loop_reset")
         assert focus_calls == 3
 
         # Tier-2 cryptographic nonce is redacted from outbound Gemini FunctionResponse
@@ -1213,14 +1221,9 @@ async def test_run_proposed_tool_call_halts_retry_loop_and_redacts_tier2_nonce(
                 )
             )
         )
-        await asyncio.sleep(0.02)
+        t2_resp = await _wait_for_call_response("call_t2_redact")
         assert orchestrator.pending_challenge is not None
         real_nonce = orchestrator.pending_challenge.challenge.nonce
-        t2_resp = next(
-            r[0].response
-            for r in fake_session.tool_responses
-            if r[0].id == "call_t2_redact"
-        )
         assert t2_resp["confirmationChallenge"]["nonce"] == "[USER_VOICE_OR_UI_ONLY]"
         assert t2_resp["confirmationChallenge"]["nonce"] != real_nonce
     finally:

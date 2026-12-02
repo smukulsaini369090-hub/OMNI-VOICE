@@ -246,7 +246,11 @@ def com_thread_scope() -> Iterator[None]:
     if sys.platform != "win32":
         yield
         return
-    import comtypes
+    try:
+        import comtypes
+    except ImportError:
+        yield
+        return
 
     initialized = False
     try:

@@ -2339,7 +2339,13 @@ async def test_t1_f6_04_duplicated_prefix_and_body_text_deduplicated(tmp_path: P
 def test_t1_f6_05_genuine_security_and_vip_emergency_remain_critical(tmp_path: Path) -> None:
     """T1-F6-05: Genuine security alerts and VIP emergencies still classify as CRITICAL."""
     _ = tmp_path
-    worker = NotificationTriageWorker(vip_senders={"Mom"})
+    guard = FocusGuard(
+        foreground_probe=lambda: ("notepad.exe", "notes.txt", False),
+        mic_active_probe=lambda: False,
+        dnd_probe=lambda: False,
+        process_list_probe=lambda: (),
+    )
+    worker = NotificationTriageWorker(focus_guard=guard, vip_senders={"Mom"})
     sec = worker.ingest(
         RawNotification(
             app_name="Windows Security",
