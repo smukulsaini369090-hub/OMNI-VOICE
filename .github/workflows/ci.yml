@@ -27,7 +27,7 @@ jobs:
       JACK_NO_START_SERVER: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install headless audio and network tools (Ubuntu)
         if: runner.os == 'Linux'
@@ -43,7 +43,7 @@ jobs:
           pactl load-module module-null-sink sink_name=omni_null_sink sink_properties=device.description=OmniNullSink || true
 
       - name: Set up uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@3259c6206f993105e3a61b142c2d97bf4b9ef83d # v7.1.0
         with:
           python-version: "3.12"
           enable-cache: true
@@ -159,7 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
 

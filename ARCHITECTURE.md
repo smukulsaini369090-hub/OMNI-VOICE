@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — OMNI-VOICE System Blueprint
 
-**Status:** Active Architecture (v2.4.0 — 21 Universal MCP Tools)  
+**Status:** Active Architecture (v2.5.0 — 21 Universal MCP Tools)  
 **Target Latency:** `< 800 ms` End-to-End Voice Turn (`< 100 ms` Barge-In Halt, `< 150 ms` Local MCP Tool Dispatch)  
 **Target Platforms:** Windows 11, Android 14+ (API 34/35), macOS 14+, Linux (Wayland & X11)
 

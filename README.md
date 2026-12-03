@@ -5,7 +5,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 
 <p align="center">
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.4.0-0A7EA4" alt="Version v2.4.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.5.0-0A7EA4" alt="Version v2.5.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
@@ -28,8 +28,8 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 - **7-state FSM (`< 100 ms` Barge-In Audio Pipeline):** Deterministic `640 B` (`20 ms`) `16 kHz` capture frames pass through AEC/NS/AGC, `openWakeWord` ONNX (`< 2%` idle CPU), and `Silero VAD` ONNX. Playback runs over a lock-free SPSC `RingBufferPCM` (`24 kHz`), flushing in `< 50 ms`, halting audio output in `< 100 ms`, and cancelling in-flight `NON_BLOCKING` tools on `BidiGenerateContentToolCallCancellation`.
 - **Universal 21-Tool MCP (`2025-03-26`) Cross-Platform Spokes:** Same-host desktop spokes (`Windows`, `macOS`, `Linux`) run over local `stdio` JSON-RPC 2.0; the Android 14+ companion connects over **TLS 1.3 Streamable HTTP (`/mcp`)** with `Mcp-Session-Id` + Bearer/mTLS auth and a dedicated binary `/ws/audio` WebSocket. Legacy `/sse` is disabled and returns HTTP `410 Gone`.
 - **Devanagari / Hinglish / English Tier-2 Confirmations & Zero-Lie Anti-Bluff Guard:** Supports multilingual spoken confirmation/cancellation for sensitive actions (`system.power`, radio kill-switches, `input.dictate(pressEnter=true)`) with `ACTION_NOT_EXECUTED_YET` tool receipt guardrails so unexecuted actions are never claimed as complete.
-- **SQLite WAL Memory, Self-Service Settings & Hot-Reload:** `SessionResumptionConfig` handles, `memory.remember`/`memory.recall`, and Operator Console **Settings & Policies** (Weather City/Coordinates, Custom HTTPS RSS Feeds, Tier-1 App Allowlist, and Additive Privacy Blocklist) persist in SQLite WAL (`data/omni_voice.db`) and hot-reload into `NewsBriefingWorker`, `PolicyEngine`, `PrivacyFilter`, and desktop MCP spokes without restarting the Hub.
-- **Windows System Tray, Zero-Terminal `.exe` & QR TLS Pairing:** Run headlessly in the Windows System Tray (`scripts/tray_app.py`), compile the native `.NET` zero-terminal **`OMNI-VOICE.exe`** launcher (`scripts/OmniVoiceLauncher.cs`), monitor & configure live state in the dark **Operator Console** (`/` + `/ws/ui`), and pair Android devices over a **5-minute QR TLS** window (`core_hub/pairing.py`).
+- **SQLite WAL Memory, Self-Service Settings & Accessibility Mode:** `SessionResumptionConfig` handles, `memory.remember`/`memory.recall`, Operator Console **Settings & Policies** (Weather City/Coordinates, Custom HTTPS RSS Feeds, Tier-1 App Allowlist, Additive Privacy Blocklist, plus **Accessibility & Hotkeys** with High Contrast, `100%`/`115%`/`130%` scaling, Verbose Audio Readback, and live-rebound hotkeys) persist in SQLite WAL (`data/omni_voice.db`) and hot-reload without restarting the Hub.
+- **Zero-Friction Setup Wizard, Encrypted Key Vault, Tray Watchdog & QR Auto-Certs:** First-run **Setup & Diagnostics** drawer encrypts pasted Gemini keys at rest in Windows DPAPI / POSIX `0600` AES-GCM (`data/vault.bin`, `core_hub/secret_store.py`), 1-click **Pair Android** auto-mints SAN-matched ECDSA P-256 TLS certs (`core_hub/pairing.py`), and `scripts/tray_app.py` + `start_omni_voice.ps1` supervise the Hub with bounded crash recovery (`OMNI-VOICE.exe`), backed by automated GitHub Release APK & Windows Portable ZIP workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
 ---
 
@@ -145,7 +145,7 @@ Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchm
 
 *\*`simulated_full_e2e_active_turn` combines measured local orchestrator/audio hot-path timing with the configured cloud uplink/TTFB/downlink latency model.*
 
-- **Static, Test & Zero-Stub Gates:** `581` automated tests passing (`pytest`), `scripts/check_zero_stubs.py --strict-dirs` (`violationCount=0` across `71` scanned files), `ruff check .`, `mypy --strict` (Windows & Linux), `bandit -ll`, `trivy`, `semgrep`, and `gitleaks` secret scanning run cleanly ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- **Static, Test & Zero-Stub Gates:** Automated unit, contract parity, latency, and browser E2E checks (`pytest`), `scripts/check_zero_stubs.py --strict-dirs` (`violationCount=0`), `ruff check .`, `mypy --strict` (Windows & Linux), `bandit -ll`, `trivy`, `semgrep`, and `gitleaks` secret scanning run cleanly ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 
@@ -263,5 +263,5 @@ uv run pytest -v
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
-- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.4.0`
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.5.0`
 - [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini

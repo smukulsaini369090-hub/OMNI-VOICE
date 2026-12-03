@@ -19,6 +19,7 @@ import httpx
 import structlog
 from audio_pipeline import DesktopAudioConfig, DesktopAudioEngine, DesktopHotkeyManager
 from audio_pipeline.acoustic_frontend import DeviceProbeResult, probe_audio_devices
+from audio_pipeline.hotkeys import HOTKEY_ACTION_DEFAULTS, validate_hotkey_map
 from audio_pipeline.wire_spec import INPUT_FRAME_BYTES, OUTPUT_FRAME_BYTES, slice_pcm_frames
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -40,14 +41,21 @@ from workers.news_briefing import (
 
 from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
+from core_hub.key_manager import normalize_and_repair_key
 from core_hub.mcp_router import build_host_stdio_spoke_client
 from core_hub.memory_store import (
     CustomPrivacyRuleRecord,
     CustomRssFeedRecord,
     SettingsResetSection,
 )
+from core_hub.model_router import default_fetch_ollama_tags
 from core_hub.orchestrator import OmniOrchestrator
-from core_hub.pairing import PairingWindowManager, build_pairing_qr_bundle
+from core_hub.pairing import (
+    PairingWindowManager,
+    build_pairing_qr_bundle,
+    ensure_pairing_tls_certs,
+)
+from core_hub.secret_store import EncryptedSecretVault, default_vault_backend
 from core_hub.version import get_app_version
 
 
@@ -103,6 +111,51 @@ class _SettingsResetRequest(BaseModel):
     section: SettingsResetSection = "all"
 
 
+class _AccessibilitySettingsRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    highContrast: bool = False
+    fontScale: int = 100
+    verboseAudioReadback: bool = False
+    hotkeys: dict[str, str] = Field(default_factory=lambda: dict(HOTKEY_ACTION_DEFAULTS))
+
+
+class _OnboardingKeySaveRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    apiKey: str = Field(min_length=1, max_length=320)
+    label: str = Field(default="", max_length=64)
+
+
+class _OnboardingAudioDefaultsRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    inputDevice: str | None = Field(default=None, max_length=160)
+    outputDevice: str | None = Field(default=None, max_length=160)
+
+
+def _inspect_local_models_status() -> dict[str, Any]:
+    """Perform fast non-blocking inspection of local ONNX VAD, wake-word, and Piper assets."""
+    models_dir = Path("models")
+    silero_ok = (models_dir / "silero_vad.onnx").is_file()
+    wake_dir = models_dir / "openwakeword"
+    wake_ok = wake_dir.is_dir() and any(wake_dir.glob("*.onnx"))
+    piper_ok = (models_dir / "en_US-lessac-medium.onnx").is_file() or any(
+        models_dir.glob("*.onnx")
+    )
+    items = [
+        {"name": "Silero VAD", "path": "models/silero_vad.onnx", "ready": silero_ok},
+        {"name": "OpenWakeWord", "path": "models/openwakeword", "ready": wake_ok},
+        {"name": "Piper TTS", "path": "models/en_US-lessac-medium.onnx", "ready": piper_ok},
+    ]
+    missing_count = sum(1 for item in items if not item["ready"])
+    return {
+        "modelsReady": silero_ok,
+        "missingModelsCount": missing_count,
+        "artifacts": items,
+    }
+
+
 async def _geocode_fetch_json(url: str) -> str:
     """Bounded HTTPS lookup for Open-Meteo city geocoding."""
     async with httpx.AsyncClient(
@@ -110,7 +163,7 @@ async def _geocode_fetch_json(url: str) -> str:
         follow_redirects=False,
         trust_env=False,
     ) as client:
-        resp = await client.get(url, headers={"User-Agent": "OMNI-VOICE/2.4.0"})
+        resp = await client.get(url, headers={"User-Agent": f"OMNI-VOICE/{get_app_version()}"})
         resp.raise_for_status()
         return resp.text
 
@@ -482,14 +535,25 @@ def create_app(
                 connect_live=cfg.auto_connect_live,
                 probe_keys_on_start=should_probe_startup,
             )
+            initial_op_settings = await active_orchestrator.memory_store.get_operator_settings()
+            if (
+                selected_devices["input"] is None
+                and initial_op_settings.audio_defaults.input_device is not None
+            ):
+                selected_devices["input"] = initial_op_settings.audio_defaults.input_device
+            if (
+                selected_devices["output"] is None
+                and initial_op_settings.audio_defaults.output_device is not None
+            ):
+                selected_devices["output"] = initial_op_settings.audio_defaults.output_device
             if should_probe_startup or cfg.enable_desktop_audio:
                 cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
             if cfg.enable_background_triage:
                 active_orchestrator.start_background_triage()
             if cfg.enable_desktop_audio:
                 engine = _create_desktop_audio_engine(
-                    input_device=cfg.input_device,
-                    output_device=cfg.output_device,
+                    input_device=selected_devices["input"],
+                    output_device=selected_devices["output"],
                 )
                 try:
                     await engine.start()
@@ -518,6 +582,10 @@ def create_app(
                         not active_orchestrator.muted
                     ),
                     on_listen_toggle=_on_hk_listen,
+                    on_interrupt=active_orchestrator.trigger_manual_barge_in,
+                    on_tier2_approve=lambda: active_orchestrator.resolve_tier2_from_ui(True),
+                    on_tier2_cancel=lambda: active_orchestrator.resolve_tier2_from_ui(False),
+                    bindings=initial_op_settings.accessibility.hotkeys,
                 )
                 hk.start(asyncio.get_running_loop())
                 hotkey_holder[0] = hk
@@ -808,12 +876,123 @@ def create_app(
                     for r in snap.custom_privacy_rules
                 ],
             },
+            "accessibility": {
+                "highContrast": snap.accessibility.high_contrast,
+                "fontScale": snap.accessibility.font_scale,
+                "verboseAudioReadback": snap.accessibility.verbose_audio_readback,
+                "hotkeys": dict(snap.accessibility.hotkeys),
+            },
+            "audioDefaults": {
+                "inputDevice": snap.audio_defaults.input_device,
+                "outputDevice": snap.audio_defaults.output_device,
+            },
             "lockedDefaults": {
                 "builtInTier1Apps": list(policy.get_built_in_tier1_apps()),
                 "immutableTier3Blocked": list(policy.get_immutable_tier3_blocked_apps()),
                 "lockedPrivacyDefaults": list(policy.privacy_filter.get_locked_privacy_defaults()),
             },
             "updatedUtc": snap.updated_utc,
+        }
+
+    def _resolve_active_vault() -> EncryptedSecretVault | None:
+        attached = active_orchestrator.key_manager.vault
+        if isinstance(attached, EncryptedSecretVault):
+            return attached
+        if cfg.secret_vault_path is not None:
+            new_vault = EncryptedSecretVault(cfg.secret_vault_path)
+            active_orchestrator.key_manager.attach_vault(new_vault)
+            return new_vault
+        return None
+
+    async def _serialize_onboarding_status() -> dict[str, Any]:
+        vault = _resolve_active_vault()
+        vault_entries: list[dict[str, str]] = []
+        vault_masked: set[str] = set()
+        if vault is not None:
+            try:
+                for entry in vault.list_entries():
+                    vault_masked.add(entry.masked_key)
+                    vault_entries.append(
+                        {
+                            "keyId": entry.key_id,
+                            "maskedKey": entry.masked_key,
+                            "label": entry.label,
+                            "createdUtc": entry.created_utc,
+                            "backend": entry.backend,
+                        }
+                    )
+            except ValueError as exc:
+                _LOGGER.warning("onboarding.vault_list_failed", error=str(exc))
+
+        key_snaps = active_orchestrator.key_manager.status_snapshot()
+        healthy_keys = sum(1 for k in key_snaps if k.state.value == "HEALTHY")
+        total_keys = len(key_snaps)
+        env_masked = [k.masked_key for k in key_snaps if k.masked_key not in vault_masked]
+
+        audio_probe = cached_audio_probe[0]
+        if audio_probe is None:
+            audio_probe = await asyncio.to_thread(probe_audio_devices)
+            cached_audio_probe[0] = audio_probe
+
+        try:
+            ollama_models = await asyncio.wait_for(
+                default_fetch_ollama_tags(cfg.ollama_base_url),
+                timeout=1.5,
+            )
+        except Exception:
+            ollama_models = []
+
+        local_models = await asyncio.to_thread(_inspect_local_models_status)
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        return {
+            "version": get_app_version(),
+            "needsOnboarding": total_keys == 0,
+            "keys": {
+                "totalKeys": total_keys,
+                "healthyKeys": healthy_keys,
+                "envKeys": env_masked,
+                "vaultKeys": vault_entries,
+                "vaultBackend": vault.backend if vault is not None else default_vault_backend(),
+            },
+            "audio": {
+                "audioAvailable": audio_probe.audio_available,
+                "inputCount": len(audio_probe.input_devices),
+                "outputCount": len(audio_probe.output_devices),
+                "defaultInput": audio_probe.default_input,
+                "defaultOutput": audio_probe.default_output,
+                "inputDevices": list(audio_probe.input_devices),
+                "outputDevices": list(audio_probe.output_devices),
+                "selectedInput": (
+                    selected_devices["input"]
+                    or snap.audio_defaults.input_device
+                    or audio_probe.default_input
+                ),
+                "selectedOutput": (
+                    selected_devices["output"]
+                    or snap.audio_defaults.output_device
+                    or audio_probe.default_output
+                ),
+                "error": audio_probe.error,
+            },
+            "localAi": {
+                "ollamaAvailable": len(ollama_models) > 0,
+                "ollamaBaseUrl": cfg.ollama_base_url,
+                "ollamaModels": list(ollama_models),
+                "selectedOllamaModel": active_orchestrator.model_router.select_ollama_model(),
+                **local_models,
+            },
+            "hostSpoke": {
+                "platform": cfg.host_platform.value,
+                "registered": cfg.host_platform
+                in active_orchestrator.mcp_router.registered_platforms(),
+                "toolCount": len(TOOL_REGISTRY),
+            },
+            "accessibility": {
+                "highContrast": snap.accessibility.high_contrast,
+                "fontScale": snap.accessibility.font_scale,
+                "verboseAudioReadback": snap.accessibility.verbose_audio_readback,
+                "hotkeys": dict(snap.accessibility.hotkeys),
+            },
         }
 
     def _emit_settings_updated_event(updated_utc: str) -> None:
@@ -1029,6 +1208,199 @@ def create_app(
         return JSONResponse(
             status_code=200,
             content={**pairing_manager.status(), **bundle},
+        )
+
+    @app.post("/api/pairing/ensure-certs")
+    async def api_pairing_ensure_certs(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/pairing/ensure-certs", require_json=True
+        )
+        if denied is not None:
+            return denied
+        certs_dir = cfg.ca_cert_path.parent if cfg.ca_cert_path is not None else Path("certs")
+        ensure_result = await asyncio.to_thread(ensure_pairing_tls_certs, certs_dir)
+        ca_crt = _resolve_ca_cert_path() or (certs_dir / "ca.crt")
+        port_override = request.url.port or 8765
+        host_override = request.query_params.get("host")
+        bundle = await asyncio.to_thread(
+            build_pairing_qr_bundle,
+            port=port_override,
+            bearer_token=cfg.streamable_http_bearer_token,
+            ca_cert_path=ca_crt if ca_crt.is_file() else None,
+            selected_ip=host_override,
+            tls_enabled=_is_tls_ready(),
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"ensureResult": ensure_result, **pairing_manager.status(), **bundle},
+        )
+
+    @app.get("/api/onboarding/status")
+    async def api_onboarding_status(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/onboarding/status")
+        if denied is not None:
+            return denied
+        payload = await _serialize_onboarding_status()
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/onboarding/keys/validate-and-save")
+    async def api_onboarding_save_key(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/onboarding/keys/validate-and-save", require_json=True
+        )
+        if denied is not None:
+            return denied
+        vault = _resolve_active_vault()
+        if vault is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Encrypted secret vault path is unavailable"},
+            )
+        try:
+            body = _OnboardingKeySaveRequest.model_validate(await request.json())
+            repaired, _ = normalize_and_repair_key(body.apiKey)
+            if len(repaired) < 10 or any(ch.isspace() or ord(ch) < 32 for ch in repaired):
+                raise ValueError("Invalid Gemini API key format")
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        outcome = await active_orchestrator.key_manager.probe_candidate_key(repaired)
+        if not outcome.ok:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": (
+                        "API key probe failed "
+                        f"({outcome.error_code or outcome.message or 'INVALID'})."
+                    ),
+                    "probe": {
+                        "ok": False,
+                        "statusCode": outcome.status_code,
+                        "errorCode": outcome.error_code,
+                        "message": outcome.message,
+                    },
+                },
+            )
+
+        try:
+            saved_preview = vault.add_key(repaired, label=body.label)
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
+        if (
+            cfg.auto_connect_live
+            and not active_orchestrator.is_offline_active()
+            and not active_orchestrator.live_client.connected
+        ):
+            with contextlib.suppress(Exception):
+                await active_orchestrator.ensure_live_connected()
+        active_orchestrator.emit_state_snapshot()
+        status_payload = await _serialize_onboarding_status()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "saved": True,
+                "key": {
+                    "keyId": saved_preview.key_id,
+                    "maskedKey": saved_preview.masked_key,
+                    "label": saved_preview.label,
+                    "createdUtc": saved_preview.created_utc,
+                    "backend": saved_preview.backend,
+                },
+                "status": status_payload,
+            },
+        )
+
+    @app.delete("/api/onboarding/keys/{key_id}")
+    async def api_onboarding_delete_key(key_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/onboarding/keys/{key_id}"
+        )
+        if denied is not None:
+            return denied
+        vault = _resolve_active_vault()
+        if vault is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Encrypted secret vault is unavailable"},
+            )
+        removed = vault.delete_key(key_id)
+        if not removed:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Unknown vault key ID: {key_id}"},
+            )
+        await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
+        active_orchestrator.emit_state_snapshot()
+        payload = await _serialize_onboarding_status()
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.get("/api/onboarding/audio/probe")
+    async def api_onboarding_audio_probe(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/onboarding/audio/probe")
+        if denied is not None:
+            return denied
+        audio_probe = await asyncio.to_thread(probe_audio_devices)
+        cached_audio_probe[0] = audio_probe
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "audioAvailable": audio_probe.audio_available,
+                "inputDevices": list(audio_probe.input_devices),
+                "outputDevices": list(audio_probe.output_devices),
+                "defaultInput": audio_probe.default_input,
+                "defaultOutput": audio_probe.default_output,
+                "selectedInput": (
+                    selected_devices["input"]
+                    or snap.audio_defaults.input_device
+                    or audio_probe.default_input
+                ),
+                "selectedOutput": (
+                    selected_devices["output"]
+                    or snap.audio_defaults.output_device
+                    or audio_probe.default_output
+                ),
+                "error": audio_probe.error,
+            },
+        )
+
+    @app.put("/api/onboarding/audio/defaults")
+    async def api_onboarding_audio_defaults(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/onboarding/audio/defaults", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _OnboardingAudioDefaultsRequest.model_validate(await request.json())
+            saved = await active_orchestrator.memory_store.update_audio_defaults(
+                input_device=body.inputDevice,
+                output_device=body.outputDevice,
+            )
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        selected_devices["input"] = saved.input_device
+        selected_devices["output"] = saved.output_device
+        eng = desktop_audio_holder[0]
+        if eng is not None:
+            try:
+                await eng.reconfigure_devices(
+                    input_device=saved.input_device,
+                    output_device=saved.output_device,
+                )
+                desktop_audio_error[0] = None
+            except Exception as exc:
+                desktop_audio_error[0] = str(exc)
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "saved": True,
+                "inputDevice": saved.input_device,
+                "outputDevice": saved.output_device,
+            },
         )
 
     @app.get("/pairing/ca.crt")
@@ -1331,6 +1703,33 @@ def create_app(
         _emit_settings_updated_event(str(payload["updatedUtc"]))
         return JSONResponse(status_code=200, content=payload)
 
+    @app.put("/api/settings/accessibility")
+    async def api_update_accessibility(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/accessibility", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _AccessibilitySettingsRequest.model_validate(await request.json())
+            validate_hotkey_map(body.hotkeys)
+            saved_a11y = await active_orchestrator.memory_store.update_accessibility_settings(
+                high_contrast=body.highContrast,
+                font_scale=body.fontScale,
+                verbose_audio_readback=body.verboseAudioReadback,
+                hotkeys=body.hotkeys,
+            )
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        await active_orchestrator.reload_operator_settings()
+        if hotkey_holder[0] is not None:
+            with contextlib.suppress(Exception):
+                hotkey_holder[0].reconfigure(saved_a11y.hotkeys)
+        active_orchestrator.emit_state_snapshot()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
     @app.post("/api/settings/reset")
     async def api_reset_settings(request: Request) -> JSONResponse:
         denied = await _require_same_origin_loopback(
@@ -1344,6 +1743,10 @@ def create_app(
         except Exception as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc)})
         await active_orchestrator.reload_operator_settings()
+        if body.section in {"accessibility", "all"} and hotkey_holder[0] is not None:
+            with contextlib.suppress(Exception):
+                hotkey_holder[0].reconfigure(HOTKEY_ACTION_DEFAULTS)
+        active_orchestrator.emit_state_snapshot()
         payload = await _serialize_operator_settings()
         _emit_settings_updated_event(str(payload["updatedUtc"]))
         return JSONResponse(status_code=200, content=payload)
@@ -1443,7 +1846,7 @@ def create_app(
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {
                             "name": "omni-voice-core-hub",
-                            "version": "1.0.0",
+                            "version": get_app_version(),
                         },
                     },
                 },

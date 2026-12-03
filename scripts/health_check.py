@@ -143,10 +143,16 @@ async def run_health_check(
 
     settings = HubSettings.from_env(dotenv_path=target_env if target_env.is_file() else None)
     candidates = raw_keys if raw_keys is not None else settings.resolved_api_keys
+    vault: Any | None = None
+    if raw_keys is None and settings.secret_vault_path is not None:
+        from core_hub.secret_store import EncryptedSecretVault
+
+        vault = EncryptedSecretVault(settings.secret_vault_path)
     key_manager = ApiKeyManager(
-        raw_keys=candidates,
+        raw_keys=candidates if raw_keys is not None else None,
         probe_fn=probe_fn,
         dotenv_path=target_env,
+        vault=vault,
     )
     key_statuses = await key_manager.probe_all()
 

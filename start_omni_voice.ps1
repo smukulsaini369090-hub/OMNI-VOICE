@@ -8,7 +8,9 @@ param(
     [switch]$NoAudio,
     [switch]$EnableTls,
     [switch]$Tray,
-    [switch]$Background
+    [switch]$Background,
+    [switch]$Watchdog,
+    [switch]$NoWatchdog
 )
 
 Set-StrictMode -Version Latest
@@ -148,6 +150,7 @@ $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $venvPython)) {
     throw "Virtual environment missing at $venvPython. Run 'uv sync --all-groups' first."
 }
+# Windows startup hygiene: run scripts against existing .venv directly (or 'uv run --no-sync') to avoid wheel uninstall file locks.
 
 if (-not $SkipHealthCheck) {
     Write-Host "Running OMNI-VOICE pre-flight health check..."
@@ -250,6 +253,11 @@ if ($Tray) {
     )
     if ($NoAudio) { $trayArgs += "--no-audio" }
     if ($useTls) { $trayArgs += "--enable-tls" }
+    if ($NoWatchdog) {
+        $trayArgs += "--no-watchdog"
+    } else {
+        $trayArgs += "--watchdog"
+    }
     Write-Host "Starting OMNI-VOICE in Windows System Tray mode ($consoleUrl)..."
     $quotedTrayArgs = Join-QuotedProcessArgs -Values $trayArgs
     $trayProc = Start-Process -FilePath $trayPy -ArgumentList $quotedTrayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -ErrorAction Stop
@@ -289,8 +297,44 @@ if (-not $NoBrowser -and $isLoopbackHost) {
 }
 
 try {
-    & $venvPython @uvicornArgs
-    exit $LASTEXITCODE
+    if ($Watchdog -and -not $NoWatchdog) {
+        $backoffSchedule = @(2, 5, 10, 30)
+        $backoffIdx = 0
+        $recentCrashes = New-Object System.Collections.Generic.List[datetime]
+        while ($true) {
+            $launchAt = Get-Date
+            & $venvPython @uvicornArgs
+            $code = $LASTEXITCODE
+            if ($code -eq 0) {
+                exit 0
+            }
+            $now = Get-Date
+            $uptime = ($now - $launchAt).TotalSeconds
+            if ($uptime -ge 60.0) {
+                $backoffIdx = 0
+            }
+            $cutoff = $now.AddSeconds(-120)
+            $kept = New-Object System.Collections.Generic.List[datetime]
+            foreach ($ts in $recentCrashes) {
+                if ($ts -ge $cutoff) { $kept.Add($ts) }
+            }
+            $kept.Add($now)
+            $recentCrashes = $kept
+            if ($recentCrashes.Count -ge 5) {
+                Write-Error "OMNI-VOICE watchdog halted after 5 rapid crashes within 120s (last exit code: $code)."
+                exit $code
+            }
+            $delay = $backoffSchedule[[Math]::Min($backoffIdx, $backoffSchedule.Count - 1)]
+            if ($backoffIdx -lt ($backoffSchedule.Count - 1)) {
+                $backoffIdx++
+            }
+            Write-Warning "OMNI-VOICE exited unexpectedly with code $code after $([Math]::Round($uptime, 1))s; restarting in ${delay}s..."
+            Start-Sleep -Seconds $delay
+        }
+    } else {
+        & $venvPython @uvicornArgs
+        exit $LASTEXITCODE
+    }
 } finally {
     if ($null -ne $browserLauncherJob) {
         Stop-Job -Job $browserLauncherJob -ErrorAction SilentlyContinue

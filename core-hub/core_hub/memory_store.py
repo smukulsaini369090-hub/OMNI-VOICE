@@ -7,13 +7,15 @@ import json
 import math
 import secrets
 import time
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
 
 import aiosqlite
+from audio_pipeline.hotkeys import HOTKEY_ACTION_DEFAULTS, validate_hotkey_map
 from security_policy.engine import validate_custom_tier1_app_name
 from security_policy.privacy_filter import PrivacyRuleKind, validate_custom_privacy_rule
 from security_policy.sanitizer import quarantine_untrusted_text, sanitize_plain_text
@@ -101,6 +103,24 @@ class CustomPrivacyRuleRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class AccessibilitySettingsRecord:
+    """Persisted assistive accessibility mode and global hotkey bindings."""
+
+    high_contrast: bool = False
+    font_scale: int = 100
+    verbose_audio_readback: bool = False
+    hotkeys: dict[str, str] = field(default_factory=lambda: dict(HOTKEY_ACTION_DEFAULTS))
+
+
+@dataclass(frozen=True, slots=True)
+class AudioDefaultsRecord:
+    """Persisted preferred desktop microphone and speaker device names."""
+
+    input_device: str | None = None
+    output_device: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OperatorSettingsSnapshot:
     """Unified snapshot of all Operator Console persisted self-service settings."""
 
@@ -109,9 +129,15 @@ class OperatorSettingsSnapshot:
     custom_tier1_apps: list[str]
     custom_privacy_rules: list[CustomPrivacyRuleRecord]
     updated_utc: str
+    accessibility: AccessibilitySettingsRecord = field(
+        default_factory=AccessibilitySettingsRecord
+    )
+    audio_defaults: AudioDefaultsRecord = field(default_factory=AudioDefaultsRecord)
 
 
-SettingsResetSection = Literal["weather", "rss", "allowlist", "privacy", "all"]
+SettingsResetSection = Literal[
+    "weather", "rss", "allowlist", "privacy", "accessibility", "audio", "all"
+]
 
 
 def _sanitize_clean_memory_text(raw: str, *, source: str, max_chars: int = 500) -> str:
@@ -681,12 +707,66 @@ class AsyncSQLiteMemoryStore:
             except ValueError:
                 privacy_list = []
 
+        a11y_rec = AccessibilitySettingsRecord()
+        if "accessibility" in by_key:
+            raw_a11y, _ = by_key["accessibility"]
+            try:
+                parsed_a11y = json.loads(raw_a11y)
+                if isinstance(parsed_a11y, dict):
+                    raw_scale = int(parsed_a11y.get("fontScale", 100))
+                    scale_val = raw_scale if raw_scale in {100, 115, 130} else 100
+                    raw_hk = parsed_a11y.get("hotkeys")
+                    hk_clean = dict(HOTKEY_ACTION_DEFAULTS)
+                    if isinstance(raw_hk, dict):
+                        with_str = {str(k): str(v) for k, v in raw_hk.items()}
+                        try:
+                            hk_clean = validate_hotkey_map(with_str)
+                        except ValueError:
+                            hk_clean = dict(HOTKEY_ACTION_DEFAULTS)
+                    a11y_rec = AccessibilitySettingsRecord(
+                        high_contrast=bool(parsed_a11y.get("highContrast", False)),
+                        font_scale=scale_val,
+                        verbose_audio_readback=bool(
+                            parsed_a11y.get("verboseAudioReadback", False)
+                        ),
+                        hotkeys=hk_clean,
+                    )
+            except (TypeError, ValueError):
+                a11y_rec = AccessibilitySettingsRecord()
+
+        audio_def_rec = AudioDefaultsRecord()
+        if "audio_defaults" in by_key:
+            raw_aud, _ = by_key["audio_defaults"]
+            try:
+                parsed_aud = json.loads(raw_aud)
+                if isinstance(parsed_aud, dict):
+                    raw_in = parsed_aud.get("inputDevice")
+                    raw_out = parsed_aud.get("outputDevice")
+                    in_val = (
+                        sanitize_plain_text(str(raw_in), max_chars=160).strip()
+                        if isinstance(raw_in, str) and raw_in.strip()
+                        else None
+                    )
+                    out_val = (
+                        sanitize_plain_text(str(raw_out), max_chars=160).strip()
+                        if isinstance(raw_out, str) and raw_out.strip()
+                        else None
+                    )
+                    audio_def_rec = AudioDefaultsRecord(
+                        input_device=in_val,
+                        output_device=out_val,
+                    )
+            except ValueError:
+                audio_def_rec = AudioDefaultsRecord()
+
         return OperatorSettingsSnapshot(
             weather=weather_rec,
             rss_feeds=rss_list,
             custom_tier1_apps=allowlist,
             custom_privacy_rules=privacy_list,
             updated_utc=latest_ts,
+            accessibility=a11y_rec,
+            audio_defaults=audio_def_rec,
         )
 
     async def _upsert_setting_json(self, setting_key: str, value: Any) -> str:
@@ -827,6 +907,55 @@ class AsyncSQLiteMemoryStore:
         await self._upsert_setting_json("custom_privacy_rules", [asdict(r) for r in cleaned])
         return cleaned
 
+    async def update_accessibility_settings(
+        self,
+        *,
+        high_contrast: bool,
+        font_scale: int,
+        verbose_audio_readback: bool,
+        hotkeys: Mapping[str, str],
+    ) -> AccessibilitySettingsRecord:
+        """Validate and persist accessibility UI scale, contrast, readback, and hotkeys."""
+        if font_scale not in {100, 115, 130}:
+            raise ValueError("fontScale must be one of 100, 115, or 130")
+        validated_hotkeys = validate_hotkey_map(hotkeys)
+        payload = {
+            "highContrast": bool(high_contrast),
+            "fontScale": int(font_scale),
+            "verboseAudioReadback": bool(verbose_audio_readback),
+            "hotkeys": validated_hotkeys,
+        }
+        await self._upsert_setting_json("accessibility", payload)
+        return AccessibilitySettingsRecord(
+            high_contrast=bool(high_contrast),
+            font_scale=int(font_scale),
+            verbose_audio_readback=bool(verbose_audio_readback),
+            hotkeys=validated_hotkeys,
+        )
+
+    async def update_audio_defaults(
+        self,
+        *,
+        input_device: str | None = None,
+        output_device: str | None = None,
+    ) -> AudioDefaultsRecord:
+        """Persist preferred input microphone and output speaker device names."""
+        clean_in = (
+            sanitize_plain_text(input_device, max_chars=160).strip()
+            if input_device is not None and input_device.strip()
+            else None
+        )
+        clean_out = (
+            sanitize_plain_text(output_device, max_chars=160).strip()
+            if output_device is not None and output_device.strip()
+            else None
+        )
+        await self._upsert_setting_json(
+            "audio_defaults",
+            {"inputDevice": clean_in, "outputDevice": clean_out},
+        )
+        return AudioDefaultsRecord(input_device=clean_in, output_device=clean_out)
+
     async def reset_operator_settings(
         self,
         section: SettingsResetSection = "all",
@@ -837,7 +966,16 @@ class AsyncSQLiteMemoryStore:
             "rss": ("rss_feeds",),
             "allowlist": ("custom_tier1_apps",),
             "privacy": ("custom_privacy_rules",),
-            "all": ("weather", "rss_feeds", "custom_tier1_apps", "custom_privacy_rules"),
+            "accessibility": ("accessibility",),
+            "audio": ("audio_defaults",),
+            "all": (
+                "weather",
+                "rss_feeds",
+                "custom_tier1_apps",
+                "custom_privacy_rules",
+                "accessibility",
+                "audio_defaults",
+            ),
         }
         if section not in key_section_map:
             raise ValueError(f"Unknown settings reset section: {section!r}")
@@ -863,10 +1001,27 @@ class AsyncSQLiteMemoryStore:
                     "DELETE FROM operator_settings WHERE setting_key = ?;",
                     ("custom_privacy_rules",),
                 )
+            elif section == "accessibility":
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key = ?;",
+                    ("accessibility",),
+                )
+            elif section == "audio":
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key = ?;",
+                    ("audio_defaults",),
+                )
             else:
                 await conn.execute(
-                    "DELETE FROM operator_settings WHERE setting_key IN (?, ?, ?, ?);",
-                    ("weather", "rss_feeds", "custom_tier1_apps", "custom_privacy_rules"),
+                    "DELETE FROM operator_settings WHERE setting_key IN (?, ?, ?, ?, ?, ?);",
+                    (
+                        "weather",
+                        "rss_feeds",
+                        "custom_tier1_apps",
+                        "custom_privacy_rules",
+                        "accessibility",
+                        "audio_defaults",
+                    ),
                 )
             await conn.commit()
         return await self.get_operator_settings()

@@ -7,7 +7,8 @@ import ipaddress
 import json
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ import psutil  # type: ignore[import-untyped]
 import segno
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
+
+from core_hub.tls_certs import generate_dev_certs
 
 _VIRTUAL_ADAPTER_HINTS: tuple[str, ...] = (
     "vethernet",
@@ -256,4 +259,97 @@ def build_pairing_qr_bundle(
             "matrixSize": qr["matrixSize"],
             "pathData": qr["pathData"],
         },
+    }
+
+
+def _cert_remaining_days(cert_path: Path, now: datetime) -> float | None:
+    if not cert_path.is_file():
+        return None
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        return (cert.not_valid_after_utc - now).total_seconds() / 86400.0
+    except Exception:
+        return None
+
+
+def ensure_pairing_tls_certs(
+    certs_dir: Path,
+    *,
+    candidate_ips: Sequence[str] | None = None,
+    min_remaining_days: int = 7,
+    valid_days: int = 365,
+) -> dict[str, Any]:
+    """Ensure certs/ dev CA & TLS server certs exist, are unexpired, and match active SAN IPs."""
+    resolved_dir = Path(certs_dir)
+    ips_raw = (
+        list(candidate_ips) if candidate_ips is not None else detect_lan_ipv4_candidates()
+    )
+    san_ips = list(dict.fromkeys(ip.strip() for ip in ips_raw if ip and ip.strip()))
+
+    ca_crt = resolved_dir / "ca.crt"
+    ca_key = resolved_dir / "ca.key"
+    srv_crt = resolved_dir / "server.crt"
+    srv_key = resolved_dir / "server.key"
+
+    now = datetime.now(UTC)
+    reason = "up_to_date"
+    needs_regen = False
+
+    if not (
+        ca_crt.is_file()
+        and ca_key.is_file()
+        and srv_crt.is_file()
+        and srv_key.is_file()
+    ):
+        needs_regen = True
+        reason = "missing"
+    else:
+        ca_rem = _cert_remaining_days(ca_crt, now)
+        srv_rem = _cert_remaining_days(srv_crt, now)
+        if (
+            ca_rem is None
+            or srv_rem is None
+            or ca_rem <= float(min_remaining_days)
+            or srv_rem <= float(min_remaining_days)
+        ):
+            needs_regen = True
+            reason = "expiring_soon"
+        else:
+            existing_sans = set(inspect_server_cert_sans(srv_crt))
+            expected_sans = {"127.0.0.1", "localhost", *san_ips}
+            if not expected_sans.issubset(existing_sans):
+                needs_regen = True
+                reason = "san_mismatch"
+
+    if needs_regen:
+        generate_dev_certs(
+            out_dir=resolved_dir,
+            san_ips=san_ips,
+            valid_days=valid_days,
+        )
+
+    final_sans = list(inspect_server_cert_sans(srv_crt))
+    fingerprint = ""
+    with contextlib.suppress(Exception):
+        fingerprint = compute_ca_sha256_fingerprint(ca_crt)
+    expires_utc = ""
+    with contextlib.suppress(Exception):
+        cert_obj = x509.load_pem_x509_certificate(srv_crt.read_bytes())
+        expires_utc = (
+            cert_obj.not_valid_after_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+        )
+    if not expires_utc:
+        expires_utc = (
+            (now + timedelta(days=valid_days))
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+
+    return {
+        "regenerated": needs_regen,
+        "reason": reason,
+        "certDir": str(resolved_dir),
+        "sanIps": final_sans,
+        "caFingerprint": fingerprint,
+        "expiresUtc": expires_utc,
     }

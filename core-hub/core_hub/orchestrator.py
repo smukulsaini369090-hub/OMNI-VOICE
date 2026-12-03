@@ -74,7 +74,7 @@ from core_hub.hub_tools import (
 from core_hub.key_manager import ApiKeyManager, KeyHealthSnapshot
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import McpRouter
-from core_hub.memory_store import AsyncSQLiteMemoryStore
+from core_hub.memory_store import AccessibilitySettingsRecord, AsyncSQLiteMemoryStore
 from core_hub.model_router import AdaptiveModelRouter
 from core_hub.offline_fallback import (
     CircuitState,
@@ -82,6 +82,7 @@ from core_hub.offline_fallback import (
     OfflineTurnResult,
     format_tool_result_for_speech,
 )
+from core_hub.secret_store import EncryptedSecretVault
 from core_hub.session_manager import SessionResilienceManager, compose_system_instruction
 
 UiEventCallback = Callable[[dict[str, Any]], Awaitable[Any] | Any]
@@ -348,7 +349,16 @@ class OmniOrchestrator:
             settings,
             memory_store=self._memory_store,
         )
-        self._key_manager = key_manager or ApiKeyManager(settings.resolved_api_keys)
+        vault = (
+            EncryptedSecretVault(settings.secret_vault_path)
+            if key_manager is None and settings.secret_vault_path is not None
+            else None
+        )
+        self._key_manager = key_manager or ApiKeyManager(
+            settings.resolved_api_keys if vault is None else None,
+            vault=vault,
+        )
+        self._accessibility_settings = AccessibilitySettingsRecord()
         self._model_router = model_router or AdaptiveModelRouter(
             settings=settings,
             key_manager=self._key_manager,
@@ -880,6 +890,12 @@ class OmniOrchestrator:
                 }
                 for k in key_statuses
             ],
+            "accessibility": {
+                "highContrast": self._accessibility_settings.high_contrast,
+                "fontScale": self._accessibility_settings.font_scale,
+                "verboseAudioReadback": self._accessibility_settings.verbose_audio_readback,
+                "hotkeys": dict(self._accessibility_settings.hotkeys),
+            },
         }
 
     def emit_state_snapshot(self) -> None:
@@ -1393,12 +1409,36 @@ class OmniOrchestrator:
         self.emit_state_snapshot()
         return parsed
 
+    def _emit_accessibility_readback(self, text: str) -> None:
+        if not self._accessibility_settings.verbose_audio_readback:
+            return
+        clean = text.strip()
+        if not clean:
+            return
+        self._emit_ui_event({"type": "accessibility_readback", "text": clean})
+
+    def _emit_tier2_challenge_event(self, tool_name: str, challenge: ConfirmationChallenge) -> None:
+        self._emit_ui_event(
+            {
+                "type": "tier2_challenge",
+                "nonce": challenge.nonce,
+                "toolName": tool_name,
+                "summary": challenge.summary,
+                "expiresAtEpochMs": challenge.expires_at_epoch_ms,
+                "ttlSeconds": challenge.ttl_seconds,
+            }
+        )
+        self._emit_accessibility_readback(
+            f"Confirmation required: {challenge.summary}. Say confirm or cancel."
+        )
+
     def set_muted(self, muted: bool) -> bool:
         """Set software microphone mute gate and push UI state snapshot."""
         self._acoustic_frontend.set_muted(muted)
         if muted:
             self._reset_speech_detectors()
         self.emit_state_snapshot()
+        self._emit_accessibility_readback("Microphone muted." if muted else "Microphone unmuted.")
         return self._acoustic_frontend.muted
 
     def set_paused(self, paused: bool) -> bool:
@@ -1419,6 +1459,9 @@ class OmniOrchestrator:
                     reason="resume:direct_talk",
                 )
         self.emit_state_snapshot()
+        self._emit_accessibility_readback(
+            "Listening paused." if paused else "Listening active."
+        )
         return self._paused
 
     async def set_local_only(self, local_only: bool) -> bool:
@@ -1678,6 +1721,10 @@ class OmniOrchestrator:
             self._policy_engine.privacy_filter.set_custom_privacy_rules(privacy_rules)
         except ValueError as exc:
             _LOGGER.warning("orchestrator.invalid_custom_privacy_rules", error=str(exc))
+
+        a11y_raw = getattr(snapshot, "accessibility", None)
+        if isinstance(a11y_raw, AccessibilitySettingsRecord):
+            self._accessibility_settings = a11y_raw
 
     async def reload_operator_settings(self) -> Any:
         """Reload SQLite operator_settings and propagate security rules live."""
@@ -2767,16 +2814,7 @@ class OmniOrchestrator:
                 target_app_allowlisted=self._target_app_allowlisted,
                 target_may_have_unsaved_state=self._target_may_have_unsaved_state,
             )
-            self._emit_ui_event(
-                {
-                    "type": "tier2_challenge",
-                    "nonce": decision.challenge.nonce,
-                    "toolName": tool_name,
-                    "summary": decision.challenge.summary,
-                    "expiresAtEpochMs": decision.challenge.expires_at_epoch_ms,
-                    "ttlSeconds": decision.challenge.ttl_seconds,
-                }
-            )
+            self._emit_tier2_challenge_event(tool_name, decision.challenge)
             self.emit_state_snapshot()
 
         if not decision.allowed:
@@ -2862,16 +2900,7 @@ class OmniOrchestrator:
                 ),
                 source_mode="live",
             )
-            self._emit_ui_event(
-                {
-                    "type": "tier2_challenge",
-                    "nonce": challenge.nonce,
-                    "toolName": tool_name,
-                    "summary": challenge.summary,
-                    "expiresAtEpochMs": challenge.expires_at_epoch_ms,
-                    "ttlSeconds": challenge.ttl_seconds,
-                }
-            )
+            self._emit_tier2_challenge_event(tool_name, challenge)
             self.emit_state_snapshot()
         self._emit_ui_event(
             {
@@ -3371,16 +3400,7 @@ class OmniOrchestrator:
                         target_may_have_unsaved_state=self._target_may_have_unsaved_state,
                         source_mode="offline",
                     )
-                self._emit_ui_event(
-                    {
-                        "type": "tier2_challenge",
-                        "nonce": tr.confirmation_challenge.nonce,
-                        "toolName": tr.tool_name,
-                        "summary": tr.confirmation_challenge.summary,
-                        "expiresAtEpochMs": tr.confirmation_challenge.expires_at_epoch_ms,
-                        "ttlSeconds": tr.confirmation_challenge.ttl_seconds,
-                    }
-                )
+                self._emit_tier2_challenge_event(tr.tool_name, tr.confirmation_challenge)
             self._emit_ui_event(
                 {
                     "type": "tool_event",

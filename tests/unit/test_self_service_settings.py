@@ -440,7 +440,7 @@ def test_api_settings_crud_security_and_geocode_resilience(
 
 def test_console_ui_has_settings_panel_and_zero_innerhtml() -> None:
     """Operator Console includes Settings & Policies UI with zero innerHTML (CSP safe)."""
-    rendered = render_operator_console_html("2.4.0")
+    rendered = render_operator_console_html("2.5.0")
     assert "innerHTML" not in OPERATOR_CONSOLE_HTML
     assert "settings-panel" in rendered
     assert "tab-weather" in rendered

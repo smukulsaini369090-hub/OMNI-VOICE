@@ -5,6 +5,21 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-03
+
+### Added
+- **First-Run Setup & Diagnostics Wizard + Encrypted Local API Key Vault (`core_hub/secret_store.py`, `app.py`, `console.py`):**
+  - Stores user-provided Gemini API keys encrypted at rest in `data/vault.bin` using native **Windows DPAPI** (`win32crypt.CryptProtectData`) on `win32` and strict `0600` AES-GCM on POSIX hosts—merging seamlessly with `.env` inside `ApiKeyManager` without ever returning plaintext keys to APIs, logs, or UI.
+  - Added `/api/onboarding/*` endpoints (`status`, `keys/validate-and-save`, `keys/{key_id}`, `audio/probe`, `audio/defaults`) and the 4-step **Setup & Diagnostics Wizard** (`#onboarding-drawer`) covering live key probe/save, PortAudio microphone/speaker defaults, Ollama/ONNX diagnostics, and 21-tool Host Spoke status.
+- **1-Click Android Pairing TLS Auto-Certs (`core_hub/tls_certs.py`, `core_hub/pairing.py`, `app.py`, `console.py`):**
+  - Added `ensure_pairing_tls_certs()` + `POST /api/pairing/ensure-certs` to automatically inspect CA/server cert expiry (`<= 7d`) and LAN/Tailscale (`100.64.0.0/10`) SAN IP coverage when opening or enabling Android QR Pairing.
+- **Bounded Tray Crash-Restart Watchdog & `.venv` Startup Hygiene (`scripts/tray_app.py`, `start_omni_voice.ps1`):**
+  - Added `HubWatchdogPolicy` and PowerShell 5.1 `-Watchdog` / `-NoWatchdog` supervision with `2s -> 5s -> 10s -> 30s` bounded backoff, `60s` healthy-uptime reset, `5`-crash / `120s` safety halt (with tray `"Restart Core Hub"` recovery), clean exit-0 opt-out, and `uv run --no-sync` lock-safe startup hygiene.
+- **Assistive Accessibility Mode & Customizable Hotkeys (`audio_pipeline/hotkeys.py`, `memory_store.py`, `orchestrator.py`, `console.py`):**
+  - Added SQLite `operator_settings` persistence (`PUT /api/settings/accessibility`), **Accessibility & Hotkeys** tab (`#tab-accessibility`) with High Contrast Mode (`data-high-contrast="true"`), UI text scaling (`100%` / `115%` / `130%` via `--font-scale`), Verbose Audio Readback (`accessibility_readback` + `#a11y-announcer`), and live customizable global hotkey bindings rejecting unmodified and OS-reserved shortcuts.
+- **Automated Zero-Cost GitHub Releases (`.github/workflows/release.yml`):**
+  - Builds versioned Android Companion APK, Windows Portable Bundle (`OMNI-VOICE.exe` + scripts + `INSTALL_WINDOWS.txt` ZIP), and `SHA256SUMS.txt`, publishing releases via `softprops/action-gh-release@v3` on `v*` tags.
+
 ## [2.4.0] - 2026-12-01
 
 ### Added

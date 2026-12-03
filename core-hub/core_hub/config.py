@@ -171,6 +171,7 @@ class HubSettings(BaseModel):
     rtt_consecutive_samples: int = Field(default=3, ge=1, le=20)
     local_only_mode: bool = Field(default=False)
     sqlite_db_path: Path = Field(default=Path("data/omni_voice.db"))
+    secret_vault_path: Path | None = Field(default=None)
     audit_log_path: Path = Field(default=Path("logs/actions.jsonl"))
     streamable_http_bearer_token: str = Field(
         default_factory=_generate_runtime_bearer_token,
@@ -257,6 +258,13 @@ class HubSettings(BaseModel):
         rtt_ms = float(_env_or_default("OMNI_RTT_THRESHOLD_MS", "1500.0"))
         rtt_samples = int(_env_or_default("OMNI_RTT_CONSECUTIVE_SAMPLES", "3"))
         db_path = Path(_env_or_default("OMNI_SQLITE_DB_PATH", "data/omni_voice.db"))
+        vault_raw = (os.environ.get("OMNI_SECRET_VAULT_PATH") or "").strip()
+        if vault_raw:
+            secret_vault_path: Path | None = Path(vault_raw)
+        elif str(db_path) == ":memory:":
+            secret_vault_path = None
+        else:
+            secret_vault_path = db_path.parent / "vault.bin"
         audit_path = Path(_env_or_default("OMNI_AUDIT_LOG_PATH", "logs/actions.jsonl"))
         bearer = (
             os.environ.get("OMNI_MCP_BEARER_TOKEN") or ""
@@ -326,6 +334,7 @@ class HubSettings(BaseModel):
             rtt_threshold_ms=rtt_ms,
             rtt_consecutive_samples=rtt_samples,
             sqlite_db_path=db_path,
+            secret_vault_path=secret_vault_path,
             audit_log_path=audit_path,
             streamable_http_bearer_token=bearer,
             ephemeral_token_ttl_seconds=eph_ttl,

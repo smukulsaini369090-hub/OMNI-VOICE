@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 import structlog
 from google import genai
@@ -104,6 +105,13 @@ class _KeyEntry:
 KeyProbeFn = Callable[[str], Awaitable[KeyProbeOutcome]]
 
 
+@runtime_checkable
+class VaultKeyProviderProtocol(Protocol):
+    """Protocol implemented by EncryptedSecretVault to feed encrypted keys safely."""
+
+    def get_raw_keys(self) -> list[str]: ...
+
+
 def mask_api_key(raw_key: str) -> str:
     """Return a masked key representation preserving only first 6 and last 4 characters."""
     cleaned = raw_key.strip()
@@ -124,6 +132,7 @@ def collect_candidate_keys(
     raw_keys: Sequence[str] | None = None,
     *,
     env: Mapping[str, str] | None = None,
+    extra_keys: Sequence[str] | None = None,
 ) -> list[tuple[str, bool]]:
     """Collect, auto-repair, and deduplicate candidate Gemini keys cleanly."""
     tokens: list[str] = []
@@ -137,6 +146,8 @@ def collect_candidate_keys(
             tokens.extend(pool_raw.split(","))
         if single_raw:
             tokens.append(single_raw)
+    if extra_keys:
+        tokens.extend(extra_keys)
 
     deduped: dict[str, bool] = {}
     for token in tokens:
@@ -213,15 +224,38 @@ class ApiKeyManager:
         clock: Callable[[], float] = time.monotonic,
         cooldown_schedule_s: tuple[float, ...] = COOLDOWN_SCHEDULE_S,
         dotenv_path: Path | None = None,
+        vault: VaultKeyProviderProtocol | None = None,
     ) -> None:
         self._probe_fn: KeyProbeFn = probe_fn or default_sdk_key_probe
         self._clock = clock
         self._cooldown_schedule_s = cooldown_schedule_s or COOLDOWN_SCHEDULE_S
         self._dotenv_path = dotenv_path
+        self._vault: VaultKeyProviderProtocol | None = vault
+        self._explicit_raw_keys: list[str] | None = list(raw_keys) if raw_keys is not None else None
         self._lock = threading.RLock()
         self._entries: list[_KeyEntry] = []
         self._active_index: int = 0
-        self._load_entries(collect_candidate_keys(raw_keys))
+        self._load_entries(collect_candidate_keys(raw_keys, extra_keys=self._read_vault_keys()))
+
+    @property
+    def vault(self) -> VaultKeyProviderProtocol | None:
+        """Return attached EncryptedSecretVault instance if configured."""
+        return self._vault
+
+    def attach_vault(self, vault: VaultKeyProviderProtocol | None) -> None:
+        """Attach an EncryptedSecretVault instance and merge any stored keys cleanly."""
+        self._vault = vault
+        base = self._explicit_raw_keys if self._explicit_raw_keys is not None else None
+        self._load_entries(collect_candidate_keys(base, extra_keys=self._read_vault_keys()))
+
+    def _read_vault_keys(self) -> list[str]:
+        if self._vault is None:
+            return []
+        try:
+            return list(self._vault.get_raw_keys())
+        except Exception as exc:
+            _LOGGER.warning("key_manager.vault_read_failed", error=type(exc).__name__)
+            return []
 
     def _load_entries(self, candidates: Sequence[tuple[str, bool]]) -> None:
         with self._lock:
@@ -296,6 +330,10 @@ class ApiKeyManager:
                     self._active_index = idx
                     return entry.raw_key
             return None
+
+    async def probe_candidate_key(self, raw_key: str) -> KeyProbeOutcome:
+        """Probe a candidate API key using the active probe function cleanly."""
+        return await self._probe_fn(raw_key)
 
     async def probe_all(self) -> list[KeyHealthSnapshot]:
         """Concurrently probe every non-disabled candidate key and classify health cleanly."""
@@ -498,8 +536,17 @@ class ApiKeyManager:
                 os.environ.pop("GEMINI_API_KEYS", None)
             if not (file_vals.get("GEMINI_API_KEY") or "").strip():
                 os.environ.pop("GEMINI_API_KEY", None)
-        load_clean_env(target_env, override=True)
-        self._load_entries(collect_candidate_keys())
+            load_clean_env(target_env, override=True)
+            self._load_entries(collect_candidate_keys(extra_keys=self._read_vault_keys()))
+        elif dotenv_path is not None and self._explicit_raw_keys is not None:
+            self._load_entries(
+                collect_candidate_keys(
+                    self._explicit_raw_keys, extra_keys=self._read_vault_keys()
+                )
+            )
+        else:
+            load_clean_env(target_env, override=True)
+            self._load_entries(collect_candidate_keys(extra_keys=self._read_vault_keys()))
         if probe:
             return await self.probe_all()
         return self.status_snapshot()

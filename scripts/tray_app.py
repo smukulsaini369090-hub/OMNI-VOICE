@@ -100,6 +100,90 @@ class TrayVisualState(StrEnum):
     SPEAKING = "SPEAKING"
     MUTED = "MUTED"
     OFFLINE = "OFFLINE"
+    DISCONNECTED = "DISCONNECTED"
+
+
+@dataclass(frozen=True, slots=True)
+class WatchdogDecision:
+    """Decision returned by HubWatchdogPolicy after a child Core Hub exit."""
+
+    should_restart: bool
+    delay_s: float
+    reason: str
+    crash_count_in_window: int
+
+
+class HubWatchdogPolicy:
+    """Bounded exponential-backoff crash supervisor with healthy-uptime reset and safety halt."""
+
+    def __init__(
+        self,
+        *,
+        backoff_schedule_s: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0),
+        healthy_uptime_reset_s: float = 60.0,
+        max_crashes_in_window: int = 5,
+        crash_window_s: float = 120.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._schedule = backoff_schedule_s or (2.0, 5.0, 10.0, 30.0)
+        self._healthy_uptime_reset_s = max(1.0, float(healthy_uptime_reset_s))
+        self._max_crashes = max(1, int(max_crashes_in_window))
+        self._crash_window_s = max(1.0, float(crash_window_s))
+        self._clock = clock
+        self._step_index = 0
+        self._recent_crashes: list[float] = []
+        self._halted = False
+
+    @property
+    def halted(self) -> bool:
+        """Return True if rapid crash loop triggered a safety halt."""
+        return self._halted
+
+    def reset(self) -> None:
+        """Reset backoff progression and safety-halt state cleanly."""
+        self._step_index = 0
+        self._recent_crashes.clear()
+        self._halted = False
+
+    def record_exit(self, returncode: int | None, uptime_s: float) -> WatchdogDecision:
+        """Classify a Hub process exit and determine restart eligibility & backoff delay."""
+        if returncode == 0:
+            self._step_index = 0
+            return WatchdogDecision(
+                should_restart=False,
+                delay_s=0.0,
+                reason="clean_exit",
+                crash_count_in_window=len(self._recent_crashes),
+            )
+
+        now = self._clock()
+        cutoff = now - self._crash_window_s
+        self._recent_crashes = [ts for ts in self._recent_crashes if ts >= cutoff]
+        self._recent_crashes.append(now)
+
+        if uptime_s >= self._healthy_uptime_reset_s:
+            self._step_index = 0
+
+        if len(self._recent_crashes) >= self._max_crashes:
+            self._halted = True
+            return WatchdogDecision(
+                should_restart=False,
+                delay_s=0.0,
+                reason="safety_halt",
+                crash_count_in_window=len(self._recent_crashes),
+            )
+
+        delay = self._schedule[min(self._step_index, len(self._schedule) - 1)]
+        if self._step_index < len(self._schedule) - 1:
+            self._step_index += 1
+        return WatchdogDecision(
+            should_restart=True,
+            delay_s=delay,
+            reason="crash_restart",
+            crash_count_in_window=len(self._recent_crashes),
+        )
+    MUTED = "MUTED"
+    OFFLINE = "OFFLINE"
 
 
 _STATE_COLORS: dict[TrayVisualState, tuple[int, int, int, int]] = {
@@ -313,11 +397,19 @@ class OmniTrayApplication:
         client: TrayHubClient,
         child_process: subprocess.Popen[bytes] | None = None,
         poll_interval_s: float = 2.0,
+        watchdog_enabled: bool = False,
+        hub_launcher: Callable[[], subprocess.Popen[bytes]] | None = None,
+        watchdog_policy: HubWatchdogPolicy | None = None,
     ) -> None:
         self._hub_url = hub_url.rstrip("/")
         self._client = client
         self._child_process = child_process
+        self._child_started_at = time.monotonic()
         self._poll_interval_s = max(0.5, poll_interval_s)
+        self._watchdog_enabled = watchdog_enabled
+        self._hub_launcher = hub_launcher
+        self._watchdog = watchdog_policy or HubWatchdogPolicy()
+        self._status_override: str | None = None
         self._stop_event = threading.Event()
         self._snapshot = determine_tray_visual_state(None)
         self._icon: Any = None
@@ -366,6 +458,22 @@ class OmniTrayApplication:
             with contextlib.suppress(Exception):
                 self._child_process.kill()
 
+    def restart_hub(self) -> None:
+        """Manually restart child Core Hub after a safety halt or transient crash."""
+        if self._hub_launcher is None:
+            return
+        self._watchdog.reset()
+        self._status_override = "OMNI-VOICE: Restarting Hub..."
+        if self._child_process is not None and self._child_process.poll() is None:
+            self._shutdown_child_hub()
+        try:
+            self._child_process = self._hub_launcher()
+            self._child_started_at = time.monotonic()
+            self._status_override = None
+        except Exception as exc:
+            _LOGGER.error("tray.manual_hub_restart_failed", error=str(exc))
+            self._status_override = "OMNI-VOICE: Hub Restart Failed"
+
     def clean_shutdown(self) -> None:
         """Trigger graceful Core Hub shutdown and close the tray icon cleanly."""
         self._stop_event.set()
@@ -378,6 +486,11 @@ class OmniTrayApplication:
         """Construct dynamic right-click pystray Menu."""
         return pystray.Menu(
             pystray.MenuItem("Open Operator Console", lambda _icon, _item: self.open_console()),
+            pystray.MenuItem(
+                "Restart Core Hub",
+                lambda _icon, _item: self.restart_hub(),
+                visible=lambda _item: self._watchdog.halted and self._hub_launcher is not None,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 lambda _item: (
@@ -415,14 +528,58 @@ class OmniTrayApplication:
             next_snap = determine_tray_visual_state(health)
             changed = next_snap.visual_state != self._snapshot.visual_state
             self._snapshot = next_snap
+            tooltip = self._status_override or next_snap.tooltip
             if self._icon is not None:
                 with contextlib.suppress(Exception):
-                    self._icon.title = next_snap.tooltip
+                    self._icon.title = tooltip
                     if changed:
                         self._icon.icon = render_tray_icon(next_snap.visual_state)
                     self._icon.update_menu()
             if self._child_process is not None and self._child_process.poll() is not None:
-                _LOGGER.info("tray.hub_child_exited", code=self._child_process.returncode)
+                exit_code = self._child_process.returncode
+                uptime_s = max(0.0, time.monotonic() - self._child_started_at)
+                _LOGGER.info("tray.hub_child_exited", code=exit_code, uptime_s=round(uptime_s, 1))
+                if (
+                    self._watchdog_enabled
+                    and self._hub_launcher is not None
+                    and not self._watchdog.halted
+                ):
+                    decision = self._watchdog.record_exit(exit_code, uptime_s)
+                    if decision.should_restart:
+                        self._status_override = (
+                            f"OMNI-VOICE: Hub restarting in {decision.delay_s:.0f}s..."
+                        )
+                        _LOGGER.warning(
+                            "tray.watchdog_restarting",
+                            delay_s=decision.delay_s,
+                            crash_count=decision.crash_count_in_window,
+                        )
+                        if self._icon is not None:
+                            with contextlib.suppress(Exception):
+                                self._icon.title = self._status_override
+                        if self._stop_event.wait(decision.delay_s):
+                            break
+                        try:
+                            self._child_process = self._hub_launcher()
+                            self._child_started_at = time.monotonic()
+                            self._status_override = None
+                            continue
+                        except Exception as exc:
+                            _LOGGER.error("tray.watchdog_spawn_failed", error=str(exc))
+                    elif decision.reason == "safety_halt":
+                        self._child_process = None
+                        self._status_override = "OMNI-VOICE: Hub Crashed (Safety Halt)"
+                        _LOGGER.error(
+                            "tray.watchdog_safety_halt",
+                            crashes=decision.crash_count_in_window,
+                        )
+                        if self._icon is not None:
+                            with contextlib.suppress(Exception):
+                                self._icon.title = self._status_override
+                                self._icon.icon = render_tray_icon(TrayVisualState.DISCONNECTED)
+                                self._icon.update_menu()
+                        self._stop_event.wait(self._poll_interval_s)
+                        continue
                 self._stop_event.set()
                 if self._icon is not None:
                     with contextlib.suppress(Exception):
@@ -647,6 +804,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-audio", action="store_true")
     parser.add_argument("--enable-tls", action="store_true")
     parser.add_argument("--open-console", action="store_true")
+    parser.add_argument("--watchdog", action="store_true")
+    parser.add_argument("--no-watchdog", action="store_true")
     parser.add_argument("--export-icon", default="")
     args = parser.parse_args(argv)
 
@@ -681,27 +840,38 @@ def main(argv: list[str] | None = None) -> int:
 
     client = TrayHubClient(hub_url=hub_url, bearer_token=token, ca_cert_path=ca_path)
     child: subprocess.Popen[bytes] | None = None
+    watchdog_on = bool(args.launch_hub and not args.no_watchdog) or bool(args.watchdog)
+
+    def _spawn_managed_hub() -> subprocess.Popen[bytes]:
+        _ensure_ollama_running()
+        return _spawn_hidden_hub(
+            repo_root=repo_root,
+            bind_host=args.bind_host,
+            port=args.port,
+            no_audio=args.no_audio,
+            enable_tls=args.enable_tls,
+            bearer_token=token,
+        )
+
     if args.launch_hub:
         existing_health = client.fetch_health()
         if existing_health and existing_health.get("status") == "ok":
             _LOGGER.info("tray.attached_to_existing_hub", hub_url=hub_url)
         else:
-            _ensure_ollama_running()
-            child = _spawn_hidden_hub(
-                repo_root=repo_root,
-                bind_host=args.bind_host,
-                port=args.port,
-                no_audio=args.no_audio,
-                enable_tls=args.enable_tls,
-                bearer_token=token,
-            )
+            child = _spawn_managed_hub()
             time.sleep(0.6)
             if child.poll() is not None:
                 _LOGGER.error("tray.hub_exited_early", returncode=child.returncode)
                 client.close()
                 return 1
 
-    app = OmniTrayApplication(hub_url=hub_url, client=client, child_process=child)
+    app = OmniTrayApplication(
+        hub_url=hub_url,
+        client=client,
+        child_process=child,
+        watchdog_enabled=watchdog_on,
+        hub_launcher=_spawn_managed_hub if args.launch_hub else None,
+    )
     if args.open_console:
         threading.Thread(
             target=_wait_and_open_console,
