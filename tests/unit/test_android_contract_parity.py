@@ -559,6 +559,62 @@ def test_android_builtin_qr_scanner_and_lan_discovery_contracts() -> None:
     assert "discoverMatchingHub" in fg_src
 
 
+def test_android_in_app_ota_updater_and_signing_contracts() -> None:
+    updater_src = (SPOKE_SRC / "AppUpdateManager.kt").read_text(encoding="utf-8")
+    main_src = (SPOKE_SRC / "MainActivity.kt").read_text(encoding="utf-8")
+    gradle_src = (ANDROID_ROOT / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    file_paths_xml = (
+        ANDROID_ROOT / "app" / "src" / "main" / "res" / "xml" / "file_paths.xml"
+    ).read_text(encoding="utf-8")
+    manifest_root = DefusedET.fromstring(MANIFEST_PATH.read_text(encoding="utf-8"))
+    release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    declared_permissions = {
+        elem.attrib.get(f"{ANDROID_NS}name")
+        for elem in manifest_root.findall("uses-permission")
+    }
+    assert "android.permission.REQUEST_INSTALL_PACKAGES" in declared_permissions
+
+    application = manifest_root.find("application")
+    assert application is not None
+    providers = application.findall("provider")
+    fp = next(
+        (
+            p
+            for p in providers
+            if p.attrib.get(f"{ANDROID_NS}name") == "androidx.core.content.FileProvider"
+        ),
+        None,
+    )
+    assert fp is not None, "AndroidManifest.xml must declare androidx.core.content.FileProvider"
+    assert fp.attrib.get(f"{ANDROID_NS}authorities") == "${applicationId}.fileprovider"
+    assert fp.attrib.get(f"{ANDROID_NS}exported") == "false"
+    assert fp.attrib.get(f"{ANDROID_NS}grantUriPermissions") == "true"
+
+    paths_root = DefusedET.fromstring(file_paths_xml)
+    cache_paths = paths_root.findall("cache-path")
+    assert any(cp.attrib.get("path") == "updates/" for cp in cache_paths)
+
+    assert "buildConfig = true" in gradle_src
+    assert "OMNI_VERSION_NAME" in gradle_src
+    assert "OMNI_VERSION_CODE" in gradle_src
+    assert "signingConfigs" in gradle_src
+
+    # Updater must enforce HTTPS GitHub host allowlist, verified redirects, SHA-256 & cert pinning
+    assert "followRedirects(false)" in updater_src
+    assert "api.github.com" in updater_src
+    assert "objects.githubusercontent.com" in updater_src
+    assert "SHA-256" in updater_src
+    assert "GET_SIGNING_CERTIFICATES" in updater_src
+    assert "FileProvider.getUriForFile" in updater_src
+    assert "ACTION_MANAGE_UNKNOWN_APP_SOURCES" in main_src or (
+        "ACTION_MANAGE_UNKNOWN_APP_SOURCES" in updater_src
+    )
+    assert "AppUpdateManager" in main_src
+    assert "OMNI_VERSION_NAME" in release_yml
+    assert "assembleRelease" in release_yml
+
+
 def test_android_tls_pinning_streamable_http_sse_and_envelope_parity() -> None:
     mcp_src = (SPOKE_SRC / "McpStreamableHttpClient.kt").read_text(encoding="utf-8")
 

@@ -4,6 +4,50 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+fun computeSemVerCode(verName: String): Int {
+    val clean = verName.trim().trimStart('v', 'V').substringBefore('-')
+    val parts = clean.split('.').mapNotNull { it.toIntOrNull() }
+    val major = parts.getOrElse(0) { 2 }.coerceIn(0, 99)
+    val minor = parts.getOrElse(1) { 6 }.coerceIn(0, 99)
+    val patch = parts.getOrElse(2) { 0 }.coerceIn(0, 99)
+    return (major * 10_000) + (minor * 100) + patch
+}
+
+val omniVersionName: String = (
+    (project.findProperty("OMNI_VERSION_NAME") as? String)
+        ?: System.getenv("OMNI_VERSION_NAME")
+    )
+    ?.trim()
+    ?.trimStart('v', 'V')
+    ?.takeIf { it.isNotEmpty() }
+    ?: "2.6.0"
+
+val omniVersionCode: Int = (
+    (project.findProperty("OMNI_VERSION_CODE") as? String)
+        ?: System.getenv("OMNI_VERSION_CODE")
+    )
+    ?.trim()
+    ?.toIntOrNull()
+    ?: computeSemVerCode(omniVersionName)
+
+val releaseKeystorePath: String? = (
+    (project.findProperty("OMNI_ANDROID_KEYSTORE_PATH") as? String)
+        ?: System.getenv("OMNI_ANDROID_KEYSTORE_PATH")
+    )
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+val releaseStorePassword: String? = System.getenv("OMNI_ANDROID_KEYSTORE_PASSWORD")
+    ?.takeIf { it.isNotEmpty() }
+val releaseKeyAlias: String? = System.getenv("OMNI_ANDROID_KEY_ALIAS")
+    ?.takeIf { it.isNotEmpty() }
+val releaseKeyPassword: String? = System.getenv("OMNI_ANDROID_KEY_PASSWORD")
+    ?.takeIf { it.isNotEmpty() }
+val hasReleaseSigning: Boolean = !releaseKeystorePath.isNullOrBlank() &&
+    file(releaseKeystorePath).isFile &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 android {
     namespace = "com.omnivoice.spoke"
     compileSdk = 35
@@ -12,15 +56,35 @@ android {
         applicationId = "com.omnivoice.spoke"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = omniVersionCode
+        versionName = omniVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false

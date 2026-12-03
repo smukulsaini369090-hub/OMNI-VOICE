@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
@@ -22,6 +23,7 @@ import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.ColorRes
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -34,14 +36,19 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import java.io.File
 import java.net.URI
 
 data class PairingPayload(
@@ -70,6 +77,31 @@ class MainActivity : AppCompatActivity() {
     private lateinit var batteryReadyChip: Chip
     private lateinit var serviceToggleButton: MaterialButton
     private lateinit var micPermButton: MaterialButton
+    private lateinit var updateStatusChip: Chip
+    private lateinit var updateSummaryText: TextView
+    private lateinit var installUpdateButton: MaterialButton
+    private lateinit var checkUpdatesButton: MaterialButton
+
+    @Volatile
+    private var latestReleaseAvailable: AppReleaseInfo? = null
+
+    @Volatile
+    private var activeUpdateDialog: AlertDialog? = null
+
+    @Volatile
+    private var activeDownloadJob: Job? = null
+
+    @Volatile
+    private var activeDownloadCall: Call? = null
+
+    @Volatile
+    private var pendingInstallApk: File? = null
+
+    @Volatile
+    private var pendingInstallDigest: String = ""
+
+    @Volatile
+    private var pendingInstallVerified: Boolean = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -402,21 +434,78 @@ class MainActivity : AppCompatActivity() {
         permCard.content.addView(shizukuSwitch, fullWidthParams(top = 12))
         container.addView(permCard.card, fullWidthParams(top = 14))
 
+        // App Version & Tamper-Verified In-App OTA Updates Card
+        val updatesCard = createSectionCard(
+            title = "App Version & OTA Updates",
+            subtitle = "Signed GitHub Releases · SHA-256 & certificate verified",
+        )
+        val versionChips = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(6)
+        }
+        val installedVerChip = createStatusPillChip(
+            "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
+            "accent",
+        )
+        updateStatusChip = createStatusPillChip("Checking...", "neutral")
+        versionChips.addView(installedVerChip)
+        versionChips.addView(updateStatusChip)
+        updatesCard.content.addView(versionChips, fullWidthParams(top = 8))
+
+        updateSummaryText = TextView(this).apply {
+            text = "Checking GitHub Releases for newer builds..."
+            textSize = 13f
+            setTextColor(colorOf(R.color.omni_text_secondary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        updatesCard.content.addView(updateSummaryText, fullWidthParams(top = 8))
+
+        installUpdateButton = MaterialButton(this).apply {
+            text = "Download & Install Update"
+            visibility = View.GONE
+            setOnClickListener {
+                val rel = latestReleaseAvailable
+                if (rel != null) {
+                    showUpdateAvailableDialog(rel)
+                }
+            }
+        }
+        stylePrimaryButton(installUpdateButton, destructive = false)
+        updatesCard.content.addView(installUpdateButton, fullWidthParams(top = 12))
+
+        checkUpdatesButton = MaterialButton(this).apply {
+            text = "Check GitHub for Updates"
+            setOnClickListener { checkForAppUpdates(userTriggered = true) }
+        }
+        styleSecondaryButton(checkUpdatesButton)
+        updatesCard.content.addView(checkUpdatesButton, fullWidthParams(top = 8))
+        container.addView(updatesCard.card, fullWidthParams(top = 14))
+
         rootScroll.addView(container)
         setContentView(rootScroll)
 
         applyStaggeredEntrance(
-            listOf(statusCard.card, pairingCard.card, configCard.card, permCard.card),
+            listOf(statusCard.card, pairingCard.card, configCard.card, permCard.card, updatesCard.card),
         )
         refreshPermissionLabels(hasMicPermission())
         refreshReadinessChips()
         observeServiceState()
+        checkForAppUpdates(userTriggered = false)
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionLabels(hasMicPermission())
         refreshReadinessChips()
+        resumePendingApkInstallIfAllowed()
+    }
+
+    override fun onDestroy() {
+        activeDownloadJob?.cancel()
+        runCatching { activeDownloadCall?.cancel() }
+        runCatching { activeUpdateDialog?.dismiss() }
+        activeUpdateDialog = null
+        super.onDestroy()
     }
 
     private fun observeServiceState() {
@@ -824,6 +913,278 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun checkForAppUpdates(userTriggered: Boolean) {
+        applyStatusChipStyle(updateStatusChip, "Checking...", "neutral")
+        if (userTriggered) {
+            updateSummaryText.text = "Checking GitHub Releases (v${BuildConfig.VERSION_NAME})..."
+            checkUpdatesButton.isEnabled = false
+        }
+        lifecycleScope.launch {
+            val outcome = AppUpdateManager.checkForUpdate()
+            checkUpdatesButton.isEnabled = true
+            when (outcome) {
+                is UpdateCheckOutcome.UpdateAvailable -> {
+                    latestReleaseAvailable = outcome.release
+                    applyStatusChipStyle(updateStatusChip, "v${outcome.release.versionName} Available", "warn")
+                    val sizeMb = if (outcome.release.apkSizeBytes > 0L) {
+                        " (%.1f MB)".format(outcome.release.apkSizeBytes / (1024.0 * 1024.0))
+                    } else {
+                        ""
+                    }
+                    updateSummaryText.text =
+                        "New version ${outcome.release.tagName}$sizeMb is ready. Tap below to install in-place."
+                    installUpdateButton.text = "Update to ${outcome.release.tagName}"
+                    installUpdateButton.visibility = View.VISIBLE
+                    showUpdateAvailableDialog(outcome.release)
+                }
+                is UpdateCheckOutcome.UpToDate -> {
+                    latestReleaseAvailable = null
+                    installUpdateButton.visibility = View.GONE
+                    applyStatusChipStyle(updateStatusChip, "Up to Date", "ok")
+                    updateSummaryText.text =
+                        "Running latest release v${outcome.installedVersionName} (GitHub: v${outcome.latestVersionName})."
+                }
+                is UpdateCheckOutcome.Failed -> {
+                    latestReleaseAvailable = null
+                    installUpdateButton.visibility = View.GONE
+                    applyStatusChipStyle(
+                        updateStatusChip,
+                        if (userTriggered) "Check Failed" else "Offline",
+                        "neutral",
+                    )
+                    updateSummaryText.text = if (userTriggered) {
+                        "Update check failed: ${outcome.reason}"
+                    } else {
+                        "Could not reach GitHub now. Tap Check GitHub for Updates when online."
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(release: AppReleaseInfo) {
+        if (isFinishing || isDestroyed) return
+        runCatching { activeUpdateDialog?.dismiss() }
+
+        val dialogContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(colorOf(R.color.omni_surface_hero_top), colorOf(R.color.omni_surface_glass)),
+            ).apply {
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), colorOf(R.color.omni_border_strong))
+            }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Update Available (${release.tagName})"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(colorOf(R.color.omni_text_primary))
+        }
+        dialogContent.addView(titleView)
+
+        val pillRow = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(6)
+        }
+        pillRow.addView(createStatusPillChip("Installed v${BuildConfig.VERSION_NAME}", "neutral"))
+        pillRow.addView(createStatusPillChip("New v${release.versionName}", "ok"))
+        if (release.apkSizeBytes > 0L) {
+            val mbLabel = "%.1f MB".format(release.apkSizeBytes / (1024.0 * 1024.0))
+            pillRow.addView(createStatusPillChip(mbLabel, "accent"))
+        }
+        dialogContent.addView(pillRow, fullWidthParams(top = 10))
+
+        val stepText = TextView(this).apply {
+            text = "Ready to download official APK & verify SHA-256 + certificate."
+            textSize = 13f
+            setTextColor(colorOf(R.color.omni_text_secondary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        dialogContent.addView(stepText, fullWidthParams(top = 10))
+
+        val progressBar = LinearProgressIndicator(this).apply {
+            visibility = View.GONE
+            max = 100
+            progress = 0
+            trackThickness = dp(6)
+            trackCornerRadius = dp(6)
+            setIndicatorColor(colorOf(R.color.omni_accent_sky))
+            trackColor = colorOf(R.color.omni_bg_well)
+        }
+        dialogContent.addView(progressBar, fullWidthParams(top = 10))
+
+        val notesScroll = ScrollView(this).apply {
+            background = GradientDrawable().apply {
+                setColor(colorOf(R.color.omni_bg_well))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), colorOf(R.color.omni_border_subtle))
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val notesText = TextView(this).apply {
+            text = release.releaseNotes
+            textSize = 12.5f
+            setTextColor(colorOf(R.color.omni_text_secondary))
+        }
+        notesScroll.addView(notesText)
+        dialogContent.addView(
+            notesScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(130)).apply {
+                topMargin = dp(12)
+            },
+        )
+
+        val actionBtn = MaterialButton(this).apply {
+            text = "Download & Install"
+        }
+        stylePrimaryButton(actionBtn, destructive = false)
+        dialogContent.addView(actionBtn, fullWidthParams(top = 14))
+
+        val dismissBtn = MaterialButton(this).apply {
+            text = "Later"
+        }
+        styleSecondaryButton(dismissBtn)
+        dialogContent.addView(dismissBtn, fullWidthParams(top = 8))
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setView(dialogContent)
+            .setCancelable(true)
+            .create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        activeUpdateDialog = dialog
+
+        actionBtn.setOnClickListener {
+            actionBtn.isEnabled = false
+            actionBtn.text = "Downloading..."
+            dismissBtn.text = "Cancel Download"
+            progressBar.visibility = View.VISIBLE
+            progressBar.isIndeterminate = true
+
+            activeDownloadJob?.cancel()
+            activeDownloadJob = lifecycleScope.launch {
+                val prep = AppUpdateManager.downloadAndVerifyUpdate(
+                    context = applicationContext,
+                    release = release,
+                    onProgress = { progress ->
+                        runOnUiThread {
+                            stepText.text =
+                                "Step ${progress.stepIndex} of ${progress.stepTotal}: ${progress.stageLabel}"
+                            if (progress.percent > 0) {
+                                progressBar.isIndeterminate = false
+                                progressBar.setProgressCompat(progress.percent, true)
+                            }
+                        }
+                    },
+                    onActiveCallChanged = { call -> activeDownloadCall = call },
+                )
+
+                when (prep) {
+                    is InstallPreparationResult.ReadyToInstall -> {
+                        stepText.text = if (prep.checksumVerified) {
+                            "Step 3 of 3: SHA-256 & signature verified. Opening installer..."
+                        } else {
+                            "Step 3 of 3: Package signature verified. Opening installer..."
+                        }
+                        dialogContent.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        runCatching { dialog.dismiss() }
+                        launchVerifiedInstaller(prep.apkFile)
+                    }
+                    is InstallPreparationResult.PermissionRequired -> {
+                        pendingInstallApk = prep.apkFile
+                        pendingInstallDigest = prep.sha256Digest
+                        pendingInstallVerified = prep.checksumVerified
+                        stepText.text =
+                            "Enable 'Allow from this source' in Android Settings; installation will resume automatically when you return."
+                        progressBar.visibility = View.GONE
+                        actionBtn.isEnabled = true
+                        actionBtn.text = "Grant Install Permission"
+                        dismissBtn.text = "Close"
+                        actionBtn.setOnClickListener {
+                            runCatching {
+                                startActivity(AppUpdateManager.buildUnknownSourcesSettingsIntent(this@MainActivity))
+                            }
+                        }
+                    }
+                    is InstallPreparationResult.SignatureConflict -> {
+                        progressBar.visibility = View.GONE
+                        stepText.text =
+                            "Signing key changed (Installed: ${prep.installedCertSha256.take(14)}... vs New: ${prep.archiveCertSha256.take(14)}...). Android requires uninstalling the older debug build once so all future release builds can update seamlessly in-place."
+                        actionBtn.isEnabled = true
+                        actionBtn.text = "Open App Info to Uninstall Old Build"
+                        dismissBtn.text = "Close"
+                        actionBtn.setOnClickListener {
+                            val appInfo = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName"),
+                            )
+                            runCatching { startActivity(appInfo) }
+                        }
+                    }
+                    is InstallPreparationResult.Failed -> {
+                        progressBar.visibility = View.GONE
+                        stepText.text = "Update error: ${prep.message}"
+                        actionBtn.isEnabled = true
+                        actionBtn.text = "Retry Download"
+                        dismissBtn.text = "Close"
+                    }
+                }
+            }
+        }
+
+        dismissBtn.setOnClickListener {
+            activeDownloadJob?.cancel()
+            activeDownloadJob = null
+            runCatching { activeDownloadCall?.cancel() }
+            activeDownloadCall = null
+            dialog.dismiss()
+        }
+
+        dialog.setOnCancelListener {
+            activeDownloadJob?.cancel()
+            activeDownloadJob = null
+            runCatching { activeDownloadCall?.cancel() }
+            activeDownloadCall = null
+        }
+        dialog.setOnDismissListener {
+            if (activeUpdateDialog === dialog) {
+                activeUpdateDialog = null
+            }
+        }
+        dialog.show()
+    }
+
+    private fun resumePendingApkInstallIfAllowed() {
+        val apkFile = pendingInstallApk ?: return
+        if (!apkFile.isFile) {
+            pendingInstallApk = null
+            return
+        }
+        if (packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            val recheck = AppUpdateManager.evaluateInstallReadiness(
+                context = applicationContext,
+                apkFile = apkFile,
+                sha256Digest = pendingInstallDigest,
+                checksumVerified = pendingInstallVerified,
+            )
+            if (recheck is InstallPreparationResult.ReadyToInstall) {
+                runCatching { activeUpdateDialog?.dismiss() }
+                launchVerifiedInstaller(recheck.apkFile)
+            }
+        }
+    }
+
+    private fun launchVerifiedInstaller(apkFile: File) {
+        val intent = AppUpdateManager.buildInstallApkIntent(this, apkFile)
+        runCatching { startActivity(intent) }.onFailure { err ->
+            updateSummaryText.text = "Unable to launch package installer: ${err.message}"
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "omni_voice_secure_prefs"

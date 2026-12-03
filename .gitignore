@@ -55,6 +55,8 @@ certs/*.key
 *.pem
 *.p12
 *.pfx
+*.jks
+*.keystore
 
 # SQLite / Local DBs
 *.sqlite
