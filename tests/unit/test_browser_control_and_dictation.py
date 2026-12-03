@@ -619,8 +619,33 @@ async def test_uia_tab_probe_degrades_gracefully_on_transient_com_error(
         def ControlFromHandle(_hwnd: int) -> Any:
             raise OSError("Transient COM RPC_E_CANTCALLOUT_ININPUTSYNCCALL")
 
+    class _FakeWin32Con:
+        SW_RESTORE = 9
+        SW_MINIMIZE = 6
+        SW_MAXIMIZE = 3
+        WM_CLOSE = 16
+
+    class _FakeWin32Gui:
+        @staticmethod
+        def IsIconic(_hwnd: int) -> int:
+            return 0
+
+        @staticmethod
+        def ShowWindow(_hwnd: int, _cmd: int) -> None:
+            return None
+
+        @staticmethod
+        def SetForegroundWindow(_hwnd: int) -> None:
+            raise OSError("Simulated foreground failure")
+
+        @staticmethod
+        def PostMessage(_hwnd: int, _msg: int, _w: int, _l: int) -> None:
+            return None
+
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setitem(sys.modules, "uiautomation", _BrokenAuto())
+    monkeypatch.setitem(sys.modules, "win32con", _FakeWin32Con())
+    monkeypatch.setitem(sys.modules, "win32gui", _FakeWin32Gui())
     monkeypatch.setattr(uia_control, "com_thread_scope", contextlib.nullcontext)
 
     win = WindowSnapshot(909, "YouTube - Brave", "brave.exe", (0, 0, 1280, 800))
