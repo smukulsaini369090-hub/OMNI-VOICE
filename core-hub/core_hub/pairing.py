@@ -15,7 +15,7 @@ from typing import Any
 import psutil  # type: ignore[import-untyped]
 import segno
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 
 from core_hub.tls_certs import generate_dev_certs
 
@@ -320,6 +320,19 @@ def ensure_pairing_tls_certs(
             if not expected_sans.issubset(existing_sans):
                 needs_regen = True
                 reason = "san_mismatch"
+            else:
+                try:
+                    chain_certs = x509.load_pem_x509_certificates(srv_crt.read_bytes())
+                    ca_obj = x509.load_pem_x509_certificate(ca_crt.read_bytes())
+                    if len(chain_certs) < 2:
+                        chain_certs[0].verify_directly_issued_by(ca_obj)
+                        srv_crt.write_bytes(
+                            chain_certs[0].public_bytes(serialization.Encoding.PEM)
+                            + ca_obj.public_bytes(serialization.Encoding.PEM)
+                        )
+                except Exception:
+                    needs_regen = True
+                    reason = "invalid_chain"
 
     if needs_regen:
         generate_dev_certs(

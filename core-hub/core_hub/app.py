@@ -9,7 +9,7 @@ import os
 import secrets
 import signal
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -41,6 +41,7 @@ from workers.news_briefing import (
 
 from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
+from core_hub.desktop_health import probe_interactive_desktop
 from core_hub.key_manager import normalize_and_repair_key
 from core_hub.mcp_router import build_host_stdio_spoke_client
 from core_hub.memory_store import (
@@ -723,6 +724,7 @@ def create_app(
             "desktopAudioRunning": bool(
                 desktop_audio_holder[0] is not None and desktop_audio_holder[0].running
             ),
+            "desktopSession": await asyncio.to_thread(probe_interactive_desktop),
             "listeningMode": active_orchestrator.listening_mode.value,
             "audioProfile": active_orchestrator.audio_profile.value,
             "muted": active_orchestrator.muted,
@@ -2071,75 +2073,130 @@ def create_app(
 
         await websocket.accept()
         audio_remainder = b""
+        output_ready_event = asyncio.Event()
+        register_waiter = getattr(active_orchestrator, "register_output_audio_waiter", None)
+        unregister_waiter = getattr(active_orchestrator, "unregister_output_audio_waiter", None)
+        has_output_waiter = False
+        if callable(register_waiter):
+            register_waiter(output_ready_event)
+            has_output_waiter = True
+
+        async def _flush_ws_downlink(max_chunks: int | None = None) -> None:
+            eng_cur = desktop_audio_holder[0]
+            if eng_cur is not None and eng_cur.running:
+                return
+            sent = 0
+            while max_chunks is None or sent < max_chunks:
+                out_pcm = active_orchestrator.consume_output_chunk(OUTPUT_FRAME_BYTES * 5)
+                if not out_pcm:
+                    break
+                await websocket.send_bytes(out_pcm)
+                sent += 1
+
+        recv_task: asyncio.Task[MutableMapping[str, Any]] | None = asyncio.create_task(
+            websocket.receive()
+        )
+        wake_task: asyncio.Task[Any] | None = (
+            asyncio.create_task(output_ready_event.wait()) if has_output_waiter else None
+        )
         try:
             while True:
-                message = await websocket.receive()
-                msg_type = message.get("type")
-                if msg_type == "websocket.disconnect":
-                    break
+                wait_set: set[asyncio.Task[Any]] = set()
+                if recv_task is not None:
+                    wait_set.add(recv_task)
+                if wake_task is not None:
+                    wait_set.add(wake_task)
+                done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
 
-                raw_bytes = message.get("bytes")
-                if raw_bytes is not None:
-                    combined = audio_remainder + bytes(raw_bytes)
-                    frames, audio_remainder = slice_pcm_frames(combined, INPUT_FRAME_BYTES)
-                    for frame in frames:
-                        await active_orchestrator.handle_user_audio_frame(
-                            frame,
-                            origin=ConfirmationOrigin.ANDROID_MIC,
-                        )
-                    eng = desktop_audio_holder[0]
-                    if eng is None or not eng.running:
-                        out_pcm = active_orchestrator.consume_output_chunk(OUTPUT_FRAME_BYTES * 5)
-                        if out_pcm:
-                            await websocket.send_bytes(out_pcm)
-                    continue
+                if recv_task is not None and recv_task in done:
+                    message = recv_task.result()
+                    recv_task = None
+                    msg_type = message.get("type")
+                    if msg_type == "websocket.disconnect":
+                        break
 
-                raw_text = message.get("text")
-                if raw_text is not None:
-                    try:
-                        event = json.loads(raw_text)
-                    except json.JSONDecodeError:
-                        await websocket.send_text(
-                            json.dumps({"type": "error", "message": "Invalid JSON control frame"})
-                        )
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    ev_type = event.get("type")
-                    if ev_type == "barge_in":
-                        await active_orchestrator.trigger_manual_barge_in()
-                        await websocket.send_text(
-                            json.dumps(
-                                {
-                                    "type": "barge_in_ack",
-                                    "generationId": active_orchestrator.fsm.generation_id,
-                                }
+                    raw_bytes = message.get("bytes")
+                    if raw_bytes is not None:
+                        combined = audio_remainder + bytes(raw_bytes)
+                        frames, audio_remainder = slice_pcm_frames(combined, INPUT_FRAME_BYTES)
+                        for frame in frames:
+                            await active_orchestrator.handle_user_audio_frame(
+                                frame,
+                                origin=ConfirmationOrigin.ANDROID_MIC,
                             )
-                        )
-                    elif ev_type == "context_update":
-                        await active_orchestrator.push_context_update(
-                            foreground_process=event.get("foregroundProcess"),
-                            foreground_window_title=event.get("foregroundWindowTitle"),
-                            focus_mode_active=bool(event.get("focusModeActive", False)),
-                        )
-                        await websocket.send_text(json.dumps({"type": "context_update_ack"}))
-                    elif ev_type == "transcript":
-                        text_val = str(event.get("text") or "")
-                        handled = await active_orchestrator.handle_user_transcript(
-                            text_val,
-                            origin=ConfirmationOrigin.ANDROID_MIC,
-                        )
-                        await websocket.send_text(
-                            json.dumps({"type": "transcript_ack", "handled": handled})
-                        )
-                    elif ev_type == "ping":
-                        await websocket.send_text(
-                            json.dumps({"type": "pong", "ts": time.time()})
-                        )
+                        await _flush_ws_downlink(max_chunks=1)
+                    else:
+                        raw_text = message.get("text")
+                        if raw_text is not None:
+                            try:
+                                event = json.loads(raw_text)
+                            except json.JSONDecodeError:
+                                await websocket.send_text(
+                                    json.dumps(
+                                        {"type": "error", "message": "Invalid JSON control frame"}
+                                    )
+                                )
+                                recv_task = asyncio.create_task(websocket.receive())
+                                continue
+                            if isinstance(event, dict):
+                                ev_type = event.get("type")
+                                if ev_type == "barge_in":
+                                    await active_orchestrator.trigger_manual_barge_in()
+                                    await websocket.send_text(
+                                        json.dumps(
+                                            {
+                                                "type": "barge_in_ack",
+                                                "generationId": (
+                                                    active_orchestrator.fsm.generation_id
+                                                ),
+                                            }
+                                        )
+                                    )
+                                elif ev_type == "context_update":
+                                    await active_orchestrator.push_context_update(
+                                        foreground_process=event.get("foregroundProcess"),
+                                        foreground_window_title=event.get(
+                                            "foregroundWindowTitle"
+                                        ),
+                                        focus_mode_active=bool(
+                                            event.get("focusModeActive", False)
+                                        ),
+                                    )
+                                    await websocket.send_text(
+                                        json.dumps({"type": "context_update_ack"})
+                                    )
+                                elif ev_type == "transcript":
+                                    text_val = str(event.get("text") or "")
+                                    handled = await active_orchestrator.handle_user_transcript(
+                                        text_val,
+                                        origin=ConfirmationOrigin.ANDROID_MIC,
+                                    )
+                                    await websocket.send_text(
+                                        json.dumps({"type": "transcript_ack", "handled": handled})
+                                    )
+                                elif ev_type == "ping":
+                                    await websocket.send_text(
+                                        json.dumps({"type": "pong", "ts": time.time()})
+                                    )
+                    recv_task = asyncio.create_task(websocket.receive())
+
+                if wake_task is not None and wake_task in done:
+                    wake_task.result()
+                    output_ready_event.clear()
+                    await _flush_ws_downlink()
+                    wake_task = asyncio.create_task(output_ready_event.wait())
         except WebSocketDisconnect:
             _LOGGER.info("ws_audio.disconnected")
         except Exception as exc:
             _LOGGER.warning("ws_audio.error", error=str(exc))
+        finally:
+            if has_output_waiter and callable(unregister_waiter):
+                unregister_waiter(output_ready_event)
+            for pending_task in (recv_task, wake_task):
+                if pending_task is not None and not pending_task.done():
+                    pending_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await pending_task
 
     @app.websocket("/ws/ui")
     async def ws_ui(websocket: WebSocket) -> None:

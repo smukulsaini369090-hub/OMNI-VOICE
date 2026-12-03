@@ -202,6 +202,7 @@ ALLOWED_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "settings": ("ms-settings:",),
     # ── File / System ─────────────────────────────────────────
     "explorer": ("explorer.exe",),
+    "fileexplorer": ("explorer.exe",),
     "taskmanager": ("Taskmgr.exe",),
     "taskmgr": ("Taskmgr.exe",),
     "terminal": ("wt.exe",),
@@ -1118,6 +1119,42 @@ def _compact_app_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.strip().lower())
 
 
+_NON_APP_SHELL_TITLES: frozenset[str] = frozenset(
+    {
+        "program manager",
+        "default ime",
+        "msctfime ui",
+        "windows input experience",
+        "search",
+        "search box",
+    }
+)
+
+
+def _is_non_app_shell_window(win: WindowSnapshot) -> bool:
+    return win.title.strip().lower() in _NON_APP_SHELL_TITLES
+
+
+def _matches_app_window(win: WindowSnapshot, query: str) -> bool:
+    """Return True when win is a genuine user window matching raw/canonical app query."""
+    if _is_non_app_shell_window(win):
+        return False
+    raw_needle = query.strip().lower()
+    canon_needle = canonicalize_app_alias(query).lower()
+    compact_canon = _compact_app_key(canon_needle)
+    title_low = win.title.lower()
+    proc_low = win.process_name.lower()
+    title_compact = _compact_app_key(title_low)
+    proc_compact = _compact_app_key(proc_low)
+
+    for needle in (raw_needle, canon_needle):
+        if needle and (needle in title_low or needle in proc_low):
+            return True
+    return len(compact_canon) >= 3 and (
+        compact_canon in title_compact or compact_canon in proc_compact
+    )
+
+
 def _is_safe_exe_stem(exe_or_name: str) -> bool:
     stem = _normalize_stem(exe_or_name)
     return bool(stem) and stem not in _BLOCKED_LAUNCH_STEMS and stem not in _SHELL_INTERPRETER_STEMS
@@ -1850,27 +1887,45 @@ class WindowsUiaController:
 
         pid, window_title = await self._spawn_process(spawn_exe, spawn_args)
         if params.focus_after_launch and pid > 0:
-            max_polls = 6 if self._window_lister is _default_window_lister else 1
+            max_polls = 12 if self._window_lister is _default_window_lister else 1
             for _ in range(max_polls):
                 windows = await asyncio.to_thread(self._window_lister)
-                matched_focus = False
-                for win in windows:
-                    if (
-                        ident.lower() in win.title.lower()
-                        or focus_needle in win.process_name.lower()
-                        or focus_needle in win.title.lower()
-                    ):
-                        await self._invoke_window_actor(win.hwnd, AppFocusAction.FOCUS.value)
-                        window_title = win.title
-                        matched_focus = True
+                candidate_wins = [w for w in windows if not _is_non_app_shell_window(w)]
+                matched_win: WindowSnapshot | None = None
+                # 1. Prefer windows whose title explicitly matches app name / canonical alias
+                for win in candidate_wins:
+                    win_low = win.title.lower()
+                    if ident.lower() in win_low or canonical_ident.lower() in win_low:
+                        matched_win = win
                         break
-                if matched_focus or max_polls == 1:
+                # 2. Fall back to process-name / focus_needle match (skipping shell windows)
+                if matched_win is None:
+                    for win in candidate_wins:
+                        if (
+                            focus_needle in win.process_name.lower()
+                            or focus_needle in win.title.lower()
+                        ):
+                            matched_win = win
+                            break
+                if matched_win is not None:
+                    await self._invoke_window_actor(matched_win.hwnd, AppFocusAction.FOCUS.value)
+                    window_title = matched_win.title
+                    break
+                if max_polls == 1:
                     break
                 await asyncio.sleep(0.05)
 
         if launch_kind == "web" and brave_fallback_url:
             browser_label = "Brave" if "brave" in Path(target).stem.lower() else Path(target).stem
             window_title = f"{ident} (web in {browser_label})"
+        elif stem == "explorer" and (
+            not window_title or window_title.strip().lower() in {"explorer", "program manager"}
+        ):
+            window_title = "File Explorer"
+        elif launch_kind == "aumid" and (
+            not window_title or window_title.strip().lower() == "explorer"
+        ):
+            window_title = ident
 
         return AppLaunchOutput(
             launched=True,
@@ -1905,7 +1960,6 @@ class WindowsUiaController:
             )
 
         windows = await asyncio.to_thread(self._window_lister)
-        needle = query.lower()
         is_browser_win_query, is_explicit_tab, browser_hint, tab_needle = _parse_browser_tab_query(
             query
         )
@@ -1925,7 +1979,7 @@ class WindowsUiaController:
         ):
             if not is_explicit_tab:
                 for win in non_browser_windows:
-                    if needle in win.title.lower() or needle in win.process_name.lower():
+                    if _matches_app_window(win, query):
                         matched_win = win
                         break
 
@@ -1954,7 +2008,7 @@ class WindowsUiaController:
                 )
         else:
             for win in windows:
-                if needle in win.title.lower() or needle in win.process_name.lower():
+                if _matches_app_window(win, query):
                     matched_win = win
                     break
 

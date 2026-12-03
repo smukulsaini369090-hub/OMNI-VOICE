@@ -35,6 +35,14 @@ _APP_ALIAS_CANONICAL_MAP: dict[str, str] = {
     "कैमरा खोलो": "camera",
     "कैमरा ऑन करो": "camera",
     "microsoft.windows.camera:": "camera",
+    "file explorer": "explorer",
+    "fileexplorer": "explorer",
+    "windows explorer": "explorer",
+    "windowsexplorer": "explorer",
+    "this pc": "explorer",
+    "my computer": "explorer",
+    "फाइल एक्सप्लोरर": "explorer",
+    "फ़ाइल एक्सप्लोरर": "explorer",
 }
 
 

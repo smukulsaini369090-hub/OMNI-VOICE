@@ -479,6 +479,7 @@ class OmniOrchestrator:
         self._pending_live_assistant_chunks: list[str] = []
         self._suppress_interrupted_live_output: bool = False
         self._recovery_interval_s: float = 20.0
+        self._output_audio_waiters: set[asyncio.Event] = set()
         self._closing: bool = False
         self._started = False
 
@@ -601,6 +602,18 @@ class OmniOrchestrator:
         """Remove a previously registered UI observer callback."""
         with contextlib.suppress(ValueError):
             self._ui_subscribers.remove(callback)
+
+    def register_output_audio_waiter(self, event: asyncio.Event) -> None:
+        """Subscribe an async waiter pulsed whenever Hub queues 24 kHz output PCM."""
+        self._output_audio_waiters.add(event)
+
+    def unregister_output_audio_waiter(self, event: asyncio.Event) -> None:
+        """Unsubscribe a previously registered 24 kHz output audio waiter."""
+        self._output_audio_waiters.discard(event)
+
+    def _notify_output_audio_waiters(self) -> None:
+        for waiter in list(self._output_audio_waiters):
+            waiter.set()
 
     def _next_event_stamp(self) -> tuple[int, str]:
         self._event_seq += 1
@@ -3253,6 +3266,7 @@ class OmniOrchestrator:
                         self._ring_buffer.write(bytes(part.inline_data.data))
                         wrote_audio = True
                 if wrote_audio:
+                    self._notify_output_audio_waiters()
                     self._fsm.transition_if(
                         frozenset(
                             {
@@ -3431,6 +3445,7 @@ class OmniOrchestrator:
         )
         if result.tts_pcm_24khz:
             self._ring_buffer.write(result.tts_pcm_24khz)
+            self._notify_output_audio_waiters()
             self._fsm.transition_if(
                 frozenset(
                     {

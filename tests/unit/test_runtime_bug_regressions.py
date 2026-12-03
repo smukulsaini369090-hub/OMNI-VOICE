@@ -651,3 +651,113 @@ async def test_app_lifespan_startup_probe_and_enriched_health(tmp_path: Path) ->
         assert any(m["modelId"] == "gemini-3.8-live" for m in data["discoveredBidiModels"])
         assert secret_key not in resp.text
         assert f"{secret_key[:6]}...{secret_key[-4:]}" in resp.text
+
+
+# ---------------------------------------------------------------------------
+# Root cause 9 — -NoAudio launcher must keep direct_talk & auto-live active
+# ---------------------------------------------------------------------------
+
+
+def test_no_audio_mode_preserves_direct_talk_and_auto_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Running -NoAudio for phone voice must disable only PC audio, not direct_talk/live."""
+    import importlib.util
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    tray_path = repo_root / "scripts" / "tray_app.py"
+    spec = importlib.util.spec_from_file_location("tray_app_under_test", tray_path)
+    assert spec is not None and spec.loader is not None
+    tray_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, tray_mod)
+    spec.loader.exec_module(tray_mod)
+
+    captured: dict[str, Any] = {}
+
+    def fake_spawn(
+        cmd: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        log_path: Path,
+    ) -> str:
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        captured["env"] = dict(env)
+        captured["log_path"] = log_path
+        return "fake-proc"
+
+    monkeypatch.setattr(tray_mod, "_spawn_detached_process", fake_spawn)
+    for var in (
+        "OMNI_AUTO_CONNECT_LIVE",
+        "OMNI_LISTENING_MODE",
+        "OMNI_ENABLE_DESKTOP_AUDIO",
+        "OMNI_ENABLE_BACKGROUND_TRIAGE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    tray_mod._spawn_hidden_hub(
+        repo_root=tmp_path,
+        bind_host="127.0.0.1",
+        port=8765,
+        no_audio=True,
+        enable_tls=True,
+        bearer_token="synthetic-token",
+    )
+    spawned_env = captured["env"]
+    assert spawned_env.get("OMNI_ENABLE_DESKTOP_AUDIO") == "false"
+    assert spawned_env.get("OMNI_AUTO_CONNECT_LIVE") == "true"
+    assert spawned_env.get("OMNI_LISTENING_MODE") == "direct_talk"
+    assert spawned_env.get("OMNI_ENABLE_BACKGROUND_TRIAGE") == "true"
+
+    ps1_text = (repo_root / "start_omni_voice.ps1").read_text(encoding="utf-8")
+    assert 'OMNI_LISTENING_MODE = "direct_talk"' in ps1_text
+    assert 'OMNI_AUTO_CONNECT_LIVE = "true"' in ps1_text
+    assert 'OMNI_ENABLE_DESKTOP_AUDIO = "false"' in ps1_text
+    no_audio_block = ps1_text.split("if (-not $NoAudio) {", 1)[1].split(
+        "# Start local Ollama daemon", 1
+    )[0]
+    assert "OMNI_LISTENING_MODE" not in no_audio_block
+    assert "OMNI_AUTO_CONNECT_LIVE" not in no_audio_block
+    assert "OMNI_ENABLE_DESKTOP_AUDIO" in no_audio_block
+
+
+# ---------------------------------------------------------------------------
+# Root cause 10 — Interactive desktop health telemetry & anti-bluff prompt
+# ---------------------------------------------------------------------------
+
+
+async def test_desktop_session_health_probe_and_no_bluff_instruction(tmp_path: Path) -> None:
+    """Health exposes desktopSession warning on non-Default desktops; prompt bans passive bluffs."""
+    from core_hub.desktop_health import evaluate_desktop_session_names
+    from core_hub.session_manager import DEFAULT_SYSTEM_INSTRUCTION
+
+    default_info = evaluate_desktop_session_names("WinSta0", "Default")
+    assert default_info["isInteractiveDefault"] is True
+    assert default_info["warning"] is None
+
+    exebox_info = evaluate_desktop_session_names(
+        "WinSta0", "exebox-EDEDXCINWYQH6OY444TJTRHWD4"
+    )
+    assert exebox_info["isInteractiveDefault"] is False
+    assert exebox_info["warning"] is not None
+    assert "WinSta0\\Default" in exebox_info["warning"]
+
+    settings = HubSettings(
+        sqlite_db_path=tmp_path / "desktop_health.db",
+        audit_log_path=tmp_path / "desktop_health.jsonl",
+        local_only_mode=True,
+    )
+    app = create_app(settings=settings, probe_keys_on_start=False)
+    with TestClient(app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert "desktopSession" in payload
+        assert "isInteractiveDefault" in payload["desktopSession"]
+
+    low_instr = DEFAULT_SYSTEM_INSTRUCTION.lower()
+    assert "check kar raha" in low_instr or "checking" in low_instr
+    assert "program manager" in low_instr

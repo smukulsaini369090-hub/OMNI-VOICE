@@ -91,6 +91,11 @@ def _write_pem_cert(path: Path, cert: x509.Certificate) -> None:
     path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
+def _write_pem_cert_chain(path: Path, certs: Sequence[x509.Certificate]) -> None:
+    pem_bytes = b"".join(cert.public_bytes(serialization.Encoding.PEM) for cert in certs)
+    path.write_bytes(pem_bytes)
+
+
 def _write_pem_key(path: Path, key: ec.EllipticCurvePrivateKey) -> None:
     pem_bytes = key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -252,7 +257,7 @@ def generate_dev_certs(
 
     _write_pem_cert(ca_cert_path, ca_cert)
     _write_pem_key(ca_key_path, ca_key)
-    _write_pem_cert(server_cert_path, server_cert)
+    _write_pem_cert_chain(server_cert_path, (server_cert, ca_cert))
     _write_pem_key(server_key_path, server_key)
 
     client_cert_path: Path | None = None

@@ -27,6 +27,7 @@ for _pkg_dir in _WORKSPACE_PACKAGE_DIRS:
 
 from audio_pipeline.acoustic_frontend import probe_audio_devices  # noqa: E402
 from core_hub.config import HubSettings, load_clean_env  # noqa: E402
+from core_hub.desktop_health import probe_interactive_desktop  # noqa: E402
 from core_hub.key_manager import (  # noqa: E402
     ApiKeyManager,
     KeyHealthState,
@@ -170,6 +171,7 @@ async def run_health_check(
     selected_ollama = router.select_ollama_model()
 
     audio_probe = probe_audio_devices()
+    desktop_session = probe_interactive_desktop()
     windows_mcp = (
         await _probe_windows_mcp_inprocess()
         if skip_windows_stdio_subprocess
@@ -185,6 +187,7 @@ async def run_health_check(
         "ok": overall_ok,
         "cloudReady": cloud_ready,
         "offlineFallbackReady": offline_ready,
+        "desktopSession": desktop_session,
         "keys": [
             {
                 "maskedKey": s.masked_key,

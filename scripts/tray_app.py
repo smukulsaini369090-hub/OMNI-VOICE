@@ -759,11 +759,11 @@ def _spawn_hidden_hub(
         env["OMNI_MCP_BEARER_TOKEN"] = bearer_token
     env["OMNI_AUTO_REGISTER_HOST_SPOKE"] = "true"
     env.setdefault("OMNI_AUTO_CONNECT_LIVE", "true")
+    env.setdefault("OMNI_ENABLE_BACKGROUND_TRIAGE", "true")
+    env.setdefault("OMNI_LISTENING_MODE", "direct_talk")
     if not no_audio:
         env.setdefault("OMNI_ENABLE_DESKTOP_AUDIO", "true")
-        env.setdefault("OMNI_ENABLE_BACKGROUND_TRIAGE", "true")
         env.setdefault("OMNI_ENABLE_HOTKEYS", "true")
-        env.setdefault("OMNI_LISTENING_MODE", "direct_talk")
         env.setdefault("OMNI_AUDIO_PROFILE", "laptop_echo_safe")
     else:
         env["OMNI_ENABLE_DESKTOP_AUDIO"] = "false"

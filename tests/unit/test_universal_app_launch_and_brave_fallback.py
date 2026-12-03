@@ -432,3 +432,79 @@ async def test_closing_website_or_tab_closes_only_brave_tab_not_browser_window()
         },
     )
     assert "Brave" in format_tool_result_for_speech("app.focus", tab_env)
+
+
+async def test_explorer_ignores_program_manager_and_focuses_real_windows_uwp_apps() -> None:
+    """File Explorer must ignore desktop 'Program Manager'; app_focus matches UWP/alias/title."""
+    focused_hwnds: list[tuple[int, str]] = []
+    closed_hwnds: list[tuple[int, str]] = []
+
+    windows_pool: list[WindowSnapshot] = [
+        WindowSnapshot(10, "Program Manager", "explorer.exe", (0, 0, 1920, 1080)),
+        WindowSnapshot(11, "Windows Input Experience", "TextInputHost.exe", (0, 0, 100, 100)),
+        WindowSnapshot(20, "Home", "explorer.exe", (40, 40, 900, 600)),
+        WindowSnapshot(30, "Settings - Brave", "brave.exe", (0, 0, 1280, 800)),
+        WindowSnapshot(31, "Instagram - Brave", "brave.exe", (10, 10, 1290, 810)),
+        WindowSnapshot(40, "Chats", "WhatsApp.Root.exe", (50, 50, 950, 700)),
+    ]
+
+    async def fake_spawn(exe: str, _args: list[str]) -> tuple[int, str | None]:
+        return 777, Path(exe).stem
+
+    brave_fallback_exe = (
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+    )
+    ctrl = WindowsUiaController(
+        spawn_process=fake_spawn,
+        window_lister=lambda: list(windows_pool),
+        window_actor=lambda hwnd, act: (
+            (closed_hwnds if act == "close" else focused_hwnds).append((hwnd, act)) or True
+        ),
+        installed_app_finder=lambda ident, _s: (
+            ("exe", r"C:\Windows\explorer.exe") if ident.lower() == "explorer" else None
+        ),
+        browser_finder=lambda: brave_fallback_exe,
+    )
+
+    # 1. Open File Explorer skips 'Program Manager' (hwnd 10) and focuses real window (hwnd 20)
+    res_exp = await ctrl.app_launch(AppLaunchInput(appIdentifier="File Explorer"))
+    assert res_exp.window_title == "Home"
+    assert (20, "focus") in focused_hwnds
+    assert (10, "focus") not in focused_hwnds
+
+    # 2. When only 'Program Manager' exists, explorer launch never returns 'Program Manager'
+    only_shell_ctrl = WindowsUiaController(
+        spawn_process=fake_spawn,
+        window_lister=lambda: [
+            WindowSnapshot(10, "Program Manager", "explorer.exe", (0, 0, 1920, 1080))
+        ],
+        window_actor=lambda hwnd, act: focused_hwnds.append((hwnd, act)) or True,
+        installed_app_finder=lambda ident, _s: (
+            ("exe", r"C:\Windows\explorer.exe") if ident.lower() == "explorer" else None
+        ),
+    )
+    res_exp_shell = await only_shell_ctrl.app_launch(AppLaunchInput(appIdentifier="explorer"))
+    assert res_exp_shell.window_title != "Program Manager"
+    assert (10, "focus") not in focused_hwnds
+
+    # 3. app.focus('File Explorer', close) rejects 'Program Manager' and closes hwnd 20 cleanly
+    res_close_exp = await ctrl.app_focus(
+        AppFocusInput(targetQuery="File Explorer", action=AppFocusAction.CLOSE)
+    )
+    assert res_close_exp.applied is True
+    assert res_close_exp.matched_window_title == "Home"
+    assert (20, "close") in closed_hwnds
+
+    # 4. app.focus('WhatsApp', close) matches WhatsApp.Root.exe even when title is 'Chats'
+    res_close_wa = await ctrl.app_focus(
+        AppFocusInput(targetQuery="WhatsApp", action=AppFocusAction.CLOSE)
+    )
+    assert res_close_wa.applied is True
+    assert res_close_wa.matched_process == "WhatsApp.Root.exe"
+    assert (40, "close") in closed_hwnds
+
+    # 5. Open Instagram in Brave prefers 'Instagram - Brave' (hwnd 31) over 'Settings - Brave' (30)
+    focused_hwnds.clear()
+    res_ig = await ctrl.app_launch(AppLaunchInput(appIdentifier="Instagram"))
+    assert res_ig.window_title == "Instagram (web in Brave)"
+    assert focused_hwnds == [(31, "focus")]

@@ -111,26 +111,30 @@ if ($env:GEMINI_API_KEYS -or $env:GEMINI_API_KEY) {
 $envFile = Join-Path $RepoRoot ".env"
 $dotEnvKeys = Get-DotEnvKeys -Path $envFile
 
-# Enable full live interactive voice experience for desktop runs without clobbering .env
+# Enable full live interactive voice experience for desktop & Android runs without clobbering .env
 $env:OMNI_AUTO_REGISTER_HOST_SPOKE = "true"
-if (-not $NoAudio -and -not $SmokeOnly) {
-    if (-not $env:OMNI_ENABLE_DESKTOP_AUDIO -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_DESKTOP_AUDIO")) {
-        $env:OMNI_ENABLE_DESKTOP_AUDIO = "true"
-    }
+if (-not $SmokeOnly) {
     if (-not $env:OMNI_AUTO_CONNECT_LIVE -and -not $dotEnvKeys.ContainsKey("OMNI_AUTO_CONNECT_LIVE")) {
         $env:OMNI_AUTO_CONNECT_LIVE = "true"
     }
     if (-not $env:OMNI_ENABLE_BACKGROUND_TRIAGE -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_BACKGROUND_TRIAGE")) {
         $env:OMNI_ENABLE_BACKGROUND_TRIAGE = "true"
     }
-    if (-not $env:OMNI_ENABLE_HOTKEYS -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_HOTKEYS")) {
-        $env:OMNI_ENABLE_HOTKEYS = "true"
-    }
     if (-not $env:OMNI_LISTENING_MODE -and -not $dotEnvKeys.ContainsKey("OMNI_LISTENING_MODE")) {
         $env:OMNI_LISTENING_MODE = "direct_talk"
     }
-    if (-not $env:OMNI_AUDIO_PROFILE -and -not $dotEnvKeys.ContainsKey("OMNI_AUDIO_PROFILE")) {
-        $env:OMNI_AUDIO_PROFILE = "laptop_echo_safe"
+    if (-not $NoAudio) {
+        if (-not $env:OMNI_ENABLE_DESKTOP_AUDIO -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_DESKTOP_AUDIO")) {
+            $env:OMNI_ENABLE_DESKTOP_AUDIO = "true"
+        }
+        if (-not $env:OMNI_ENABLE_HOTKEYS -and -not $dotEnvKeys.ContainsKey("OMNI_ENABLE_HOTKEYS")) {
+            $env:OMNI_ENABLE_HOTKEYS = "true"
+        }
+        if (-not $env:OMNI_AUDIO_PROFILE -and -not $dotEnvKeys.ContainsKey("OMNI_AUDIO_PROFILE")) {
+            $env:OMNI_AUDIO_PROFILE = "laptop_echo_safe"
+        }
+    } else {
+        $env:OMNI_ENABLE_DESKTOP_AUDIO = "false"
     }
 }
 

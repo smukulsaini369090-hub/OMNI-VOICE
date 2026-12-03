@@ -336,6 +336,61 @@ def test_ws_audio_streams_pcm_and_handles_barge_in(tmp_path: Path) -> None:
             assert ring_buffer.available_bytes() == 0
 
 
+def test_ws_audio_pushes_async_live_output_without_uplink_frames(tmp_path: Path) -> None:
+    """When desktop audio is off, /ws/audio must push Hub TTS/Live audio without uplink frames."""
+    import threading
+
+    from google.genai import types
+
+    settings, orchestrator, _ = _build_test_hub(tmp_path)
+    app = create_app(settings, orchestrator=orchestrator)
+    token = settings.streamable_http_bearer_token
+
+    msg = types.LiveServerMessage(
+        server_content=types.LiveServerContent(
+            model_turn=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        inline_data=types.Blob(
+                            data=b"\x55\x66" * 480,
+                            mime_type="audio/pcm;rate=24000",
+                        )
+                    )
+                ],
+            )
+        )
+    )
+
+    with TestClient(app) as client:
+        assert client.portal is not None
+        with client.websocket_connect(
+            "/ws/audio",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as ws:
+            client.portal.call(orchestrator.handle_live_message, msg)
+            done = threading.Event()
+            box: dict[str, Any] = {}
+
+            def _recv() -> None:
+                try:
+                    box["data"] = ws.receive_bytes()
+                except Exception as exc:  # noqa: BLE001
+                    box["err"] = exc
+                finally:
+                    done.set()
+
+            reader = threading.Thread(target=_recv, daemon=True)
+            reader.start()
+            if not done.wait(timeout=1.2):
+                with contextlib.suppress(Exception):
+                    ws.close()
+                pytest.fail("/ws/audio failed to push async 24kHz audio without uplink frames")
+            if "err" in box:
+                raise box["err"]
+            assert box["data"] == b"\x55\x66" * 480
+
+
 async def test_create_app_zero_arg_factory_reads_env_settings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

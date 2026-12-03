@@ -34,6 +34,13 @@ def test_ensure_pairing_tls_certs_creates_reuses_and_regenerates_on_ip_or_expiry
     assert (certs_dir / "ca.crt").is_file()
     assert (certs_dir / "server.crt").is_file()
 
+    # server.crt must include leaf + issuing CA fullchain so Android bootstrap PIN checks verify
+    chain = x509.load_pem_x509_certificates((certs_dir / "server.crt").read_bytes())
+    ca_cert_obj = x509.load_pem_x509_certificate((certs_dir / "ca.crt").read_bytes())
+    assert len(chain) == 2
+    chain[0].verify_directly_issued_by(ca_cert_obj)
+    assert chain[1].fingerprint(hashes.SHA256()) == ca_cert_obj.fingerprint(hashes.SHA256())
+
     sans = inspect_server_cert_sans(certs_dir / "server.crt")
     assert "192.168.1.44" in sans
     assert "100.64.5.9" in sans
