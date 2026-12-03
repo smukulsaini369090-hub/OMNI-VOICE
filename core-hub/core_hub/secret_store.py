@@ -185,30 +185,10 @@ class EncryptedSecretVault:
         if not self._vault_path.is_file():
             return []
         try:
-            envelope_raw = self._vault_path.read_bytes().decode("utf-8")
-            envelope = json.loads(envelope_raw)
+            inner = _decrypt_envelope_json(self, self._vault_path)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Corrupted secret vault envelope") from exc
-        if not isinstance(envelope, dict) or envelope.get("v") != 1:
-            raise ValueError("Unsupported secret vault version")
-        file_backend = envelope.get("backend")
-        if file_backend not in {"dpapi", "aesgcm"}:
-            raise ValueError("Invalid secret vault backend tag")
-        payload_b64 = envelope.get("payload")
-        if not isinstance(payload_b64, str) or not payload_b64:
-            raise ValueError("Missing secret vault ciphertext")
-        try:
-            blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
-        except Exception as exc:
-            raise ValueError("Invalid secret vault base64 payload") from exc
-
-        backend_lit: VaultBackendKind = "dpapi" if file_backend == "dpapi" else "aesgcm"
-        plaintext = self._decrypt_blob(blob, backend_lit)
-        try:
-            inner = json.loads(plaintext.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("Corrupted decrypted secret vault payload") from exc
-        raw_items = inner.get("keys") if isinstance(inner, dict) else None
+        raw_items = inner.get("keys")
         if not isinstance(raw_items, list):
             raise ValueError("Invalid decrypted secret vault structure")
         records: list[dict[str, str]] = []
@@ -229,17 +209,7 @@ class EncryptedSecretVault:
         return records
 
     def _write_records_locked(self, records: list[dict[str, str]]) -> None:
-        inner_bytes = json.dumps({"keys": records}, separators=(",", ":")).encode("utf-8")
-        encrypted_blob = self._encrypt_blob(inner_bytes, self._backend)
-        envelope: dict[str, Any] = {
-            "v": 1,
-            "backend": self._backend,
-            "payload": base64.b64encode(encrypted_blob).decode("ascii"),
-        }
-        _atomic_write_bytes(
-            self._vault_path,
-            json.dumps(envelope, separators=(",", ":")).encode("utf-8"),
-        )
+        _write_envelope_json(self, self._vault_path, {"keys": records})
 
     def get_raw_keys(self) -> list[str]:
         """Return decrypted raw keys strictly for internal ApiKeyManager pool assembly."""
@@ -312,3 +282,91 @@ class EncryptedSecretVault:
             return False
         self._write_records_locked(remaining)
         return True
+
+
+def _decrypt_envelope_json(vault: EncryptedSecretVault, path: Path) -> dict[str, Any]:
+    raw_txt = path.read_bytes().decode("utf-8")
+    envelope = json.loads(raw_txt)
+    if not isinstance(envelope, dict) or envelope.get("v") != 1:
+        raise ValueError("Unsupported secret vault version")
+    file_backend = envelope.get("backend")
+    if file_backend not in {"dpapi", "aesgcm"}:
+        raise ValueError("Invalid secret vault backend tag")
+    payload_b64 = envelope.get("payload")
+    if not isinstance(payload_b64, str) or not payload_b64:
+        raise ValueError("Missing secret vault ciphertext")
+    try:
+        blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError("Invalid secret vault base64 payload") from exc
+    backend_lit: VaultBackendKind = "dpapi" if file_backend == "dpapi" else "aesgcm"
+    plaintext = vault._decrypt_blob(blob, backend_lit)
+    try:
+        inner = json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Corrupted decrypted secret vault payload") from exc
+    if not isinstance(inner, dict):
+        raise ValueError("Invalid decrypted secret vault structure")
+    return inner
+
+
+def _write_envelope_json(
+    vault: EncryptedSecretVault,
+    path: Path,
+    payload: dict[str, Any],
+) -> None:
+    inner_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    encrypted_blob = vault._encrypt_blob(inner_bytes, vault.backend)
+    envelope: dict[str, Any] = {
+        "v": 1,
+        "backend": vault.backend,
+        "payload": base64.b64encode(encrypted_blob).decode("ascii"),
+    }
+    _atomic_write_bytes(
+        path,
+        json.dumps(envelope, separators=(",", ":")).encode("utf-8"),
+    )
+
+
+def read_persistent_bearer_token(
+    token_path: Path | str,
+    *,
+    backend: VaultBackendKind | None = None,
+) -> str | None:
+    """Read encrypted persistent pairing bearer token without creating files on disk."""
+    target = Path(token_path)
+    if not target.is_file():
+        return None
+    vault = EncryptedSecretVault(target, backend=backend)
+    try:
+        inner = _decrypt_envelope_json(vault, target)
+    except Exception:
+        return None
+    token_raw = inner.get("bearerToken")
+    if isinstance(token_raw, str):
+        cleaned = token_raw.strip()
+        if len(cleaned) >= 16:
+            return cleaned
+    return None
+
+
+def load_or_create_persistent_bearer_token(
+    token_path: Path | str,
+    *,
+    backend: VaultBackendKind | None = None,
+) -> str:
+    """Load persistent pairing bearer token or create and encrypt one atomically."""
+    import secrets
+
+    target = Path(token_path)
+    existing = read_persistent_bearer_token(target, backend=backend)
+    if existing is not None:
+        return existing
+    vault = EncryptedSecretVault(target, backend=backend)
+    new_token = secrets.token_urlsafe(32)
+    _write_envelope_json(
+        vault,
+        target,
+        {"bearerToken": new_token, "createdUtc": _utc_iso_now()},
+    )
+    return new_token

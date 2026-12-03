@@ -266,9 +266,15 @@ class HubSettings(BaseModel):
         else:
             secret_vault_path = db_path.parent / "vault.bin"
         audit_path = Path(_env_or_default("OMNI_AUDIT_LOG_PATH", "logs/actions.jsonl"))
-        bearer = (
-            os.environ.get("OMNI_MCP_BEARER_TOKEN") or ""
-        ).strip() or _generate_runtime_bearer_token()
+        from core_hub.secret_store import read_persistent_bearer_token
+
+        raw_bearer = (os.environ.get("OMNI_MCP_BEARER_TOKEN") or "").strip()
+        persisted_bearer = (
+            read_persistent_bearer_token(db_path.parent / "pairing_token.bin")
+            if not raw_bearer and str(db_path) != ":memory:"
+            else None
+        )
+        bearer = raw_bearer or persisted_bearer or _generate_runtime_bearer_token()
         eph_ttl = int(_env_or_default("OMNI_EPHEMERAL_TOKEN_TTL_S", "1800"))
         ollama_url = _env_or_default("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
         ollama_model = _env_or_default("OLLAMA_MODEL", "llama3.2")

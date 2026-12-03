@@ -381,6 +381,16 @@ class TrayHubClient:
         except Exception:
             return False
 
+    def enable_pairing(self) -> bool:
+        """Open the 5-minute Android pairing window via POST /admin/pairing/enable."""
+        headers = {"Authorization": f"Bearer {self._bearer_token}"}
+        try:
+            resp = self._client.post(f"{self._hub_url}/admin/pairing/enable", headers=headers)
+            return resp.status_code == 200
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("tray.pairing_enable_failed", error=str(exc))
+            return False
+
     def close(self) -> None:
         """Close underlying HTTP connection pool."""
         with contextlib.suppress(Exception):
@@ -400,6 +410,7 @@ class OmniTrayApplication:
         watchdog_enabled: bool = False,
         hub_launcher: Callable[[], subprocess.Popen[bytes]] | None = None,
         watchdog_policy: HubWatchdogPolicy | None = None,
+        ca_cert_path: Path | None = None,
     ) -> None:
         self._hub_url = hub_url.rstrip("/")
         self._client = client
@@ -409,6 +420,7 @@ class OmniTrayApplication:
         self._watchdog_enabled = watchdog_enabled
         self._hub_launcher = hub_launcher
         self._watchdog = watchdog_policy or HubWatchdogPolicy()
+        self._ca_cert_path = ca_cert_path
         self._status_override: str | None = None
         self._stop_event = threading.Event()
         self._snapshot = determine_tray_visual_state(None)
@@ -425,6 +437,28 @@ class OmniTrayApplication:
     def open_console(self) -> None:
         """Open the Operator Console in the default desktop web browser."""
         webbrowser.open(f"{self._hub_url}/")
+
+    def enable_android_pairing(self) -> None:
+        """Enable 5-minute Android pairing window and open Console if needed."""
+        self._client.enable_pairing()
+
+    def trust_windows_ca(self) -> None:
+        """Import local OMNI-VOICE dev CA into CurrentUser Trusted Root when clicked."""
+        if (
+            sys.platform != "win32"
+            or self._ca_cert_path is None
+            or not self._ca_cert_path.is_file()
+        ):
+            return
+        certutil_exe = shutil.which("certutil.exe") or shutil.which("certutil")
+        if not certutil_exe:
+            return
+        try:
+            _spawn_detached_process(
+                [certutil_exe, "-user", "-addstore", "Root", str(self._ca_cert_path)]
+            )
+        except Exception as exc:
+            _LOGGER.warning("tray.certutil_launch_failed", error=str(exc))
 
     def toggle_listening(self) -> None:
         """Toggle active voice capture on the Hub."""
@@ -486,6 +520,19 @@ class OmniTrayApplication:
         """Construct dynamic right-click pystray Menu."""
         return pystray.Menu(
             pystray.MenuItem("Open Operator Console", lambda _icon, _item: self.open_console()),
+            pystray.MenuItem(
+                "Enable Android Pairing (5 min)",
+                lambda _icon, _item: self.enable_android_pairing(),
+            ),
+            pystray.MenuItem(
+                "Trust Local CA in Windows",
+                lambda _icon, _item: self.trust_windows_ca(),
+                visible=lambda _item: (
+                    sys.platform == "win32"
+                    and self._ca_cert_path is not None
+                    and self._ca_cert_path.is_file()
+                ),
+            ),
             pystray.MenuItem(
                 "Restart Core Hub",
                 lambda _icon, _item: self.restart_hub(),
@@ -636,12 +683,53 @@ def _resolve_connect_host(bind_host: str) -> str:
     return bind_host
 
 
-def _resolve_or_generate_launch_token(cli_token: str, *, launch_hub: bool) -> str:
-    """Resolve configured bearer token or mint CSPRNG ephemeral token for managed launches."""
+def _ensure_workspace_sys_path(repo_root: Path) -> None:
+    """Append monorepo workspace directories onto sys.path cleanly for pythonw.exe runs."""
+    for rel in (
+        "shared-contracts",
+        "security-policy",
+        "audio-pipeline",
+        "core-hub",
+        "workers",
+        "mcp-adapters/windows",
+    ):
+        pkg_dir = str(repo_root / rel)
+        if pkg_dir not in sys.path:
+            sys.path.insert(0, pkg_dir)
+
+
+def _ensure_launch_tls_certs(repo_root: Path) -> bool:
+    """Ensure local dev CA & SAN-matched TLS server cert chain exist before Hub launch."""
+    _ensure_workspace_sys_path(repo_root)
+    certs_dir = repo_root / "certs"
+    try:
+        from core_hub.pairing import ensure_pairing_tls_certs
+
+        ensure_pairing_tls_certs(certs_dir)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("tray.ensure_tls_certs_failed", error=str(exc))
+    return (certs_dir / "server.crt").is_file() and (certs_dir / "server.key").is_file()
+
+
+def _resolve_or_generate_launch_token(
+    cli_token: str,
+    *,
+    launch_hub: bool,
+    token_store_path: Path | None = None,
+) -> str:
+    """Resolve configured/persisted bearer token or mint encrypted persistent token."""
     configured = (cli_token or os.environ.get("OMNI_MCP_BEARER_TOKEN", "")).strip()
     if configured:
         return configured
     if launch_hub:
+        if token_store_path is not None:
+            _ensure_workspace_sys_path(token_store_path.resolve().parents[1])
+            try:
+                from core_hub.secret_store import load_or_create_persistent_bearer_token
+
+                return load_or_create_persistent_bearer_token(token_store_path)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("tray.persistent_token_fallback", error=str(exc))
         return secrets.token_urlsafe(32)
     return ""
 
@@ -783,9 +871,15 @@ def _spawn_hidden_hub(
     env_file = repo_root / ".env"
     if env_file.is_file():
         cmd.extend(["--env-file", str(env_file)])
+    if enable_tls:
+        _ensure_launch_tls_certs(repo_root)
     cert_file = repo_root / "certs" / "server.crt"
     key_file = repo_root / "certs" / "server.key"
+    ca_file = repo_root / "certs" / "ca.crt"
     if enable_tls and cert_file.is_file() and key_file.is_file():
+        env["OMNI_TLS_ENABLED"] = "true"
+        if ca_file.is_file() and not env.get("OMNI_CA_CERT_PATH"):
+            env["OMNI_CA_CERT_PATH"] = str(ca_file)
         cmd.extend(["--ssl-certfile", str(cert_file), "--ssl-keyfile", str(key_file)])
 
     hub_log = repo_root / "logs" / "hub_tray.log"
@@ -815,12 +909,25 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(__file__).resolve().parents[1]
     _ensure_gui_safe_streams(repo_root)
+    _ensure_workspace_sys_path(repo_root)
     env_file = repo_root / ".env"
     if env_file.is_file():
         load_dotenv(env_file, override=False)
 
-    token = _resolve_or_generate_launch_token(args.bearer_token, launch_hub=bool(args.launch_hub))
-    scheme = "https" if args.enable_tls else "http"
+    is_loopback = _resolve_connect_host(args.bind_host) == args.bind_host and (
+        args.bind_host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+    )
+    tls_requested = bool(args.enable_tls or not is_loopback)
+    if tls_requested:
+        _ensure_launch_tls_certs(repo_root)
+
+    token_store = repo_root / "data" / "pairing_token.bin"
+    token = _resolve_or_generate_launch_token(
+        args.bearer_token,
+        launch_hub=bool(args.launch_hub),
+        token_store_path=token_store,
+    )
+    scheme = "https" if tls_requested else "http"
     connect_host = _resolve_connect_host(args.bind_host)
     hub_url = (args.hub_url or f"{scheme}://{connect_host}:{args.port}").rstrip("/")
     default_ca = repo_root / "certs" / "ca.crt"
@@ -849,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
             bind_host=args.bind_host,
             port=args.port,
             no_audio=args.no_audio,
-            enable_tls=args.enable_tls,
+            enable_tls=tls_requested,
             bearer_token=token,
         )
 
@@ -871,6 +978,7 @@ def main(argv: list[str] | None = None) -> int:
         child_process=child,
         watchdog_enabled=watchdog_on,
         hub_launcher=_spawn_managed_hub if args.launch_hub else None,
+        ca_cert_path=ca_path,
     )
     if args.open_console:
         threading.Thread(

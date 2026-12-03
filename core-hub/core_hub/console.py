@@ -2072,8 +2072,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         localBtn.className = "btn " + (localOnly ? "btn-warn" : "btn-active");
 
         document.getElementById("audio-loop-status").textContent =
-          (data.desktopAudioRunning ? "WASAPI Loop Live" : "Standby Loop") +
-          (data.desktopAudioError ? " (" + data.desktopAudioError + ")" : "");
+          (data.androidAudioConnected
+            ? "Android Mobile Audio Live"
+            : (data.desktopAudioRunning ? "WASAPI Loop Live" : "Standby Loop")) +
+          (data.desktopAudioError && !data.androidAudioConnected ? " (" + data.desktopAudioError + ")" : "");
 
         if (data.listeningMode) {
           document.getElementById("listening-mode-select").value = data.listeningMode;

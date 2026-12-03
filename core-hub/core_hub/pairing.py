@@ -294,24 +294,22 @@ def ensure_pairing_tls_certs(
     now = datetime.now(UTC)
     reason = "up_to_date"
     needs_regen = False
+    ca_valid = False
 
-    if not (
-        ca_crt.is_file()
-        and ca_key.is_file()
-        and srv_crt.is_file()
-        and srv_key.is_file()
-    ):
+    if ca_crt.is_file() and ca_key.is_file():
+        ca_rem = _cert_remaining_days(ca_crt, now)
+        if ca_rem is not None and ca_rem > float(min_remaining_days):
+            ca_valid = True
+
+    if not ca_valid:
+        needs_regen = True
+        reason = "expiring_soon" if (ca_crt.is_file() and ca_key.is_file()) else "missing"
+    elif not (srv_crt.is_file() and srv_key.is_file()):
         needs_regen = True
         reason = "missing"
     else:
-        ca_rem = _cert_remaining_days(ca_crt, now)
         srv_rem = _cert_remaining_days(srv_crt, now)
-        if (
-            ca_rem is None
-            or srv_rem is None
-            or ca_rem <= float(min_remaining_days)
-            or srv_rem <= float(min_remaining_days)
-        ):
+        if srv_rem is None or srv_rem <= float(min_remaining_days):
             needs_regen = True
             reason = "expiring_soon"
         else:
@@ -339,6 +337,7 @@ def ensure_pairing_tls_certs(
             out_dir=resolved_dir,
             san_ips=san_ips,
             valid_days=valid_days,
+            reuse_existing_ca=ca_valid,
         )
 
     final_sans = list(inspect_server_cert_sans(srv_crt))

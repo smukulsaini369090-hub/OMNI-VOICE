@@ -192,6 +192,13 @@ $certPath = Join-Path $RepoRoot "certs/server.crt"
 $keyPath = Join-Path $RepoRoot "certs/server.key"
 $caPath = Join-Path $RepoRoot "certs/ca.crt"
 $requiresTls = ($EnableTls -or -not $isLoopbackHost)
+if ($requiresTls) {
+    $env:OMNI_TLS_ENABLED = "true"
+    & $venvPython -c "from pathlib import Path; from core_hub.pairing import ensure_pairing_tls_certs; ensure_pairing_tls_certs(Path('certs'))" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Auto-sync of certs/ encountered an error; checking existing cert files..."
+    }
+}
 $hasTlsCerts = (Test-Path -LiteralPath $certPath -PathType Leaf) -and (Test-Path -LiteralPath $keyPath -PathType Leaf)
 if ($requiresTls -and -not $hasTlsCerts) {
     throw "TLS required (-EnableTls or non-loopback BindHost '$BindHost'), but certs/server.crt or certs/server.key is missing."
@@ -199,6 +206,13 @@ if ($requiresTls -and -not $hasTlsCerts) {
 $useTls = $requiresTls -and $hasTlsCerts
 if ($useTls -and (Test-Path -LiteralPath $caPath -PathType Leaf) -and -not $env:OMNI_CA_CERT_PATH) {
     $env:OMNI_CA_CERT_PATH = $caPath
+}
+
+if (-not $env:OMNI_MCP_BEARER_TOKEN -and -not $dotEnvKeys.ContainsKey("OMNI_MCP_BEARER_TOKEN")) {
+    $persistedTok = & $venvPython -c "from pathlib import Path; from core_hub.secret_store import load_or_create_persistent_bearer_token; print(load_or_create_persistent_bearer_token(Path('data/pairing_token.bin')))" 2>$null
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($persistedTok)) {
+        $env:OMNI_MCP_BEARER_TOKEN = $persistedTok.Trim()
+    }
 }
 
 if (Test-TcpPortListening -TargetHost $BindHost -TargetPort $Port) {

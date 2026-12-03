@@ -211,6 +211,39 @@ def _build_leaf_certificate(
     return builder.sign(private_key=ca_key, algorithm=hashes.SHA256())
 
 
+def _load_existing_ca_pair(
+    ca_cert_path: Path,
+    ca_key_path: Path,
+    *,
+    now: datetime,
+) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey] | None:
+    if not (ca_cert_path.is_file() and ca_key_path.is_file()):
+        return None
+    try:
+        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+        ca_key_raw = serialization.load_pem_private_key(
+            ca_key_path.read_bytes(), password=None
+        )
+        if not isinstance(ca_key_raw, ec.EllipticCurvePrivateKey):
+            return None
+        if ca_cert.not_valid_after_utc <= now + timedelta(days=7):
+            return None
+        if (
+            ca_cert.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            != ca_key_raw.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ):
+            return None
+        return ca_cert, ca_key_raw
+    except Exception:
+        return None
+
+
 def generate_dev_certs(
     *,
     out_dir: Path = _DEFAULT_OUT_DIR,
@@ -219,6 +252,7 @@ def generate_dev_certs(
     include_android_client: bool = False,
     p12_password: str | None = None,
     valid_days: int = _DEFAULT_VALID_DAYS,
+    reuse_existing_ca: bool = False,
 ) -> GeneratedCertBundle:
     """Generate an ECDSA P-256 dev CA, TLS server cert/key, and optional Android mTLS bundle."""
     if valid_days <= 0:
@@ -235,8 +269,23 @@ def generate_dev_certs(
     resolved_out.mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC)
 
-    ca_key = _generate_p256_key()
-    ca_cert = _build_ca_certificate(ca_key, now=now, valid_days=valid_days)
+    ca_cert_path = resolved_out / "ca.crt"
+    ca_key_path = resolved_out / "ca.key"
+    server_cert_path = resolved_out / "server.crt"
+    server_key_path = resolved_out / "server.key"
+
+    existing_ca = (
+        _load_existing_ca_pair(ca_cert_path, ca_key_path, now=now)
+        if reuse_existing_ca
+        else None
+    )
+    if existing_ca is not None:
+        ca_cert, ca_key = existing_ca
+    else:
+        ca_key = _generate_p256_key()
+        ca_cert = _build_ca_certificate(ca_key, now=now, valid_days=valid_days)
+        _write_pem_cert(ca_cert_path, ca_cert)
+        _write_pem_key(ca_key_path, ca_key)
 
     server_key = _generate_p256_key()
     server_cert = _build_leaf_certificate(
@@ -250,13 +299,6 @@ def generate_dev_certs(
         san_entries=san_entries,
     )
 
-    ca_cert_path = resolved_out / "ca.crt"
-    ca_key_path = resolved_out / "ca.key"
-    server_cert_path = resolved_out / "server.crt"
-    server_key_path = resolved_out / "server.key"
-
-    _write_pem_cert(ca_cert_path, ca_cert)
-    _write_pem_key(ca_key_path, ca_key)
     _write_pem_cert_chain(server_cert_path, (server_cert, ca_cert))
     _write_pem_key(server_key_path, server_key)
 

@@ -423,3 +423,111 @@ async def test_create_app_zero_arg_factory_reads_env_settings(
             assert init_resp.status_code == 200
             assert init_resp.headers.get("Mcp-Session-Id") is not None
 
+
+def test_ws_audio_auto_ports_desktop_audio_to_android_and_restores_on_disconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Connecting Android on /ws/audio automatically stops desktop audio and restores on exit."""
+    import threading
+
+    from google.genai import types
+
+    starts = 0
+    stops = 0
+
+    class _FakeDesktopAudioEngine:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.running = False
+            self.last_error: str | None = None
+            self.current_input_device_name = "Built-in Mic"
+            self.current_output_device_name = "Laptop Speakers"
+
+        async def start(self) -> None:
+            nonlocal starts
+            starts += 1
+            self.running = True
+
+        async def stop(self) -> None:
+            nonlocal stops
+            stops += 1
+            self.running = False
+
+        def halt_playback_immediate(self) -> None:
+            return None
+
+        def set_audio_profile(self, _profile: str) -> None:
+            return None
+
+    class _FakeProbe:
+        audio_available = True
+        input_devices = ["Built-in Mic"]
+        output_devices = ["Laptop Speakers"]
+        default_input = "Built-in Mic"
+        default_output = "Laptop Speakers"
+
+    monkeypatch.setattr("core_hub.app.DesktopAudioEngine", _FakeDesktopAudioEngine)
+    monkeypatch.setattr("core_hub.app.probe_audio_devices", lambda: _FakeProbe())
+
+    settings, orchestrator, _ = _build_test_hub(tmp_path)
+    settings_with_desktop = settings.model_copy(update={"enable_desktop_audio": True})
+    app = create_app(settings_with_desktop, orchestrator=orchestrator)
+    token = settings_with_desktop.streamable_http_bearer_token
+
+    msg = types.LiveServerMessage(
+        server_content=types.LiveServerContent(
+            model_turn=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        inline_data=types.Blob(
+                            data=b"\x77\x88" * 480,
+                            mime_type="audio/pcm;rate=24000",
+                        )
+                    )
+                ],
+            )
+        )
+    )
+
+    with TestClient(app) as client:
+        assert starts == 1
+        h_before = client.get("/health").json()
+        assert h_before["desktopAudioRunning"] is True
+        assert h_before["androidAudioConnected"] is False
+        assert h_before["activeAudioRoute"] == "desktop"
+
+        with client.websocket_connect(
+            "/ws/audio",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as ws:
+            assert stops == 1
+            h_during = client.get("/health").json()
+            assert h_during["desktopAudioRunning"] is False
+            assert h_during["androidAudioConnected"] is True
+            assert h_during["activeAudioRoute"] == "android"
+
+            assert client.portal is not None
+            client.portal.call(orchestrator.handle_live_message, msg)
+            done = threading.Event()
+            box: dict[str, Any] = {}
+
+            def _recv() -> None:
+                try:
+                    box["data"] = ws.receive_bytes()
+                except Exception as exc:  # noqa: BLE001
+                    box["err"] = exc
+                finally:
+                    done.set()
+
+            threading.Thread(target=_recv, daemon=True).start()
+            assert done.wait(timeout=1.2)
+            assert box["data"] == b"\x77\x88" * 480
+
+        h_after = client.get("/health").json()
+        assert starts == 2
+        assert h_after["desktopAudioRunning"] is True
+        assert h_after["androidAudioConnected"] is False
+        assert h_after["activeAudioRoute"] == "desktop"
+
+

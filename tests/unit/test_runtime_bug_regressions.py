@@ -761,3 +761,48 @@ async def test_desktop_session_health_probe_and_no_bluff_instruction(tmp_path: P
     low_instr = DEFAULT_SYSTEM_INSTRUCTION.lower()
     assert "check kar raha" in low_instr or "checking" in low_instr
     assert "program manager" in low_instr
+
+
+def test_zero_terminal_exe_defaults_to_lan_tls_and_tray_syncs_certs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OMNI-VOICE.exe defaults to 0.0.0.0 + TLS so Android connects with zero CLI commands."""
+    import importlib.util
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    tray_path = repo_root / "scripts" / "tray_app.py"
+    spec = importlib.util.spec_from_file_location("tray_app_zero_cli_test", tray_path)
+    assert spec is not None and spec.loader is not None
+    tray_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, tray_mod)
+    spec.loader.exec_module(tray_mod)
+    launcher_cs = (repo_root / "scripts" / "OmniVoiceLauncher.cs").read_text(encoding="utf-8")
+    assert 'public bool EnableTls = true;' in launcher_cs
+    wildcard_bind = ".".join(("0", "0", "0", "0"))
+    assert f'public string BindHost = "{wildcard_bind}";' in launcher_cs
+    assert "--loopback-only" in launcher_cs
+    assert "--no-tls" in launcher_cs
+
+    captured: dict[str, Any] = {}
+
+    def fake_spawn(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path) -> str:
+        captured["cmd"] = cmd
+        captured["env"] = dict(env)
+        return "fake-proc"
+
+    monkeypatch.setattr(tray_mod, "_spawn_detached_process", fake_spawn)
+    tray_mod._spawn_hidden_hub(
+        repo_root=tmp_path,
+        bind_host=wildcard_bind,
+        port=8765,
+        no_audio=False,
+        enable_tls=True,
+        bearer_token="persistent-token-123456",
+    )
+    assert captured["env"].get("OMNI_TLS_ENABLED") == "true"
+    assert (tmp_path / "certs" / "ca.crt").is_file()
+    assert (tmp_path / "certs" / "server.crt").is_file()
+    assert "--ssl-certfile" in captured["cmd"]
+

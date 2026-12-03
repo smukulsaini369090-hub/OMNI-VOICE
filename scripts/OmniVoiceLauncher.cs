@@ -21,7 +21,8 @@ namespace OmniVoiceLauncher
         public bool TrayOnly;
         public bool NoAudio;
         public bool NoBrowser;
-        public bool EnableTls;
+        public bool EnableTls = true;
+        public string BindHost = "0.0.0.0";
         public int Port = 8765;
         public int AutoCloseMs = 650;
     }
@@ -109,12 +110,15 @@ namespace OmniVoiceLauncher
             LaunchOptions opts
         )
         {
+            string resolvedBindHost = string.IsNullOrWhiteSpace(opts.BindHost)
+                ? "0.0.0.0"
+                : opts.BindHost.Trim();
             List<string> launchArgs = new List<string>
             {
                 trayScript,
                 "--launch-hub",
                 "--bind-host",
-                "127.0.0.1",
+                resolvedBindHost,
                 "--port",
                 opts.Port.ToString()
             };
@@ -144,6 +148,16 @@ namespace OmniVoiceLauncher
                 else if (arg == "--no-audio") opts.NoAudio = true;
                 else if (arg == "--no-browser") opts.NoBrowser = true;
                 else if (arg == "--enable-tls") opts.EnableTls = true;
+                else if (arg == "--no-tls") opts.EnableTls = false;
+                else if (arg == "--loopback-only") opts.BindHost = "127.0.0.1";
+                else if (arg == "--bind-host" && i + 1 < args.Length)
+                {
+                    string rawHost = (args[++i] ?? string.Empty).Trim();
+                    if (!string.IsNullOrEmpty(rawHost))
+                    {
+                        opts.BindHost = rawHost;
+                    }
+                }
                 else if (arg == "--port" && i + 1 < args.Length)
                 {
                     int parsedPort;
@@ -345,7 +359,7 @@ namespace OmniVoiceLauncher
 
             _versionBadge = new Label
             {
-                Text = "v2.1",
+                Text = "v2.5",
                 Font = new Font("Consolas", 9f, FontStyle.Bold),
                 ForeColor = AccentCyan,
                 BackColor = SurfaceCard,
@@ -706,15 +720,33 @@ namespace OmniVoiceLauncher
             {
                 if (_opts.EnableTls && File.Exists(_caCertPath))
                 {
-                    X509Certificate2 pinnedCa = new X509Certificate2(_caCertPath);
+                    string expectedThumbprint;
+                    using (X509Certificate2 pinnedCa = new X509Certificate2(_caCertPath))
+                    {
+                        expectedThumbprint = pinnedCa.GetCertHashString();
+                    }
                     ServicePointManager.ServerCertificateValidationCallback =
                         delegate(object s, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
                         {
                             if (errs == SslPolicyErrors.None) return true;
                             if (cert == null) return false;
+                            if (chain != null)
+                            {
+                                foreach (X509ChainElement el in chain.ChainElements)
+                                {
+                                    if (string.Equals(
+                                        el.Certificate.GetCertHashString(),
+                                        expectedThumbprint,
+                                        StringComparison.OrdinalIgnoreCase
+                                    ))
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
                             return string.Equals(
                                 cert.GetCertHashString(),
-                                pinnedCa.GetCertHashString(),
+                                expectedThumbprint,
                                 StringComparison.OrdinalIgnoreCase
                             );
                         };

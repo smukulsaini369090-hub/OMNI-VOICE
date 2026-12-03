@@ -249,3 +249,26 @@ def test_onboarding_api_validate_save_delete_and_audio_defaults(
     assert "onboarding-drawer" in OPERATOR_CONSOLE_HTML
     assert "onboarding-open-btn" in OPERATOR_CONSOLE_HTML
     assert "onboarding-drawer" in render_operator_console_html("2.5.0")
+
+
+def test_persistent_bearer_token_encryption_and_readonly_behavior(tmp_path: Path) -> None:
+    """Pairing bearer token persists encrypted on disk and never writes on read_only probe."""
+    from core_hub.secret_store import (
+        load_or_create_persistent_bearer_token,
+        read_persistent_bearer_token,
+    )
+
+    token_file = tmp_path / "pairing_token.bin"
+    assert read_persistent_bearer_token(token_file) is None
+    assert not token_file.exists()
+
+    first = load_or_create_persistent_bearer_token(token_file, backend="aesgcm")
+    assert len(first) >= 24
+    assert token_file.is_file()
+    raw_bytes = token_file.read_bytes()
+    assert first.encode("utf-8") not in raw_bytes
+
+    second = load_or_create_persistent_bearer_token(token_file, backend="aesgcm")
+    assert second == first
+    assert read_persistent_bearer_token(token_file, backend="aesgcm") == first
+

@@ -54,13 +54,14 @@ def test_ensure_pairing_tls_certs_creates_reuses_and_regenerates_on_ip_or_expiry
     assert second["reason"] == "up_to_date"
     assert (certs_dir / "ca.crt").read_bytes() == ca_bytes_before
 
-    # New LAN/Tailscale IP -> MUST regenerate seamlessly with updated SANs
+    # New LAN/Tailscale IP -> MUST regenerate server.crt seamlessly while preserving existing CA
     third = ensure_pairing_tls_certs(
         certs_dir, candidate_ips=["192.168.1.44", "100.64.5.9", "100.64.88.12"]
     )
     assert third["regenerated"] is True
     assert third["reason"] == "san_mismatch"
     assert "100.64.88.12" in inspect_server_cert_sans(certs_dir / "server.crt")
+    assert (certs_dir / "ca.crt").read_bytes() == ca_bytes_before
 
     # Near-expiry server cert (<= 7 days remaining) -> MUST auto-renew
     generate_dev_certs(out_dir=certs_dir, san_ips=["192.168.1.44"], valid_days=3)

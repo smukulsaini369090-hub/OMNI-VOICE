@@ -348,6 +348,19 @@ def create_app(
         (os.environ.get("OMNI_TLS_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
     ]
     probe_bg_tasks: set[asyncio.Task[Any]] = set()
+    audio_handoff_lock = asyncio.Lock()
+    active_android_audio_ids: set[str] = set()
+    latest_android_audio_id: list[str | None] = [None]
+    desktop_paused_for_android: list[bool] = [False]
+    hub_closing = [False]
+
+    def _active_audio_route_label() -> str:
+        if active_android_audio_ids:
+            return "android"
+        eng = desktop_audio_holder[0]
+        if eng is not None and eng.running:
+            return "desktop"
+        return "standby"
 
     def _resolve_ca_cert_path() -> Path | None:
         if cfg.ca_cert_path is not None:
@@ -460,6 +473,9 @@ def create_app(
         snap["pairingActive"] = p_stat["pairingActive"]
         snap["pairingRemainingS"] = p_stat["pairingRemainingS"]
         snap["tlsEnabled"] = _is_tls_ready()
+        snap["androidAudioConnected"] = bool(active_android_audio_ids)
+        snap["androidAudioClients"] = len(active_android_audio_ids)
+        snap["activeAudioRoute"] = _active_audio_route_label()
         snap["version"] = get_app_version()
         return snap
 
@@ -508,6 +524,111 @@ def create_app(
             ),
         )
 
+    async def _start_desktop_audio_locked() -> None:
+        if (
+            desktop_audio_holder[0] is not None
+            or hub_closing[0]
+            or active_android_audio_ids
+        ):
+            return
+        engine = _create_desktop_audio_engine(
+            input_device=selected_devices["input"],
+            output_device=selected_devices["output"],
+        )
+        try:
+            await engine.start()
+            desktop_audio_holder[0] = engine
+            active_orchestrator.set_desktop_audio_engine(engine)
+            active_orchestrator.fsm.set_on_halt_playback(engine.halt_playback_immediate)
+            desktop_audio_error[0] = None
+        except Exception as exc:
+            desktop_audio_error[0] = str(exc)
+            _LOGGER.warning("hub.desktop_audio_start_failed", error=str(exc))
+
+    async def _stop_desktop_audio_locked() -> bool:
+        eng = desktop_audio_holder[0]
+        if eng is None:
+            return False
+        desktop_audio_holder[0] = None
+        active_orchestrator.set_desktop_audio_engine(None)
+        active_orchestrator.fsm.set_on_halt_playback(None)
+        with contextlib.suppress(Exception):
+            await eng.stop()
+        return True
+
+    async def _apply_selected_desktop_devices_locked(
+        in_dev: str | None,
+        out_dev: str | None,
+    ) -> None:
+        selected_devices["input"] = in_dev
+        selected_devices["output"] = out_dev
+        if active_android_audio_ids:
+            if cfg.enable_desktop_audio:
+                desktop_paused_for_android[0] = True
+            return
+        eng = desktop_audio_holder[0]
+        try:
+            if eng is not None:
+                await eng.reconfigure_devices(input_device=in_dev, output_device=out_dev)
+                desktop_audio_error[0] = None
+            elif cfg.enable_desktop_audio:
+                await _start_desktop_audio_locked()
+        except Exception as exc:  # noqa: BLE001
+            desktop_audio_error[0] = str(exc)
+
+    async def _acquire_android_audio_route(conn_id: str) -> None:
+        async with audio_handoff_lock:
+            first_client = not active_android_audio_ids
+            active_android_audio_ids.add(conn_id)
+            latest_android_audio_id[0] = conn_id
+            stopped = await _stop_desktop_audio_locked()
+            if stopped:
+                desktop_paused_for_android[0] = True
+                _LOGGER.info(
+                    "hub.audio_auto_ported_to_android",
+                    conn_id=conn_id,
+                    active_clients=len(active_android_audio_ids),
+                )
+        if first_client:
+            active_orchestrator._emit_ui_event(
+                {
+                    "type": "notification",
+                    "id": f"android_route_{int(time.time() * 1000)}",
+                    "appName": "OMNI Audio Router",
+                    "urgency": "INFO",
+                    "payload": "Android device connected — voice & audio auto-ported to mobile",
+                }
+            )
+            active_orchestrator.emit_state_snapshot()
+
+    async def _release_android_audio_route(conn_id: str) -> None:
+        restored = False
+        no_clients = False
+        async with audio_handoff_lock:
+            active_android_audio_ids.discard(conn_id)
+            if latest_android_audio_id[0] == conn_id:
+                latest_android_audio_id[0] = next(iter(active_android_audio_ids), None)
+            no_clients = not active_android_audio_ids
+            if no_clients and desktop_paused_for_android[0]:
+                desktop_paused_for_android[0] = False
+                if cfg.enable_desktop_audio and not hub_closing[0]:
+                    await _start_desktop_audio_locked()
+                    eng_now = desktop_audio_holder[0]
+                    restored = bool(eng_now is not None and eng_now.running)
+        if no_clients:
+            if restored:
+                _LOGGER.info("hub.audio_restored_to_desktop")
+                active_orchestrator._emit_ui_event(
+                    {
+                        "type": "notification",
+                        "id": f"desktop_route_{int(time.time() * 1000)}",
+                        "appName": "OMNI Audio Router",
+                        "urgency": "INFO",
+                        "payload": "Android disconnected — desktop mic & speaker restored",
+                    }
+                )
+            active_orchestrator.emit_state_snapshot()
+
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
@@ -552,19 +673,8 @@ def create_app(
             if cfg.enable_background_triage:
                 active_orchestrator.start_background_triage()
             if cfg.enable_desktop_audio:
-                engine = _create_desktop_audio_engine(
-                    input_device=selected_devices["input"],
-                    output_device=selected_devices["output"],
-                )
-                try:
-                    await engine.start()
-                    desktop_audio_holder[0] = engine
-                    active_orchestrator.set_desktop_audio_engine(engine)
-                    active_orchestrator.fsm.set_on_halt_playback(engine.halt_playback_immediate)
-                    desktop_audio_error[0] = None
-                except Exception as exc:
-                    desktop_audio_error[0] = str(exc)
-                    _LOGGER.warning("hub.desktop_audio_start_failed", error=str(exc))
+                async with audio_handoff_lock:
+                    await _start_desktop_audio_locked()
 
             if cfg.enable_hotkeys:
                 async def _on_hk_listen() -> None:
@@ -593,18 +703,15 @@ def create_app(
 
             yield
         finally:
+            hub_closing[0] = True
             active_orchestrator.fsm.set_on_halt_playback(None)
             hk_inst = hotkey_holder[0]
             if hk_inst is not None:
                 hotkey_holder[0] = None
                 with contextlib.suppress(Exception):
                     hk_inst.stop()
-            eng_inst = desktop_audio_holder[0]
-            if eng_inst is not None:
-                desktop_audio_holder[0] = None
-                active_orchestrator.set_desktop_audio_engine(None)
-                with contextlib.suppress(Exception):
-                    await eng_inst.stop()
+            async with audio_handoff_lock:
+                await _stop_desktop_audio_locked()
             for task in list(probe_bg_tasks):
                 task.cancel()
                 with contextlib.suppress(BaseException):
@@ -724,6 +831,9 @@ def create_app(
             "desktopAudioRunning": bool(
                 desktop_audio_holder[0] is not None and desktop_audio_holder[0].running
             ),
+            "androidAudioConnected": bool(active_android_audio_ids),
+            "androidAudioClients": len(active_android_audio_ids),
+            "activeAudioRoute": _active_audio_route_label(),
             "desktopSession": await asyncio.to_thread(probe_interactive_desktop),
             "listeningMode": active_orchestrator.listening_mode.value,
             "audioProfile": active_orchestrator.audio_profile.value,
@@ -1383,18 +1493,11 @@ def create_app(
             )
         except Exception as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc)})
-        selected_devices["input"] = saved.input_device
-        selected_devices["output"] = saved.output_device
-        eng = desktop_audio_holder[0]
-        if eng is not None:
-            try:
-                await eng.reconfigure_devices(
-                    input_device=saved.input_device,
-                    output_device=saved.output_device,
-                )
-                desktop_audio_error[0] = None
-            except Exception as exc:
-                desktop_audio_error[0] = str(exc)
+        async with audio_handoff_lock:
+            await _apply_selected_desktop_devices_locked(
+                saved.input_device,
+                saved.output_device,
+            )
         active_orchestrator.emit_state_snapshot()
         return JSONResponse(
             status_code=200,
@@ -2072,6 +2175,8 @@ def create_app(
             return
 
         await websocket.accept()
+        conn_id = f"android_ws_{secrets.token_hex(6)}"
+        await _acquire_android_audio_route(conn_id)
         audio_remainder = b""
         output_ready_event = asyncio.Event()
         register_waiter = getattr(active_orchestrator, "register_output_audio_waiter", None)
@@ -2082,6 +2187,8 @@ def create_app(
             has_output_waiter = True
 
         async def _flush_ws_downlink(max_chunks: int | None = None) -> None:
+            if latest_android_audio_id[0] not in {None, conn_id}:
+                return
             eng_cur = desktop_audio_holder[0]
             if eng_cur is not None and eng_cur.running:
                 return
@@ -2197,6 +2304,7 @@ def create_app(
                     pending_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await pending_task
+            await _release_android_audio_route(conn_id)
 
     @app.websocket("/ws/ui")
     async def ws_ui(websocket: WebSocket) -> None:
@@ -2295,29 +2403,8 @@ def create_app(
                 elif ev_type == "set_devices":
                     in_dev = str(event.get("inputDevice") or "").strip() or None
                     out_dev = str(event.get("outputDevice") or "").strip() or None
-                    selected_devices["input"] = in_dev
-                    selected_devices["output"] = out_dev
-                    eng = desktop_audio_holder[0]
-                    try:
-                        if eng is not None:
-                            await eng.reconfigure_devices(
-                                input_device=in_dev,
-                                output_device=out_dev,
-                            )
-                        elif cfg.enable_desktop_audio:
-                            eng = _create_desktop_audio_engine(
-                                input_device=in_dev,
-                                output_device=out_dev,
-                            )
-                            await eng.start()
-                            desktop_audio_holder[0] = eng
-                            active_orchestrator.set_desktop_audio_engine(eng)
-                            active_orchestrator.fsm.set_on_halt_playback(
-                                eng.halt_playback_immediate
-                            )
-                        desktop_audio_error[0] = None
-                    except Exception as exc:  # noqa: BLE001
-                        desktop_audio_error[0] = str(exc)
+                    async with audio_handoff_lock:
+                        await _apply_selected_desktop_devices_locked(in_dev, out_dev)
                     _enqueue_event({"type": "state_snapshot"})
                 elif ev_type == "text_command":
                     cmd_text = str(event.get("text") or "")
