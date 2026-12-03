@@ -260,6 +260,7 @@ uv run pytest -v
 ## Project Documentation & Governance
 
 - [Architecture Blueprint](ARCHITECTURE.md) — Subsystem breakdown, latency budget, FSM & cross-platform permission matrix
+- [Design System & Spatial UI Spec](docs/DESIGN_SYSTEM.md) — Spatial Dark Glassmorphism tokens, WCAG contrast matrix, and Android Material 3 parity
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist

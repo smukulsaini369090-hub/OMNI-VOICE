@@ -4,17 +4,24 @@ import android.Manifest
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.ColorRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -26,6 +33,7 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -44,8 +52,8 @@ data class PairingPayload(
 )
 
 /**
- * Launcher Material 3 configuration & 10-second QR/JSON pairing activity for the
- * OMNI-VOICE Android Companion Spoke.
+ * Spatial Dark Glassmorphism Material 3 configuration & 10-second QR/JSON pairing activity
+ * for the OMNI-VOICE Android Companion Spoke.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -56,6 +64,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pairingStatusText: TextView
     private lateinit var healthStatusText: TextView
     private lateinit var statusChip: Chip
+    private lateinit var micReadyChip: Chip
+    private lateinit var a11yReadyChip: Chip
+    private lateinit var notifReadyChip: Chip
+    private lateinit var batteryReadyChip: Chip
     private lateinit var serviceToggleButton: MaterialButton
     private lateinit var micPermButton: MaterialButton
 
@@ -73,6 +85,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Notification permission denied; foreground status may be hidden."
         }
+        refreshReadinessChips()
     }
 
     private val qrScanLauncher = registerForActivityResult(
@@ -95,12 +108,20 @@ class MainActivity : AppCompatActivity() {
         prefs = createEncryptedPrefs()
 
         val rootScroll = ScrollView(this).apply {
-            setBackgroundColor(0xFF0D0F12.toInt())
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    0xFF0A1424.toInt(),
+                    colorOf(R.color.omni_bg_obsidian),
+                    colorOf(R.color.omni_bg_obsidian),
+                ),
+            )
+            isVerticalScrollBarEnabled = false
         }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = dp(20)
-            setPadding(pad, dp(16), pad, dp(28))
+            val pad = dp(18)
+            setPadding(pad, dp(12), pad, dp(32))
         }
         ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -110,79 +131,89 @@ class MainActivity : AppCompatActivity() {
 
         val toolbar = MaterialToolbar(this).apply {
             title = "OMNI-VOICE Android Spoke"
-            subtitle = "TLS 1.3 Streamable MCP + /ws/audio bridge"
-            setTitleTextColor(0xFFF1F3F5.toInt())
-            setSubtitleTextColor(0xFFA1A8B3.toInt())
+            subtitle = "TLS 1.3 Streamable MCP 2025-03-26 · /ws/audio"
+            setTitleTextColor(colorOf(R.color.omni_text_primary))
+            setSubtitleTextColor(colorOf(R.color.omni_text_muted))
         }
         container.addView(toolbar)
 
-        // Status Card
-        val statusCard = createSectionCard("Live Connection & Service Control")
-        statusChip = Chip(this).apply {
-            text = "Disconnected"
-            isCheckable = false
+        // Hero Spatial Control Card
+        val statusCard = createSectionCard(
+            title = "Live Connection & Service Control",
+            subtitle = "16 kHz uplink PCM · 24 kHz barge-in ring playback",
+            hero = true,
+        )
+        val statusChipsRow = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(6)
         }
-        statusCard.content.addView(statusChip)
+        statusChip = createStatusPillChip("Disconnected", "neutral")
+        val protocolChip = createStatusPillChip("MCP Streamable HTTP", "accent")
+        statusChipsRow.addView(statusChip)
+        statusChipsRow.addView(protocolChip)
+        statusCard.content.addView(statusChipsRow, fullWidthParams(top = 8))
 
         serviceToggleButton = MaterialButton(this).apply {
             text = "Start Voice Spoke"
-            minHeight = dp(48)
             setOnClickListener { toggleVoiceService() }
         }
-        statusCard.content.addView(serviceToggleButton, fullWidthParams(top = 12))
+        stylePrimaryButton(serviceToggleButton, destructive = false)
+        statusCard.content.addView(serviceToggleButton, fullWidthParams(top = 14))
 
         val pingBtn = MaterialButton(this).apply {
             text = "Test Connection (/health)"
-            minHeight = dp(48)
             setOnClickListener { testHubConnection() }
         }
+        styleSecondaryButton(pingBtn)
         statusCard.content.addView(pingBtn, fullWidthParams(top = 8))
 
         healthStatusText = TextView(this).apply {
             text = "Health check not run yet."
             textSize = 13f
-            setTextColor(0xFFA1A8B3.toInt())
+            setTextColor(colorOf(R.color.omni_text_secondary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        statusCard.content.addView(healthStatusText, fullWidthParams(top = 8))
-        container.addView(statusCard.card, fullWidthParams(top = 12))
+        statusCard.content.addView(healthStatusText, fullWidthParams(top = 10))
+        container.addView(statusCard.card, fullWidthParams(top = 10))
 
         // 10-Second Zero-Typing Pairing Card
-        val pairingCard = createSectionCard("10-Second Quick Pairing (QR / 1-Paste JSON)")
-        val qrJsonLayout = TextInputLayout(this).apply {
-            hint = "Paste QR Pairing JSON payload"
-        }
-        pairingJsonInput = TextInputEditText(this)
+        val pairingCard = createSectionCard(
+            title = "10-Second Quick Pairing",
+            subtitle = "Scan QR or paste JSON from PC Operator Console",
+        )
+        val qrJsonLayout = createStyledInputLayout("Paste QR Pairing JSON payload")
+        pairingJsonInput = createStyledEditText(multiline = true)
         qrJsonLayout.addView(pairingJsonInput)
-        pairingCard.content.addView(qrJsonLayout, fullWidthParams(top = 8))
+        pairingCard.content.addView(qrJsonLayout, fullWidthParams(top = 10))
 
         val importBtn = MaterialButton(this).apply {
             text = "Import Pairing JSON"
-            minHeight = dp(48)
             setOnClickListener {
                 applyPairingJson(pairingJsonInput.text?.toString().orEmpty())
             }
         }
-        pairingCard.content.addView(importBtn, fullWidthParams(top = 8))
+        stylePrimaryButton(importBtn, destructive = false)
+        pairingCard.content.addView(importBtn, fullWidthParams(top = 10))
 
         val scanQrBtn = MaterialButton(this).apply {
             text = "Scan Pairing QR Code"
-            minHeight = dp(48)
             setOnClickListener { launchQrScanner() }
         }
+        styleSecondaryButton(scanQrBtn)
         pairingCard.content.addView(scanQrBtn, fullWidthParams(top = 8))
 
         val fetchCaBtn = MaterialButton(this).apply {
             text = "Pin Dev CA from /pairing/ca.crt"
-            minHeight = dp(48)
             setOnClickListener { fetchAndPinDevCa() }
         }
+        styleSecondaryButton(fetchCaBtn)
         pairingCard.content.addView(fetchCaBtn, fullWidthParams(top = 8))
 
         val installCaBrowserBtn = MaterialButton(this).apply {
             text = "Open /pairing/ca.crt in Browser"
-            minHeight = dp(48)
             setOnClickListener { openCaDownloadInBrowser() }
         }
+        styleSecondaryButton(installCaBrowserBtn)
         pairingCard.content.addView(installCaBrowserBtn, fullWidthParams(top = 8))
 
         pairingStatusText = TextView(this).apply {
@@ -193,27 +224,28 @@ class MainActivity : AppCompatActivity() {
                 "Generate QR in PC Operator Console -> Pair Android."
             }
             textSize = 13f
-            setTextColor(0xFFA1A8B3.toInt())
+            setTextColor(colorOf(R.color.omni_text_secondary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        pairingCard.content.addView(pairingStatusText, fullWidthParams(top = 8))
-        container.addView(pairingCard.card, fullWidthParams(top = 16))
+        pairingCard.content.addView(pairingStatusText, fullWidthParams(top = 10))
+        container.addView(pairingCard.card, fullWidthParams(top = 14))
 
         // Manual / Stored Configuration Card
-        val configCard = createSectionCard("Core Hub Pairing Credentials (HTTPS Required)")
-        val urlLayout = TextInputLayout(this).apply {
-            hint = "Hub HTTPS URL (e.g. https://100.64.0.5:8765)"
-        }
-        hubUrlInput = TextInputEditText(this).apply {
+        val configCard = createSectionCard(
+            title = "Core Hub Pairing Credentials",
+            subtitle = "AES-256-GCM EncryptedSharedPreferences · HTTPS required",
+        )
+        val urlLayout = createStyledInputLayout("Hub HTTPS URL (e.g. https://100.64.0.5:8765)")
+        hubUrlInput = createStyledEditText().apply {
             setText(prefs.getString(KEY_HUB_URL, DEFAULT_HUB_URL))
         }
         urlLayout.addView(hubUrlInput)
-        configCard.content.addView(urlLayout, fullWidthParams(top = 8))
+        configCard.content.addView(urlLayout, fullWidthParams(top = 10))
 
-        val tokenLayout = TextInputLayout(this).apply {
-            hint = "OMNI_MCP_BEARER_TOKEN"
+        val tokenLayout = createStyledInputLayout("OMNI_MCP_BEARER_TOKEN").apply {
             endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
         }
-        bearerTokenInput = TextInputEditText(this).apply {
+        bearerTokenInput = createStyledEditText().apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(prefs.getString(KEY_BEARER_TOKEN, ""))
         }
@@ -222,53 +254,69 @@ class MainActivity : AppCompatActivity() {
 
         val saveBtn = MaterialButton(this).apply {
             text = "Save Pairing Credentials"
-            minHeight = dp(48)
             setOnClickListener {
                 persistConfig()
                 pairingStatusText.text = "Saved encrypted HTTPS URL and bearer token."
             }
         }
+        styleSecondaryButton(saveBtn)
         configCard.content.addView(saveBtn, fullWidthParams(top = 12))
-        container.addView(configCard.card, fullWidthParams(top = 16))
+        container.addView(configCard.card, fullWidthParams(top = 14))
 
         // Permissions & OS Bridges Card
-        val permCard = createSectionCard("Required Android Permissions & Bridges")
+        val permCard = createSectionCard(
+            title = "Android Permissions & OS Bridges",
+            subtitle = "Zero-root UI inspection, quick settings & foreground capture",
+        )
+        val readyGroup = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(6)
+            chipSpacingVertical = dp(6)
+        }
+        micReadyChip = createStatusPillChip("Mic", "neutral")
+        a11yReadyChip = createStatusPillChip("Accessibility", "neutral")
+        notifReadyChip = createStatusPillChip("Notifications", "neutral")
+        batteryReadyChip = createStatusPillChip("Battery", "neutral")
+        readyGroup.addView(micReadyChip)
+        readyGroup.addView(a11yReadyChip)
+        readyGroup.addView(notifReadyChip)
+        readyGroup.addView(batteryReadyChip)
+        permCard.content.addView(readyGroup, fullWidthParams(top = 8))
+
         micPermButton = MaterialButton(this).apply {
-            minHeight = dp(48)
             setOnClickListener {
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
-        permCard.content.addView(micPermButton, fullWidthParams(top = 8))
+        styleSecondaryButton(micPermButton)
+        permCard.content.addView(micPermButton, fullWidthParams(top = 10))
 
         val a11yBtn = MaterialButton(this).apply {
             text = "Open Accessibility Settings"
-            minHeight = dp(48)
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
+        styleSecondaryButton(a11yBtn)
         permCard.content.addView(a11yBtn, fullWidthParams(top = 8))
 
         val notifBtn = MaterialButton(this).apply {
             text = "Open Notification Listener Settings"
-            minHeight = dp(48)
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             }
         }
+        styleSecondaryButton(notifBtn)
         permCard.content.addView(notifBtn, fullWidthParams(top = 8))
 
         val batteryBtn = MaterialButton(this).apply {
             text = "Battery Unrestricted Settings"
-            minHeight = dp(48)
             setOnClickListener { openBatteryUnrestrictedSettings() }
         }
+        styleSecondaryButton(batteryBtn)
         permCard.content.addView(batteryBtn, fullWidthParams(top = 8))
 
         val writeSettingsBtn = MaterialButton(this).apply {
             text = "Allow Brightness Write Settings"
-            minHeight = dp(48)
             setOnClickListener {
                 val intent = Intent(
                     Settings.ACTION_MANAGE_WRITE_SETTINGS,
@@ -277,17 +325,18 @@ class MainActivity : AppCompatActivity() {
                 runCatching { startActivity(intent) }
             }
         }
+        styleSecondaryButton(writeSettingsBtn)
         permCard.content.addView(writeSettingsBtn, fullWidthParams(top = 8))
 
         val postNotifBtn = MaterialButton(this).apply {
             text = "Allow Ongoing Service Notification"
-            minHeight = dp(48)
             setOnClickListener {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
         }
+        styleSecondaryButton(postNotifBtn)
         permCard.content.addView(postNotifBtn, fullWidthParams(top = 8))
 
         val shizukuInitial = prefs.getBoolean(KEY_SHIZUKU_OPT_IN, false)
@@ -296,7 +345,7 @@ class MainActivity : AppCompatActivity() {
             text = "Enable Shizuku Privileged Toggles (Optional)"
             isChecked = shizukuInitial
             minHeight = dp(48)
-            setTextColor(0xFFF1F3F5.toInt())
+            setTextColor(colorOf(R.color.omni_text_primary))
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean(KEY_SHIZUKU_OPT_IN, checked).apply()
                 ShizukuControlAdapter.setOptInEnabled(checked)
@@ -308,13 +357,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
         permCard.content.addView(shizukuSwitch, fullWidthParams(top = 12))
-        container.addView(permCard.card, fullWidthParams(top = 16))
+        container.addView(permCard.card, fullWidthParams(top = 14))
 
         rootScroll.addView(container)
         setContentView(rootScroll)
 
+        applyStaggeredEntrance(
+            listOf(statusCard.card, pairingCard.card, configCard.card, permCard.card),
+        )
         refreshPermissionLabels(hasMicPermission())
+        refreshReadinessChips()
         observeServiceState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionLabels(hasMicPermission())
+        refreshReadinessChips()
     }
 
     private fun observeServiceState() {
@@ -326,7 +385,18 @@ class MainActivity : AppCompatActivity() {
                 running to wsState
             }.collect { (running, wsState) ->
                 serviceToggleButton.text = if (running) "Stop Voice Spoke" else "Start Voice Spoke"
-                statusChip.text = if (running) wsState.label else "Service Stopped"
+                stylePrimaryButton(serviceToggleButton, destructive = running)
+                if (!running) {
+                    applyStatusChipStyle(statusChip, "Service Stopped", "neutral")
+                } else {
+                    val level = when (wsState) {
+                        WsConnectionState.CONNECTED -> "ok"
+                        WsConnectionState.CONNECTING -> "warn"
+                        WsConnectionState.ERROR -> "err"
+                        WsConnectionState.DISCONNECTED -> "neutral"
+                    }
+                    applyStatusChipStyle(statusChip, wsState.label, level)
+                }
             }
         }
     }
@@ -456,12 +526,57 @@ class MainActivity : AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun isAccessibilityEnabled(): Boolean {
+        val enabled = runCatching {
+            Settings.Secure.getString(
+                contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            )
+        }.getOrNull().orEmpty()
+        return enabled.contains(packageName, ignoreCase = true)
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        val enabled = runCatching {
+            Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+        }.getOrNull().orEmpty()
+        return enabled.contains(packageName, ignoreCase = true)
+    }
+
+    private fun isBatteryUnrestricted(): Boolean {
+        val pm = getSystemService(PowerManager::class.java) ?: return false
+        return runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
+    }
+
     private fun refreshPermissionLabels(micGranted: Boolean) {
         micPermButton.text = if (micGranted) {
             "Microphone Permission Granted"
         } else {
             "Grant Microphone Permission"
         }
+    }
+
+    private fun refreshReadinessChips() {
+        val micOk = hasMicPermission()
+        val a11yOk = isAccessibilityEnabled()
+        val notifOk = isNotificationListenerEnabled()
+        val battOk = isBatteryUnrestricted()
+        applyStatusChipStyle(micReadyChip, if (micOk) "Mic OK" else "Mic Needed", if (micOk) "ok" else "warn")
+        applyStatusChipStyle(
+            a11yReadyChip,
+            if (a11yOk) "Accessibility OK" else "A11y Off",
+            if (a11yOk) "ok" else "warn",
+        )
+        applyStatusChipStyle(
+            notifReadyChip,
+            if (notifOk) "Notif Bridge OK" else "Notif Off",
+            if (notifOk) "ok" else "warn",
+        )
+        applyStatusChipStyle(
+            batteryReadyChip,
+            if (battOk) "Battery Unrestricted" else "Battery Opt",
+            if (battOk) "ok" else "neutral",
+        )
     }
 
     private fun createEncryptedPrefs(): SharedPreferences {
@@ -483,26 +598,143 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun colorOf(@ColorRes resId: Int): Int = ContextCompat.getColor(this, resId)
+
+    private fun createStatusPillChip(label: String, level: String): Chip {
+        return Chip(this).apply {
+            isCheckable = false
+            isClickable = false
+            textSize = 12f
+            chipCornerRadius = dp(999).toFloat()
+            chipStrokeWidth = dp(1).toFloat()
+            applyStatusChipStyle(this, label, level)
+        }
+    }
+
+    private fun applyStatusChipStyle(chip: Chip, label: String, level: String) {
+        val (bgRes, fgRes, strokeRes) = when (level) {
+            "ok" -> Triple(R.color.omni_pill_ok_bg, R.color.omni_ok, R.color.omni_ok)
+            "warn" -> Triple(R.color.omni_pill_warn_bg, R.color.omni_warn, R.color.omni_warn)
+            "err" -> Triple(R.color.omni_pill_err_bg, R.color.omni_err, R.color.omni_err)
+            "accent" -> Triple(R.color.omni_pill_neutral_bg, R.color.omni_accent_sky, R.color.omni_border_strong)
+            else -> Triple(R.color.omni_pill_neutral_bg, R.color.omni_text_secondary, R.color.omni_border_subtle)
+        }
+        chip.text = label
+        chip.chipBackgroundColor = ColorStateList.valueOf(colorOf(bgRes))
+        chip.setTextColor(colorOf(fgRes))
+        chip.chipStrokeColor = ColorStateList.valueOf(colorOf(strokeRes))
+    }
+
+    private fun stylePrimaryButton(button: MaterialButton, destructive: Boolean) {
+        button.minHeight = dp(48)
+        button.cornerRadius = dp(12)
+        button.isAllCaps = false
+        button.textSize = 14f
+        if (destructive) {
+            button.backgroundTintList = ColorStateList.valueOf(colorOf(R.color.omni_pill_err_bg))
+            button.setTextColor(colorOf(R.color.omni_err))
+            button.strokeWidth = dp(1)
+            button.strokeColor = ColorStateList.valueOf(colorOf(R.color.omni_err))
+        } else {
+            button.backgroundTintList = ColorStateList.valueOf(colorOf(R.color.omni_accent_sky))
+            button.setTextColor(colorOf(R.color.omni_bg_obsidian))
+            button.strokeWidth = 0
+        }
+    }
+
+    private fun styleSecondaryButton(button: MaterialButton) {
+        button.minHeight = dp(48)
+        button.cornerRadius = dp(12)
+        button.isAllCaps = false
+        button.textSize = 13.5f
+        button.backgroundTintList = ColorStateList.valueOf(colorOf(R.color.omni_bg_well))
+        button.setTextColor(colorOf(R.color.omni_text_primary))
+        button.strokeWidth = dp(1)
+        button.strokeColor = ColorStateList.valueOf(colorOf(R.color.omni_border_subtle))
+    }
+
+    private fun createStyledInputLayout(hintText: String): TextInputLayout {
+        return TextInputLayout(this).apply {
+            hint = hintText
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            boxBackgroundColor = colorOf(R.color.omni_bg_well)
+            boxStrokeColor = colorOf(R.color.omni_accent_sky)
+            defaultHintTextColor = ColorStateList.valueOf(colorOf(R.color.omni_text_muted))
+            val radiusPx = dp(12).toFloat()
+            setBoxCornerRadii(radiusPx, radiusPx, radiusPx, radiusPx)
+        }
+    }
+
+    private fun createStyledEditText(multiline: Boolean = false): TextInputEditText {
+        return TextInputEditText(this).apply {
+            setTextColor(colorOf(R.color.omni_text_primary))
+            textSize = 14f
+            if (multiline) {
+                maxLines = 4
+            }
+        }
+    }
+
+    private fun applyStaggeredEntrance(cards: List<View>) {
+        val animScale = runCatching {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }.getOrDefault(1f)
+        if (animScale <= 0f) return
+        val interp = DecelerateInterpolator()
+        cards.forEachIndexed { idx, view ->
+            view.alpha = 0f
+            view.translationY = dp(10).toFloat()
+            view.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay((idx * 40).toLong())
+                .setDuration(220L)
+                .setInterpolator(interp)
+                .start()
+        }
+    }
+
     private data class SectionCard(val card: MaterialCardView, val content: LinearLayout)
 
-    private fun createSectionCard(title: String): SectionCard {
+    private fun createSectionCard(
+        title: String,
+        subtitle: String? = null,
+        hero: Boolean = false,
+    ): SectionCard {
         val card = MaterialCardView(this).apply {
-            setCardBackgroundColor(0xFF14171C.toInt())
-            strokeColor = 0x1FFFFFFF
+            setCardBackgroundColor(colorOf(R.color.omni_surface_glass))
+            cardElevation = dp(4).toFloat()
+            strokeColor = colorOf(if (hero) R.color.omni_border_strong else R.color.omni_border_specular)
             strokeWidth = dp(1)
-            radius = dp(12).toFloat()
+            radius = dp(16).toFloat()
         }
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(16)
             setPadding(pad, pad, pad, pad)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    colorOf(if (hero) R.color.omni_surface_hero_top else R.color.omni_surface_raised),
+                    colorOf(R.color.omni_surface_glass),
+                ),
+            )
         }
         val header = TextView(this).apply {
             text = title
-            textSize = 15f
-            setTextColor(0xFFF1F3F5.toInt())
+            textSize = 15.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(colorOf(R.color.omni_text_primary))
         }
         inner.addView(header)
+        if (!subtitle.isNullOrBlank()) {
+            val subView = TextView(this).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(colorOf(R.color.omni_text_muted))
+            }
+            inner.addView(subView, fullWidthParams(top = 2))
+        }
         card.addView(inner)
         return SectionCard(card, inner)
     }

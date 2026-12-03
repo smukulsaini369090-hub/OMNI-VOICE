@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="omni_bg_obsidian">#080C14</color>
+    <color name="omni_bg_well">#0C111B</color>
+    <color name="omni_surface_glass">#121826</color>
+    <color name="omni_surface_raised">#192234</color>
+    <color name="omni_surface_hero_top">#18263C</color>
+    <color name="omni_border_subtle">#2994A3B8</color>
+    <color name="omni_border_strong">#5738BDF8</color>
+    <color name="omni_border_specular">#1CFFFFFF</color>
+    <color name="omni_accent_sky">#38BDF8</color>
+    <color name="omni_accent_indigo">#818CF8</color>
+    <color name="omni_ok">#34D399</color>
+    <color name="omni_warn">#FBBF24</color>
+    <color name="omni_err">#F87171</color>
+    <color name="omni_text_primary">#F8FAFC</color>
+    <color name="omni_text_secondary">#CBD5E1</color>
+    <color name="omni_text_muted">#9AA3B2</color>
+    <color name="omni_pill_ok_bg">#132A22</color>
+    <color name="omni_pill_warn_bg">#2B2112</color>
+    <color name="omni_pill_err_bg">#2B1416</color>
+    <color name="omni_pill_neutral_bg">#182132</color>
+</resources>

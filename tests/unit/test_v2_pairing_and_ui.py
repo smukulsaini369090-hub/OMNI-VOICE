@@ -310,3 +310,59 @@ def test_console_hardening_accessibility_resilience_and_pairing_ui() -> None:
     assert "aria-disabled" in html
     assert "if (!resp.ok)" in html
     assert "field-pair" in html
+
+
+def test_cross_surface_spatial_design_system_and_android_material3_parity() -> None:
+    """Verify DESIGN_SYSTEM.md, offline spatial glass console tokens, and Android Material 3 UI."""
+    from core_hub.console import render_operator_console_html
+
+    spec_path = REPO_ROOT / "docs" / "DESIGN_SYSTEM.md"
+    assert spec_path.is_file(), "docs/DESIGN_SYSTEM.md must exist"
+    spec_text = spec_path.read_text(encoding="utf-8")
+    for token in ("#080C14", "#38BDF8", "#9AA3B2", "prefers-reduced-motion"):
+        assert token in spec_text
+
+    html = render_operator_console_html("2.5.0")
+    assert "innerHTML" not in html
+    # Zero external CDN font/script fetches (offline localhost invariant)
+    assert "fonts.googleapis.com" not in html
+    assert "cdnjs." not in html
+    assert "cdn.jsdelivr.net" not in html
+    # Spatial glassmorphism, scroll-padding, and real-time voice orb tokens
+    assert "--glass-bg:" in html
+    assert "backdrop-filter: blur(" in html
+    assert "scroll-padding-top:" in html
+    assert "voice-orb-ring" in html
+    assert "prefers-reduced-motion: reduce" in html
+    assert html.index(".tab-btn {") < html.index("@media (pointer: coarse), (max-width: 900px)")
+    assert "trapModalTab" in html
+
+    muted_match = re.search(r"--text-muted:\s*(#[0-9a-fA-F]{6})", html)
+    assert muted_match is not None
+    muted_hex = muted_match.group(1)
+    for bg_hex in ("#080c14", "#121826", "#192234"):
+        assert _contrast_ratio(muted_hex, bg_hex) >= 4.5
+
+    android_res = REPO_ROOT / "mcp-adapters" / "android" / "app" / "src" / "main" / "res" / "values"
+    colors_xml = (android_res / "colors.xml").read_text(encoding="utf-8")
+    themes_xml = (android_res / "themes.xml").read_text(encoding="utf-8")
+    main_kt = (
+        REPO_ROOT
+        / "mcp-adapters"
+        / "android"
+        / "app"
+        / "src"
+        / "main"
+        / "kotlin"
+        / "com"
+        / "omnivoice"
+        / "spoke"
+        / "MainActivity.kt"
+    ).read_text(encoding="utf-8")
+
+    assert "omni_bg_obsidian" in colors_xml
+    assert "@color/omni_accent_sky" in themes_xml
+    assert "R.color.omni_surface_glass" in main_kt
+    assert "ACCESSIBILITY_LIVE_REGION_POLITE" in main_kt
+    assert "ANIMATOR_DURATION_SCALE" in main_kt
+

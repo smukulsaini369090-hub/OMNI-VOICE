@@ -1,8 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.OmniVoice" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#38BDF8</item>
-        <item name="colorOnPrimary">#0D0F12</item>
-        <item name="android:colorBackground">#0D0F12</item>
+        <item name="colorPrimary">@color/omni_accent_sky</item>
+        <item name="colorOnPrimary">@color/omni_bg_obsidian</item>
+        <item name="colorSecondary">@color/omni_accent_indigo</item>
+        <item name="colorOnSecondary">@color/omni_bg_obsidian</item>
+        <item name="colorSurface">@color/omni_surface_glass</item>
+        <item name="colorOnSurface">@color/omni_text_primary</item>
+        <item name="colorSurfaceVariant">@color/omni_surface_raised</item>
+        <item name="colorOnSurfaceVariant">@color/omni_text_secondary</item>
+        <item name="colorError">@color/omni_err</item>
+        <item name="colorOnError">@color/omni_bg_obsidian</item>
+        <item name="android:colorBackground">@color/omni_bg_obsidian</item>
+        <item name="android:textColorPrimary">@color/omni_text_primary</item>
+        <item name="android:textColorSecondary">@color/omni_text_secondary</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 </resources>
