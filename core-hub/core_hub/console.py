@@ -220,7 +220,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       }
     }
     @media (pointer: coarse), (max-width: 900px) {
-      .nav-item, .btn, .btn-sm, .select, .input, a.btn {
+      .nav-item, .btn, .btn-sm, .select, .input, a.btn, .tab-btn {
         min-height: 44px;
         height: auto;
       }
@@ -521,6 +521,60 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     }
     .mem-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 220px; }
     .mem-val { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
+    .tabs-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tab-btn:hover { background: var(--surface-raised); color: var(--text-primary); }
+    .tab-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .tab-btn.active {
+      background: var(--btn-bg);
+      color: var(--btn-text);
+      border-color: transparent;
+    }
+    .tab-panel { display: none; flex-direction: column; gap: 12px; }
+    .tab-panel.active { display: flex; }
+    .settings-feedback {
+      display: none;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-secondary);
+      overflow-wrap: anywhere;
+    }
+    .settings-feedback.visible { display: block; }
+    .settings-feedback.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--ok); background: #0f241c; }
+    .settings-feedback.err { border-color: rgba(248, 113, 113, 0.45); color: var(--err); background: #261214; }
+    .chip-cloud {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      max-height: 132px;
+      overflow-y: auto;
+      padding: 8px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
     .modal-backdrop {
       display: none;
       position: fixed;
@@ -602,6 +656,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <path d="M4 6h16M4 12h10M4 18h14"/>
             </svg>
             API Reference
+          </a>
+          <a class="nav-item" href="#settings-panel">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3"/>
+            </svg>
+            Settings &amp; Policies
           </a>
         </nav>
       </div>
@@ -845,6 +907,120 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="mem-list" id="memory-list">
           <div class="panel-sub">Loading saved memories...</div>
+        </div>
+      </section>
+
+      <section class="panel" id="settings-panel" aria-label="Self-service Settings and Security Policies">
+        <div class="panel-head">
+          <span class="panel-title">Settings &amp; Policies</span>
+          <div class="actions">
+            <span class="badge ok mono" id="settings-status-badge">SQLite Hot-Reload Active</span>
+            <button class="btn btn-sm" id="settings-reload-btn" type="button">Reload Settings</button>
+          </div>
+        </div>
+        <div class="settings-feedback" id="settings-feedback" role="status" aria-live="polite"></div>
+
+        <div class="tabs-bar" role="tablist" aria-label="Settings sections">
+          <button class="tab-btn active" id="tab-weather" type="button" role="tab"
+                  aria-selected="true" aria-controls="panel-weather" data-tab="weather">
+            Weather Location
+          </button>
+          <button class="tab-btn" id="tab-rss" type="button" role="tab"
+                  aria-selected="false" aria-controls="panel-rss" data-tab="rss">
+            Custom RSS Feeds
+          </button>
+          <button class="tab-btn" id="tab-allowlist" type="button" role="tab"
+                  aria-selected="false" aria-controls="panel-allowlist" data-tab="allowlist">
+            Tier-1 App Allowlist
+          </button>
+          <button class="tab-btn" id="tab-privacy" type="button" role="tab"
+                  aria-selected="false" aria-controls="panel-privacy" data-tab="privacy">
+            Privacy Blocklist
+          </button>
+        </div>
+
+        <div class="tab-panel active" id="panel-weather" role="tabpanel" aria-labelledby="tab-weather">
+          <div class="form-row">
+            <label class="field-label" for="weather-city-input">City</label>
+            <input class="input" id="weather-city-input" type="text"
+                   placeholder="City (e.g. Delhi, India)" autocomplete="off" style="flex: 2 1 180px;">
+            <button class="btn" id="weather-geocode-btn" type="button">Find City</button>
+          </div>
+          <div class="mem-list" id="weather-geocode-results" style="display: none; max-height: 140px;"></div>
+          <div class="form-row">
+            <span class="field-pair">
+              <label class="field-label" for="weather-lat-input">Lat</label>
+              <input class="input" id="weather-lat-input" type="number" step="0.0001"
+                     min="-90" max="90" style="width: 115px; flex: 0 1 120px;">
+            </span>
+            <span class="field-pair">
+              <label class="field-label" for="weather-lon-input">Lon</label>
+              <input class="input" id="weather-lon-input" type="number" step="0.0001"
+                     min="-180" max="180" style="width: 115px; flex: 0 1 120px;">
+            </span>
+            <span class="field-pair">
+              <label class="field-label" for="weather-units-select">Units</label>
+              <select class="select" id="weather-units-select">
+                <option value="celsius">Celsius (C)</option>
+                <option value="fahrenheit">Fahrenheit (F)</option>
+              </select>
+            </span>
+            <button class="btn btn-primary" id="weather-save-btn" type="button">Save Weather</button>
+            <button class="btn btn-sm" id="weather-reset-btn" type="button">Reset Default</button>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="panel-rss" role="tabpanel" aria-labelledby="tab-rss">
+          <div class="form-row">
+            <input class="input" id="rss-name-input" type="text" aria-label="Feed Name"
+                   placeholder="Feed name (e.g. Hacker News)" autocomplete="off" style="flex: 1 1 140px;">
+            <input class="input" id="rss-url-input" type="url" aria-label="HTTPS Feed URL"
+                   placeholder="https://example.com/rss.xml (HTTPS only)" autocomplete="off" style="flex: 2 1 220px;">
+            <select class="select" id="rss-category-select" aria-label="Feed category">
+              <option value="tech">tech</option>
+              <option value="world">world</option>
+              <option value="science">science</option>
+              <option value="business">business</option>
+              <option value="sports">sports</option>
+              <option value="entertainment">entertainment</option>
+            </select>
+            <button class="btn btn-primary" id="rss-add-btn" type="button">Add Feed</button>
+            <button class="btn btn-sm" id="rss-reset-btn" type="button">Reset Defaults</button>
+          </div>
+          <div class="panel-sub" id="rss-mode-note">Loading RSS configuration...</div>
+          <div class="mem-list" id="rss-feed-list"></div>
+        </div>
+
+        <div class="tab-panel" id="panel-allowlist" role="tabpanel" aria-labelledby="tab-allowlist">
+          <div class="form-row">
+            <input class="input" id="allowlist-app-input" type="text" aria-label="Safe App Name"
+                   placeholder="App stem (e.g. krita, obsidian, slack)" autocomplete="off" style="flex: 2 1 200px;">
+            <button class="btn btn-primary" id="allowlist-add-btn" type="button">Add Safe App</button>
+            <button class="btn btn-sm" id="allowlist-reset-btn" type="button">Reset Custom</button>
+          </div>
+          <div class="notice-warn" id="allowlist-security-note">
+            Immutable Tier-3 shells &amp; system tools (cmd, powershell, pwsh, regedit, bcdedit, sudo, runas, etc.) remain permanently locked and cannot be added here.
+          </div>
+          <div class="mem-list" id="allowlist-custom-list"></div>
+          <div class="panel-sub">Built-in safe defaults &amp; permanently locked Tier-3 blocks:</div>
+          <div class="chip-cloud" id="allowlist-locked-chips"></div>
+        </div>
+
+        <div class="tab-panel" id="panel-privacy" role="tabpanel" aria-labelledby="tab-privacy">
+          <div class="form-row">
+            <select class="select" id="privacy-kind-select" aria-label="Privacy rule kind">
+              <option value="title">Window Title</option>
+              <option value="process">Process Name</option>
+              <option value="domain">Website Domain</option>
+            </select>
+            <input class="input" id="privacy-pattern-input" type="text" aria-label="Privacy block pattern"
+                   placeholder="Keyword, process, or domain (min 3 chars, no *)" autocomplete="off" style="flex: 2 1 200px;">
+            <button class="btn btn-primary" id="privacy-add-btn" type="button">Add Privacy Rule</button>
+            <button class="btn btn-sm" id="privacy-reset-btn" type="button">Reset Custom</button>
+          </div>
+          <div class="mem-list" id="privacy-custom-list"></div>
+          <div class="panel-sub">Locked core privacy protections (always enforced fail-closed):</div>
+          <div class="chip-cloud" id="privacy-locked-list"></div>
         </div>
       </section>
     </main>
@@ -1770,6 +1946,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             sendUiCmd({ type: "list_memories" });
           } else if (msg.type === "pairing_bundle") {
             renderPairingBundle(msg);
+          } else if (msg.type === "settings_updated") {
+            loadOperatorSettings();
           }
         };
       }
@@ -2123,7 +2301,462 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       });
 
+      function setSettingsFeedback(msg, kind) {
+        const box = document.getElementById("settings-feedback");
+        if (!box) return;
+        if (!msg) {
+          box.className = "settings-feedback";
+          box.textContent = "";
+          box.setAttribute("role", "status");
+          return;
+        }
+        box.className = "settings-feedback visible " + (kind === "err" ? "err" : "ok");
+        box.setAttribute("role", kind === "err" ? "alert" : "status");
+        box.textContent = String(msg);
+      }
+
+      async function settingsFetch(url, options) {
+        const opts = Object.assign({ method: "GET" }, options || {});
+        const hdrs = Object.assign({}, opts.headers || {});
+        const tokenEl = document.getElementById("bearer-input");
+        const token = tokenEl ? tokenEl.value.trim() : "";
+        if (token) hdrs["Authorization"] = "Bearer " + token;
+        if (opts.body !== undefined) {
+          hdrs["Content-Type"] = "application/json";
+        }
+        opts.headers = hdrs;
+        const resp = await fetch(url, opts);
+        let data = {};
+        try {
+          data = await resp.json();
+        } catch (_) {}
+        if (!resp.ok) {
+          const detail = data && data.detail ? String(data.detail) : ("HTTP " + resp.status);
+          throw new Error(detail);
+        }
+        return data;
+      }
+
+      function renderOperatorSettings(data) {
+        if (!data || typeof data !== "object") return;
+        const w = data.weather || {};
+        const cityEl = document.getElementById("weather-city-input");
+        const latEl = document.getElementById("weather-lat-input");
+        const lonEl = document.getElementById("weather-lon-input");
+        const unitEl = document.getElementById("weather-units-select");
+        if (cityEl && document.activeElement !== cityEl) cityEl.value = String(w.city || "");
+        if (latEl && document.activeElement !== latEl && w.latitude !== undefined) {
+          latEl.value = String(w.latitude);
+        }
+        if (lonEl && document.activeElement !== lonEl && w.longitude !== undefined) {
+          lonEl.value = String(w.longitude);
+        }
+        if (unitEl && document.activeElement !== unitEl) {
+          unitEl.value = w.units === "fahrenheit" ? "fahrenheit" : "celsius";
+        }
+
+        const rssObj = data.rss || {};
+        const rssModeNote = document.getElementById("rss-mode-note");
+        const rssList = document.getElementById("rss-feed-list");
+        const customFeeds = Array.isArray(rssObj.customFeeds) ? rssObj.customFeeds : [];
+        const defaultFeeds = Array.isArray(rssObj.defaultFeeds) ? rssObj.defaultFeeds : [];
+        if (rssModeNote) {
+          rssModeNote.textContent = rssObj.usingDefaults
+            ? "Active Mode: Built-in Default Feeds (" + defaultFeeds.length + " verified HTTPS feeds). Add a custom HTTPS feed below to customize."
+            : "Active Mode: " + customFeeds.length + " Custom HTTPS Feed(s) active.";
+        }
+        if (rssList) {
+          rssList.replaceChildren();
+          const activeList = customFeeds.length > 0 ? customFeeds : defaultFeeds;
+          const isCustom = customFeeds.length > 0;
+          for (const feed of activeList) {
+            const row = document.createElement("div");
+            row.className = "mem-row";
+            const info = document.createElement("div");
+            info.className = "mem-info";
+            const meta = document.createElement("div");
+            meta.className = "feed-meta";
+            const nBadge = document.createElement("span");
+            nBadge.className = "badge ok";
+            nBadge.textContent = String(feed.name || feed.id || "feed");
+            const cBadge = document.createElement("span");
+            cBadge.className = "badge";
+            cBadge.textContent = String(feed.category || "world");
+            meta.appendChild(nBadge);
+            meta.appendChild(cBadge);
+            if (!isCustom) {
+              const dBadge = document.createElement("span");
+              dBadge.className = "badge";
+              dBadge.textContent = "Built-in Default";
+              meta.appendChild(dBadge);
+            } else if (!feed.enabled) {
+              const disBadge = document.createElement("span");
+              disBadge.className = "badge warn";
+              disBadge.textContent = "Paused";
+              meta.appendChild(disBadge);
+            }
+            const urlEl = document.createElement("div");
+            urlEl.className = "mem-val mono";
+            urlEl.textContent = String(feed.url || "");
+            info.appendChild(meta);
+            info.appendChild(urlEl);
+            row.appendChild(info);
+            if (isCustom) {
+              const acts = document.createElement("div");
+              acts.className = "actions";
+              const togBtn = document.createElement("button");
+              togBtn.className = "btn btn-sm";
+              togBtn.type = "button";
+              togBtn.textContent = feed.enabled ? "Pause" : "Resume";
+              togBtn.addEventListener("click", async () => {
+                try {
+                  const res = await settingsFetch(
+                    "/api/settings/rss/" + encodeURIComponent(String(feed.id)) + "/toggle",
+                    { method: "POST" }
+                  );
+                  renderOperatorSettings(res);
+                  setSettingsFeedback("Updated feed state cleanly.", "ok");
+                } catch (err) {
+                  setSettingsFeedback(err.message || String(err), "err");
+                }
+              });
+              const delBtn = document.createElement("button");
+              delBtn.className = "btn btn-danger btn-sm";
+              delBtn.type = "button";
+              delBtn.textContent = "Delete";
+              delBtn.addEventListener("click", async () => {
+                try {
+                  const res = await settingsFetch(
+                    "/api/settings/rss/" + encodeURIComponent(String(feed.id)),
+                    { method: "DELETE" }
+                  );
+                  renderOperatorSettings(res);
+                  setSettingsFeedback("Removed custom RSS feed.", "ok");
+                } catch (err) {
+                  setSettingsFeedback(err.message || String(err), "err");
+                }
+              });
+              acts.appendChild(togBtn);
+              acts.appendChild(delBtn);
+              row.appendChild(acts);
+            }
+            rssList.appendChild(row);
+          }
+        }
+
+        const allowCustom = document.getElementById("allowlist-custom-list");
+        const allowLocked = document.getElementById("allowlist-locked-chips");
+        const lockedDefaults = data.lockedDefaults || {};
+        const customApps = (data.allowlist && Array.isArray(data.allowlist.customApps))
+          ? data.allowlist.customApps
+          : [];
+        if (allowCustom) {
+          allowCustom.replaceChildren();
+          if (customApps.length === 0) {
+            const emptyEl = document.createElement("div");
+            emptyEl.className = "panel-sub";
+            emptyEl.textContent = "No custom Tier-1 apps added yet.";
+            allowCustom.appendChild(emptyEl);
+          } else {
+            for (const appName of customApps) {
+              const row = document.createElement("div");
+              row.className = "mem-row";
+              const info = document.createElement("div");
+              info.className = "mem-info";
+              const b = document.createElement("span");
+              b.className = "badge ok";
+              b.textContent = String(appName);
+              info.appendChild(b);
+              const delBtn = document.createElement("button");
+              delBtn.className = "btn btn-danger btn-sm";
+              delBtn.type = "button";
+              delBtn.textContent = "Remove";
+              delBtn.addEventListener("click", async () => {
+                try {
+                  const res = await settingsFetch(
+                    "/api/settings/allowlist/" + encodeURIComponent(String(appName)),
+                    { method: "DELETE" }
+                  );
+                  renderOperatorSettings(res);
+                  setSettingsFeedback("Removed custom allowlist app '" + appName + "'.", "ok");
+                } catch (err) {
+                  setSettingsFeedback(err.message || String(err), "err");
+                }
+              });
+              row.appendChild(info);
+              row.appendChild(delBtn);
+              allowCustom.appendChild(row);
+            }
+          }
+        }
+        if (allowLocked) {
+          allowLocked.replaceChildren();
+          const builtIn = Array.isArray(lockedDefaults.builtInTier1Apps)
+            ? lockedDefaults.builtInTier1Apps
+            : [];
+          const blocked = Array.isArray(lockedDefaults.immutableTier3Blocked)
+            ? lockedDefaults.immutableTier3Blocked
+            : [];
+          for (const stem of builtIn.slice(0, 24)) {
+            const chip = document.createElement("span");
+            chip.className = "badge";
+            chip.textContent = "Locked T1: " + String(stem);
+            allowLocked.appendChild(chip);
+          }
+          for (const bad of blocked) {
+            const chip = document.createElement("span");
+            chip.className = "badge err";
+            chip.textContent = "Blocked T3: " + String(bad);
+            allowLocked.appendChild(chip);
+          }
+        }
+
+        const privCustom = document.getElementById("privacy-custom-list");
+        const privLocked = document.getElementById("privacy-locked-list");
+        const customRules = (data.privacy && Array.isArray(data.privacy.customRules))
+          ? data.privacy.customRules
+          : [];
+        if (privCustom) {
+          privCustom.replaceChildren();
+          if (customRules.length === 0) {
+            const emptyEl = document.createElement("div");
+            emptyEl.className = "panel-sub";
+            emptyEl.textContent = "No custom additive privacy rules configured yet.";
+            privCustom.appendChild(emptyEl);
+          } else {
+            for (const rule of customRules) {
+              const row = document.createElement("div");
+              row.className = "mem-row";
+              const info = document.createElement("div");
+              info.className = "mem-info";
+              const meta = document.createElement("div");
+              meta.className = "feed-meta";
+              const kBadge = document.createElement("span");
+              kBadge.className = "badge warn";
+              kBadge.textContent = String(rule.kind || "title");
+              const pVal = document.createElement("span");
+              pVal.className = "mem-val mono";
+              pVal.textContent = String(rule.pattern || "");
+              meta.appendChild(kBadge);
+              info.appendChild(meta);
+              info.appendChild(pVal);
+              const delBtn = document.createElement("button");
+              delBtn.className = "btn btn-danger btn-sm";
+              delBtn.type = "button";
+              delBtn.textContent = "Delete";
+              delBtn.addEventListener("click", async () => {
+                try {
+                  const res = await settingsFetch(
+                    "/api/settings/privacy/" + encodeURIComponent(String(rule.id)),
+                    { method: "DELETE" }
+                  );
+                  renderOperatorSettings(res);
+                  setSettingsFeedback("Removed custom privacy rule.", "ok");
+                } catch (err) {
+                  setSettingsFeedback(err.message || String(err), "err");
+                }
+              });
+              row.appendChild(info);
+              row.appendChild(delBtn);
+              privCustom.appendChild(row);
+            }
+          }
+        }
+        if (privLocked) {
+          privLocked.replaceChildren();
+          const defs = Array.isArray(lockedDefaults.lockedPrivacyDefaults)
+            ? lockedDefaults.lockedPrivacyDefaults
+            : [];
+          for (const label of defs) {
+            const chip = document.createElement("span");
+            chip.className = "badge err";
+            chip.textContent = "Locked Core: " + String(label);
+            privLocked.appendChild(chip);
+          }
+        }
+      }
+
+      async function loadOperatorSettings() {
+        try {
+          const data = await settingsFetch("/api/settings");
+          renderOperatorSettings(data);
+        } catch (err) {
+          setSettingsFeedback("Unable to load settings: " + (err.message || String(err)), "err");
+        }
+      }
+
+      const settingsTabs = Array.from(document.querySelectorAll('#settings-panel [role="tab"]'));
+      const settingsPanels = Array.from(document.querySelectorAll('#settings-panel [role="tabpanel"]'));
+      function activateSettingsTab(tabName) {
+        for (const btn of settingsTabs) {
+          const active = btn.dataset.tab === tabName;
+          btn.classList.toggle("active", active);
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        }
+        for (const pan of settingsPanels) {
+          const active = pan.id === "panel-" + tabName;
+          pan.classList.toggle("active", active);
+        }
+      }
+      settingsTabs.forEach((btn, idx) => {
+        btn.addEventListener("click", () => activateSettingsTab(btn.dataset.tab || "weather"));
+        btn.addEventListener("keydown", (e) => {
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+          e.preventDefault();
+          const nextIdx = e.key === "ArrowRight"
+            ? (idx + 1) % settingsTabs.length
+            : (idx - 1 + settingsTabs.length) % settingsTabs.length;
+          settingsTabs[nextIdx].focus();
+          activateSettingsTab(settingsTabs[nextIdx].dataset.tab || "weather");
+        });
+      });
+
+      document.getElementById("settings-reload-btn").addEventListener("click", () => {
+        setSettingsFeedback("", "ok");
+        loadOperatorSettings();
+      });
+
+      document.getElementById("weather-geocode-btn").addEventListener("click", async () => {
+        const query = document.getElementById("weather-city-input").value.trim();
+        const box = document.getElementById("weather-geocode-results");
+        if (query.length < 2) {
+          setSettingsFeedback("Enter at least 2 characters to search city coordinates.", "err");
+          return;
+        }
+        try {
+          const res = await settingsFetch("/api/settings/weather/geocode?q=" + encodeURIComponent(query));
+          if (!box) return;
+          box.replaceChildren();
+          const matches = Array.isArray(res.results) ? res.results : [];
+          if (matches.length === 0) {
+            box.style.display = "none";
+            setSettingsFeedback(
+              res.error || "No city matches found; enter latitude/longitude manually.",
+              res.offlineFallback ? "err" : "ok"
+            );
+            return;
+          }
+          box.style.display = "flex";
+          for (const m of matches) {
+            const row = document.createElement("div");
+            row.className = "mem-row";
+            const labelEl = document.createElement("span");
+            labelEl.className = "mem-val";
+            const regionParts = [m.name, m.admin1, m.country].filter(Boolean);
+            labelEl.textContent = regionParts.join(", ") + " (" + m.latitude + ", " + m.longitude + ")";
+            const pickBtn = document.createElement("button");
+            pickBtn.className = "btn btn-sm";
+            pickBtn.type = "button";
+            pickBtn.textContent = "Use";
+            pickBtn.addEventListener("click", () => {
+              document.getElementById("weather-city-input").value = [m.name, m.country].filter(Boolean).join(", ");
+              document.getElementById("weather-lat-input").value = String(m.latitude);
+              document.getElementById("weather-lon-input").value = String(m.longitude);
+              box.style.display = "none";
+              setSettingsFeedback("Populated coordinates for " + m.name + ". Click Save Weather to apply.", "ok");
+            });
+            row.appendChild(labelEl);
+            row.appendChild(pickBtn);
+            box.appendChild(row);
+          }
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        }
+      });
+
+      document.getElementById("weather-save-btn").addEventListener("click", async () => {
+        const city = document.getElementById("weather-city-input").value.trim();
+        const lat = Number(document.getElementById("weather-lat-input").value);
+        const lon = Number(document.getElementById("weather-lon-input").value);
+        const units = document.getElementById("weather-units-select").value || "celsius";
+        try {
+          const data = await settingsFetch("/api/settings/weather", {
+            method: "PUT",
+            body: JSON.stringify({ city: city, latitude: lat, longitude: lon, units: units })
+          });
+          renderOperatorSettings(data);
+          setSettingsFeedback("Saved & hot-reloaded weather for " + city + ".", "ok");
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        }
+      });
+
+      async function resetSettingsSection(section, label) {
+        try {
+          const data = await settingsFetch("/api/settings/reset", {
+            method: "POST",
+            body: JSON.stringify({ section: section })
+          });
+          renderOperatorSettings(data);
+          setSettingsFeedback("Reset " + label + " to clean defaults.", "ok");
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        }
+      }
+      document.getElementById("weather-reset-btn").addEventListener("click", () => resetSettingsSection("weather", "weather location"));
+      document.getElementById("rss-reset-btn").addEventListener("click", () => resetSettingsSection("rss", "RSS feeds"));
+      document.getElementById("allowlist-reset-btn").addEventListener("click", () => resetSettingsSection("allowlist", "custom allowlist"));
+      document.getElementById("privacy-reset-btn").addEventListener("click", () => resetSettingsSection("privacy", "custom privacy rules"));
+
+      document.getElementById("rss-add-btn").addEventListener("click", async () => {
+        const nameEl = document.getElementById("rss-name-input");
+        const urlEl = document.getElementById("rss-url-input");
+        const catEl = document.getElementById("rss-category-select");
+        try {
+          const data = await settingsFetch("/api/settings/rss", {
+            method: "POST",
+            body: JSON.stringify({
+              name: nameEl.value.trim(),
+              url: urlEl.value.trim(),
+              category: catEl.value || "world",
+              enabled: true
+            })
+          });
+          nameEl.value = "";
+          urlEl.value = "";
+          renderOperatorSettings(data);
+          setSettingsFeedback("Added & hot-reloaded custom HTTPS RSS feed.", "ok");
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        }
+      });
+
+      document.getElementById("allowlist-add-btn").addEventListener("click", async () => {
+        const appEl = document.getElementById("allowlist-app-input");
+        try {
+          const data = await settingsFetch("/api/settings/allowlist", {
+            method: "POST",
+            body: JSON.stringify({ appName: appEl.value.trim() })
+          });
+          appEl.value = "";
+          renderOperatorSettings(data);
+          setSettingsFeedback("Added safe app to Tier-1 allowlist.", "ok");
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        }
+      });
+
+      document.getElementById("privacy-add-btn").addEventListener("click", async () => {
+        const kindEl = document.getElementById("privacy-kind-select");
+        const patEl = document.getElementById("privacy-pattern-input");
+        try {
+          const data = await settingsFetch("/api/settings/privacy", {
+            method: "POST",
+            body: JSON.stringify({
+              kind: kindEl.value || "title",
+              pattern: patEl.value.trim()
+            })
+          });
+          patEl.value = "";
+          renderOperatorSettings(data);
+          setSettingsFeedback("Added additive fail-closed privacy rule.", "ok");
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        }
+      });
+
       refreshHealth();
+      loadOperatorSettings();
       connectUiSocket();
     })();
   </script>

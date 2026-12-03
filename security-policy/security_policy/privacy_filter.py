@@ -5,12 +5,69 @@ from __future__ import annotations
 import functools
 import os
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 from shared_contracts.security_types import PrivacyDecision
 
 from security_policy.sanitizer import redact_secrets
 
 _MASKED_UI_VALUE = "[REDACTED_PASSWORD]"
+
+PrivacyRuleKind = Literal["process", "title", "domain"]
+
+LOCKED_PRIVACY_DEFAULT_LABELS: tuple[str, ...] = (
+    "Password Managers (1Password, Bitwarden, KeePass, LastPass, Dashlane, etc.)",
+    "Private / Incognito Browsers (InPrivate, Incognito, Private Browsing, Tor)",
+    "Banking, UPI & Crypto Portals (NetBanking, Chase, HDFC, SBI, PayPal, wallets)",
+    "OS Credentials, UAC & Password Inputs (Windows Security, Keychain, [REDACTED_PASSWORD])",
+)
+
+_WILDCARD_ONLY_RE = re.compile(r"^[*+?.\[\]()|\\^$\s_-]+$")
+_VALID_PRIVACY_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CustomPrivacyRule:
+    """Validated user-configured additive privacy rule."""
+
+    pattern: str
+    kind: PrivacyRuleKind = "title"
+    rule_id: str = ""
+
+
+def validate_custom_privacy_rule(
+    pattern: str,
+    kind: PrivacyRuleKind = "title",
+) -> tuple[str, PrivacyRuleKind]:
+    """Validate an additive custom privacy pattern, rejecting overly broad wildcards."""
+    if not isinstance(pattern, str):
+        raise ValueError("Privacy pattern must be a string")
+    if kind not in {"process", "title", "domain"}:
+        raise ValueError(f"Unsupported privacy rule kind: {kind!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in pattern):
+        raise ValueError("Privacy pattern must not contain control characters or newlines")
+    cleaned = " ".join(pattern.strip().split())
+    if kind == "domain":
+        lowered = cleaned.lower()
+        for scheme_prefix in ("https://", "http://"):
+            if lowered.startswith(scheme_prefix):
+                lowered = lowered[len(scheme_prefix) :]
+                break
+        cleaned = lowered.split("/", 1)[0].split("?", 1)[0].strip().rstrip(".")
+        if len(cleaned) < 3 or len(cleaned) > 120 or not _VALID_PRIVACY_DOMAIN_RE.match(cleaned):
+            raise ValueError(
+                "Domain privacy rule must be a valid domain host (e.g. 'bank.example.com')"
+            )
+        return cleaned, kind
+    if len(cleaned) < 3 or len(cleaned) > 120:
+        raise ValueError("Privacy pattern must be between 3 and 120 characters")
+    if "*" in cleaned or _WILDCARD_ONLY_RE.match(cleaned):
+        raise ValueError("Overly broad wildcard privacy patterns (such as '*') are forbidden")
+    return cleaned, kind
 
 _CATEGORY_PROCESS_BLOCKLIST: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -163,6 +220,39 @@ class PrivacyFilter:
         self._extra_title_regex_raw = extra_blocked_title_regex
         self._cached_env_regex_src: str | None = None
         self._cached_env_regex: re.Pattern[str] | None = None
+        self._custom_rules: tuple[CustomPrivacyRule, ...] = ()
+
+    @staticmethod
+    def get_locked_privacy_defaults() -> tuple[str, ...]:
+        """Return human-readable summary of immutable built-in privacy protections."""
+        return LOCKED_PRIVACY_DEFAULT_LABELS
+
+    def get_custom_privacy_rules(self) -> tuple[CustomPrivacyRule, ...]:
+        """Return currently active additive custom privacy rules."""
+        return self._custom_rules
+
+    def set_custom_privacy_rules(
+        self,
+        rules: Sequence[CustomPrivacyRule | tuple[str, PrivacyRuleKind]],
+    ) -> tuple[CustomPrivacyRule, ...]:
+        """Replace additive user privacy rules atomically without weakening built-in rules."""
+        validated: list[CustomPrivacyRule] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in rules:
+            if isinstance(entry, CustomPrivacyRule):
+                pat, kind = validate_custom_privacy_rule(entry.pattern, entry.kind)
+                rid = entry.rule_id
+            else:
+                pat, kind = validate_custom_privacy_rule(entry[0], entry[1])
+                rid = ""
+            dedup_key = (kind, pat.lower())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            validated.append(CustomPrivacyRule(pattern=pat, kind=kind, rule_id=rid))
+        result = tuple(validated)
+        self._custom_rules = result
+        return result
 
     def _custom_process_identifiers(self) -> tuple[str, ...]:
         env_raw = os.environ.get("OMNI_PRIVACY_BLOCKED_PROCESSES", "")
@@ -237,6 +327,28 @@ class PrivacyFilter:
                         reason="Blocked window title matching custom privacy pattern",
                         matched_rule="blocked_title:custom",
                     )
+
+        proc_base_norm: str | None = None
+        proc_stem_norm: str | None = None
+        if process_name and process_name.strip():
+            proc_base_norm, proc_stem_norm = _normalize_process_tokens(process_name)
+        title_lower = window_title.lower() if (window_title and window_title.strip()) else ""
+
+        for rule in self._custom_rules:
+            pat_lower = rule.pattern.lower()
+            if rule.kind == "process" and proc_base_norm is not None and proc_stem_norm is not None:
+                if _process_matches(proc_base_norm, proc_stem_norm, rule.pattern):
+                    return PrivacyDecision(
+                        allowed=False,
+                        reason=f"Blocked user privacy process '{process_name}'",
+                        matched_rule=f"blocked_user_process:{rule.pattern}",
+                    )
+            elif rule.kind in {"title", "domain"} and title_lower and pat_lower in title_lower:
+                return PrivacyDecision(
+                    allowed=False,
+                    reason=f"Blocked window matching user privacy {rule.kind} rule",
+                    matched_rule=f"blocked_user_{rule.kind}:{rule.pattern}",
+                )
 
         return PrivacyDecision(
             allowed=True,

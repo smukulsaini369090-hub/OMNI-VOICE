@@ -1530,6 +1530,13 @@ class WindowsUiaController:
         self._browser_tab_actor = browser_tab_actor or _default_browser_tab_actor
         self._ocr_click_fallback = ocr_click_fallback
         self._node_cache: dict[str, tuple[UiNodeSnapshot, tuple[int, ...]]] = {}
+        self._custom_allowlist_stems: frozenset[str] = frozenset()
+
+    def set_custom_allowlist(self, app_stems: list[str] | tuple[str, ...]) -> None:
+        """Update spoke-level custom Tier-1 app stems synced from Hub settings."""
+        self._custom_allowlist_stems = frozenset(
+            _normalize_stem(s) for s in app_stems if str(s).strip()
+        )
 
     def set_ocr_click_fallback(self, callback: OcrClickFallback | None) -> None:
         """Attach an optional Screen OCR click fallback for unresolved label queries."""
@@ -1808,6 +1815,8 @@ class WindowsUiaController:
             installed_app_finder=self._installed_app_finder,
             browser_finder=self._browser_finder,
         )
+        if not is_allowlisted and stem in self._custom_allowlist_stems:
+            is_allowlisted = True
         if not is_allowlisted and not brave_fallback_url and not params.confirmation_nonce:
             raise WindowsToolError(
                 ToolErrorCode.POLICY_TIER_2_REQUIRED,

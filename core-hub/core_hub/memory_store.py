@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
+from typing import Any, Literal
 
 import aiosqlite
-from security_policy.sanitizer import quarantine_untrusted_text
+from security_policy.engine import validate_custom_tier1_app_name
+from security_policy.privacy_filter import PrivacyRuleKind, validate_custom_privacy_rule
+from security_policy.sanitizer import quarantine_untrusted_text, sanitize_plain_text
+from shared_contracts.tool_schemas import NewsCategory
+from workers.news_briefing import WeatherUnit, validate_custom_rss_feed_url
 
 
 def _utc_iso_now() -> str:
@@ -60,6 +67,51 @@ class UserMemoryRecord:
     category: str
     value_text: str
     updated_utc: str
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherSettingsRecord:
+    """Persisted custom Open-Meteo weather location & unit preferences."""
+
+    city: str
+    latitude: float
+    longitude: float
+    units: WeatherUnit = "celsius"
+    updated_utc: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CustomRssFeedRecord:
+    """Persisted user-configured HTTPS RSS/Atom feed subscription."""
+
+    id: str
+    name: str
+    url: str
+    category: str = "world"
+    enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class CustomPrivacyRuleRecord:
+    """Persisted additive user privacy rule."""
+
+    id: str
+    pattern: str
+    kind: PrivacyRuleKind = "title"
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorSettingsSnapshot:
+    """Unified snapshot of all Operator Console persisted self-service settings."""
+
+    weather: WeatherSettingsRecord | None
+    rss_feeds: list[CustomRssFeedRecord]
+    custom_tier1_apps: list[str]
+    custom_privacy_rules: list[CustomPrivacyRuleRecord]
+    updated_utc: str
+
+
+SettingsResetSection = Literal["weather", "rss", "allowlist", "privacy", "all"]
 
 
 def _sanitize_clean_memory_text(raw: str, *, source: str, max_chars: int = 500) -> str:
@@ -176,6 +228,15 @@ class AsyncSQLiteMemoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_user_memories_category
                 ON user_memories (category, updated_utc DESC);
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operator_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
                 """
             )
             await conn.commit()
@@ -530,6 +591,285 @@ class AsyncSQLiteMemoryStore:
             cursor = await conn.execute("DELETE FROM user_memories;")
             await conn.commit()
             return int(cursor.rowcount)
+
+    async def get_operator_settings(self) -> OperatorSettingsSnapshot:
+        """Load persisted weather, custom RSS, allowlist, and privacy settings."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT setting_key, value_json, updated_utc FROM operator_settings;"
+            ) as cursor:
+                rows = await cursor.fetchall()
+
+        by_key: dict[str, tuple[str, str]] = {
+            str(r["setting_key"]): (str(r["value_json"]), str(r["updated_utc"])) for r in rows
+        }
+        latest_ts = max((ts for _, ts in by_key.values()), default="")
+
+        weather_rec: WeatherSettingsRecord | None = None
+        if "weather" in by_key:
+            raw_json, w_ts = by_key["weather"]
+            try:
+                payload = json.loads(raw_json)
+                if isinstance(payload, dict):
+                    u_val: WeatherUnit = (
+                        "fahrenheit" if payload.get("units") == "fahrenheit" else "celsius"
+                    )
+                    weather_rec = WeatherSettingsRecord(
+                        city=str(payload.get("city") or ""),
+                        latitude=float(payload["latitude"]),
+                        longitude=float(payload["longitude"]),
+                        units=u_val,
+                        updated_utc=w_ts,
+                    )
+            except (KeyError, TypeError, ValueError):
+                weather_rec = None
+
+        rss_list: list[CustomRssFeedRecord] = []
+        if "rss_feeds" in by_key:
+            raw_rss, _ = by_key["rss_feeds"]
+            try:
+                parsed_rss = json.loads(raw_rss)
+                if isinstance(parsed_rss, list):
+                    for item in parsed_rss:
+                        if not isinstance(item, dict):
+                            continue
+                        rss_list.append(
+                            CustomRssFeedRecord(
+                                id=str(item.get("id") or ""),
+                                name=str(item.get("name") or ""),
+                                url=str(item.get("url") or ""),
+                                category=str(item.get("category") or "world"),
+                                enabled=bool(item.get("enabled", True)),
+                            )
+                        )
+            except ValueError:
+                rss_list = []
+
+        allowlist: list[str] = []
+        if "custom_tier1_apps" in by_key:
+            raw_apps, _ = by_key["custom_tier1_apps"]
+            try:
+                parsed_apps = json.loads(raw_apps)
+                if isinstance(parsed_apps, list):
+                    allowlist = [str(a) for a in parsed_apps if isinstance(a, str) and a.strip()]
+            except ValueError:
+                allowlist = []
+
+        privacy_list: list[CustomPrivacyRuleRecord] = []
+        if "custom_privacy_rules" in by_key:
+            raw_priv, _ = by_key["custom_privacy_rules"]
+            try:
+                parsed_priv = json.loads(raw_priv)
+                if isinstance(parsed_priv, list):
+                    for item in parsed_priv:
+                        if not isinstance(item, dict):
+                            continue
+                        kind_raw = str(item.get("kind") or "title")
+                        kind_val: PrivacyRuleKind = (
+                            "process"
+                            if kind_raw == "process"
+                            else ("domain" if kind_raw == "domain" else "title")
+                        )
+                        privacy_list.append(
+                            CustomPrivacyRuleRecord(
+                                id=str(item.get("id") or ""),
+                                pattern=str(item.get("pattern") or ""),
+                                kind=kind_val,
+                            )
+                        )
+            except ValueError:
+                privacy_list = []
+
+        return OperatorSettingsSnapshot(
+            weather=weather_rec,
+            rss_feeds=rss_list,
+            custom_tier1_apps=allowlist,
+            custom_privacy_rules=privacy_list,
+            updated_utc=latest_ts,
+        )
+
+    async def _upsert_setting_json(self, setting_key: str, value: Any) -> str:
+        now_utc = _utc_iso_now()
+        encoded = json.dumps(value, separators=(",", ":"))
+        async with self._lock:
+            conn = self._require_conn()
+            await conn.execute(
+                """
+                INSERT INTO operator_settings (setting_key, value_json, updated_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_utc = excluded.updated_utc;
+                """,
+                (setting_key, encoded, now_utc),
+            )
+            await conn.commit()
+        return now_utc
+
+    async def update_weather_settings(
+        self,
+        *,
+        city: str,
+        latitude: float,
+        longitude: float,
+        units: WeatherUnit = "celsius",
+    ) -> WeatherSettingsRecord:
+        """Validate and persist custom weather city, coordinates, and temperature units."""
+        clean_city = sanitize_plain_text(city, max_chars=80).strip()
+        if not clean_city:
+            raise ValueError("City name must not be empty")
+        if not math.isfinite(latitude) or not (-90.0 <= latitude <= 90.0):
+            raise ValueError("Latitude must be between -90.0 and 90.0")
+        if not math.isfinite(longitude) or not (-180.0 <= longitude <= 180.0):
+            raise ValueError("Longitude must be between -180.0 and 180.0")
+        if units not in {"celsius", "fahrenheit"}:
+            raise ValueError("Units must be 'celsius' or 'fahrenheit'")
+        lat_rounded = round(float(latitude), 4)
+        lon_rounded = round(float(longitude), 4)
+        payload = {
+            "city": clean_city,
+            "latitude": lat_rounded,
+            "longitude": lon_rounded,
+            "units": units,
+        }
+        updated_utc = await self._upsert_setting_json("weather", payload)
+        return WeatherSettingsRecord(
+            city=clean_city,
+            latitude=lat_rounded,
+            longitude=lon_rounded,
+            units=units,
+            updated_utc=updated_utc,
+        )
+
+    async def set_custom_rss_feeds(
+        self,
+        feeds: list[CustomRssFeedRecord],
+    ) -> list[CustomRssFeedRecord]:
+        """Validate (HTTPS + SSRF-proof) and persist user-configured RSS feeds."""
+        if len(feeds) > 20:
+            raise ValueError("Maximum 20 custom RSS feeds supported")
+        cleaned: list[CustomRssFeedRecord] = []
+        seen_ids: set[str] = set()
+        seen_urls: set[str] = set()
+        for item in feeds:
+            valid_url = validate_custom_rss_feed_url(item.url)
+            if valid_url in seen_urls:
+                raise ValueError(f"Duplicate RSS feed URL: {valid_url}")
+            seen_urls.add(valid_url)
+            clean_name = sanitize_plain_text(item.name, max_chars=60).strip()
+            if not clean_name:
+                raise ValueError("RSS feed name must not be empty")
+            cat_lower = item.category.strip().lower()
+            try:
+                cat_enum = NewsCategory(cat_lower)
+            except ValueError:
+                cat_enum = NewsCategory.WORLD
+            if cat_enum == NewsCategory.WEATHER:
+                cat_enum = NewsCategory.WORLD
+            feed_id = (
+                sanitize_plain_text(item.id, max_chars=48).strip()
+                or f"rss_{secrets.token_hex(4)}"
+            )
+            if feed_id in seen_ids:
+                feed_id = f"{feed_id}_{secrets.token_hex(2)}"
+            seen_ids.add(feed_id)
+            cleaned.append(
+                CustomRssFeedRecord(
+                    id=feed_id,
+                    name=clean_name,
+                    url=valid_url,
+                    category=cat_enum.value,
+                    enabled=bool(item.enabled),
+                )
+            )
+        await self._upsert_setting_json("rss_feeds", [asdict(f) for f in cleaned])
+        return cleaned
+
+    async def set_custom_tier1_apps(self, apps: list[str]) -> list[str]:
+        """Validate against Tier-3 hard-blocks and persist user custom Tier-1 apps."""
+        if len(apps) > 100:
+            raise ValueError("Maximum 100 custom allowlisted applications supported")
+        validated: list[str] = []
+        seen: set[str] = set()
+        for app in apps:
+            stem = validate_custom_tier1_app_name(app)
+            if stem not in seen:
+                seen.add(stem)
+                validated.append(stem)
+        await self._upsert_setting_json("custom_tier1_apps", validated)
+        return validated
+
+    async def set_custom_privacy_rules(
+        self,
+        rules: list[CustomPrivacyRuleRecord],
+    ) -> list[CustomPrivacyRuleRecord]:
+        """Validate additive privacy rules and persist them without touching core rules."""
+        if len(rules) > 100:
+            raise ValueError("Maximum 100 custom privacy rules supported")
+        cleaned: list[CustomPrivacyRuleRecord] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        seen_ids: set[str] = set()
+        for rule in rules:
+            pat, kind = validate_custom_privacy_rule(rule.pattern, rule.kind)
+            pair = (kind, pat.lower())
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            rid = (
+                sanitize_plain_text(rule.id, max_chars=48).strip()
+                or f"priv_{secrets.token_hex(4)}"
+            )
+            if rid in seen_ids:
+                rid = f"{rid}_{secrets.token_hex(2)}"
+            seen_ids.add(rid)
+            cleaned.append(CustomPrivacyRuleRecord(id=rid, pattern=pat, kind=kind))
+        await self._upsert_setting_json("custom_privacy_rules", [asdict(r) for r in cleaned])
+        return cleaned
+
+    async def reset_operator_settings(
+        self,
+        section: SettingsResetSection = "all",
+    ) -> OperatorSettingsSnapshot:
+        """Reset one or all persisted operator_settings sections back to clean defaults."""
+        key_section_map: dict[SettingsResetSection, tuple[str, ...]] = {
+            "weather": ("weather",),
+            "rss": ("rss_feeds",),
+            "allowlist": ("custom_tier1_apps",),
+            "privacy": ("custom_privacy_rules",),
+            "all": ("weather", "rss_feeds", "custom_tier1_apps", "custom_privacy_rules"),
+        }
+        if section not in key_section_map:
+            raise ValueError(f"Unknown settings reset section: {section!r}")
+        conn = self._require_conn()
+        async with self._lock:
+            if section == "weather":
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key = ?;",
+                    ("weather",),
+                )
+            elif section == "rss":
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key = ?;",
+                    ("rss_feeds",),
+                )
+            elif section == "allowlist":
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key = ?;",
+                    ("custom_tier1_apps",),
+                )
+            elif section == "privacy":
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key = ?;",
+                    ("custom_privacy_rules",),
+                )
+            else:
+                await conn.execute(
+                    "DELETE FROM operator_settings WHERE setting_key IN (?, ?, ?, ?);",
+                    ("weather", "rss_feeds", "custom_tier1_apps", "custom_privacy_rules"),
+                )
+            await conn.commit()
+        return await self.get_operator_settings()
 
     async def close(self) -> None:
         """Close the SQLite connection cleanly."""

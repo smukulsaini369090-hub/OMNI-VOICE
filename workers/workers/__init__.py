@@ -6,7 +6,11 @@ from workers.news_briefing import (
     DEFAULT_WEATHER_URL,
     FeedConfig,
     NewsBriefingWorker,
+    SpokeSecuritySync,
     SsrfBlockedError,
+    WeatherUnit,
+    build_open_meteo_weather_url,
+    validate_custom_rss_feed_url,
     validate_public_url,
 )
 from workers.notification_triage import (
@@ -24,7 +28,11 @@ __all__ = [
     "NewsBriefingWorker",
     "NotificationTriageWorker",
     "RawNotification",
+    "SpokeSecuritySync",
     "SsrfBlockedError",
     "TriagedNotification",
+    "WeatherUnit",
+    "build_open_meteo_weather_url",
+    "validate_custom_rss_feed_url",
     "validate_public_url",
 ]

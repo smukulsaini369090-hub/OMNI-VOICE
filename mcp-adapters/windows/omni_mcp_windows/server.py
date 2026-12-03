@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -16,6 +17,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, ValidationError
+from security_policy import PrivacyFilter
 from shared_contracts.mcp_types import (
     JsonRpcError,
     JsonRpcRequest,
@@ -55,7 +57,7 @@ from shared_contracts.tool_schemas import (
     UiInspectInput,
     UiSearchInput,
 )
-from workers.news_briefing import NewsBriefingWorker, SsrfBlockedError
+from workers.news_briefing import NewsBriefingWorker, SpokeSecuritySync, SsrfBlockedError
 
 from omni_mcp_windows.browser_control import WindowsBrowserController
 from omni_mcp_windows.control_center import WindowsControlCenterController
@@ -117,16 +119,32 @@ class WindowsMcpServer:
         navigation_controller: WindowsNavigationController | None = None,
         screen_intelligence: WindowsScreenIntelligenceController | None = None,
         control_center_controller: WindowsControlCenterController | None = None,
+        settings_db_path: str | None = None,
     ) -> None:
-        self._uia = uia_controller or WindowsUiaController()
+        resolved_settings_db = settings_db_path or os.environ.get("OMNI_SQLITE_DB_PATH") or None
+        self._shared_privacy_filter = PrivacyFilter()
+        self._security_sync = SpokeSecuritySync(resolved_settings_db)
+        self._uia = uia_controller or WindowsUiaController(
+            privacy_filter=self._shared_privacy_filter
+        )
         self._sys = system_controller or WindowsSystemController()
         self._notifications = notification_observer or WindowsNotificationObserver()
-        self._screen = screen_capture_service or ScreenCaptureService()
-        self._news = news_worker or NewsBriefingWorker()
-        self._browser = browser_controller or WindowsBrowserController()
-        self._dictation = dictation_controller or WindowsDictationController()
-        self._navigation = navigation_controller or WindowsNavigationController()
-        self._screen_intel = screen_intelligence or WindowsScreenIntelligenceController()
+        self._screen = screen_capture_service or ScreenCaptureService(
+            privacy_filter=self._shared_privacy_filter
+        )
+        self._news = news_worker or NewsBriefingWorker(settings_db_path=resolved_settings_db)
+        self._browser = browser_controller or WindowsBrowserController(
+            privacy_filter=self._shared_privacy_filter
+        )
+        self._dictation = dictation_controller or WindowsDictationController(
+            privacy_filter=self._shared_privacy_filter
+        )
+        self._navigation = navigation_controller or WindowsNavigationController(
+            privacy_filter=self._shared_privacy_filter
+        )
+        self._screen_intel = screen_intelligence or WindowsScreenIntelligenceController(
+            privacy_filter=self._shared_privacy_filter
+        )
         self._control_center = control_center_controller or WindowsControlCenterController()
         if uia_controller is None:
             self._uia.set_ocr_click_fallback(self._screen_intel.click_unresolved_label_via_ocr)
@@ -328,6 +346,10 @@ class WindowsMcpServer:
             )
 
         raw_args = dict(arguments or {})
+        await self._security_sync.sync(
+            privacy_filter=self._shared_privacy_filter,
+            on_custom_apps=self._uia.set_custom_allowlist,
+        )
         try:
             parsed_input = spec.input_model.model_validate(raw_args)
         except ValidationError as exc:

@@ -5,6 +5,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 
 <p align="center">
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.4.0-0A7EA4" alt="Version v2.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
@@ -21,12 +22,14 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 
 ## What We Built
 
-- **Native Bidirectional Cloud Speech-to-Speech (`gemini-3.8-live`):** Streams `16 kHz` mono PCM directly over WebSockets via `google-genai` (`client.aio.live.connect`) and renders `24 kHz` PCM responses—avoiding sequential `STT -> LLM -> TTS` serialization in cloud mode. Complex multi-step workflows escalate dynamically to `gemini-3.8-live-extended-thinking` with `ThinkingConfig(thinking_level=HIGH)`, backed by `AdaptiveModelRouter` for key-aware `bidiGenerateContent` fallback.
-- **Zero-Downtime Offline Circuit Breaker:** When `LOCAL_ONLY_MODE=true`, the network drops, or sustained heartbeat RTT exceeds `1500 ms`, `OfflineCircuitBreaker` fails over automatically to a loopback-enforced local stack (**`faster-whisper` INT8** + **`Ollama`** + **`piper-tts` / Windows SAPI**), probing cloud RTT every **20 seconds** for automatic recovery while enforcing the exact same `PolicyEngine` and MCP tool bus.
+- **Native Bidirectional Cloud Speech-to-Speech (`gemini-3.8-live`) & Multimodal Screen Vision:** Streams `16 kHz` mono PCM and privacy-cleared active-window JPEGs (`screen.capture_safe`) over WebSockets via `google-genai` (`client.aio.live.connect`), rendering `24 kHz` PCM responses without sequential `STT -> LLM -> TTS` lag. Complex reasoning escalates to `gemini-3.8-live-extended-thinking` with `ThinkingConfig(thinking_level=HIGH)`, backed by `AdaptiveModelRouter` key-aware `bidiGenerateContent` discovery and multi-key failover.
+- **Zero-Downtime Offline Circuit Breaker & Clean Cloud Recovery:** When `LOCAL_ONLY_MODE=true`, the network drops, or sustained heartbeat RTT exceeds `1500 ms`, `OfflineCircuitBreaker` fails over automatically to a loopback-enforced local stack (**`faster-whisper` INT8** + **`Ollama`** + **`piper-tts` / Windows SAPI**), probing cloud RTT every **20 seconds** (`set_local_only(False)` closes cleanly with `force_recover=True`) while enforcing the exact same `PolicyEngine` and MCP tool bus.
+- **Smart Headphone Hot-Plug Detection & Self-Healing Audio Recovery:** `TopologyMonitor` (`audio_pipeline/device_topology.py`) detects wired/USB headsets and Bluetooth audio endpoints with `1.2 s` debounce, protects Bluetooth A2DP stereo quality without downgrading to low-bitrate HFP, offers a 20-second voice/UI confirmation without hijacking laptop speakers, pins speakers cleanly on decline until unplugged, gates click/pop settling (`400 ms`), and recovers COM WASAPI endpoint changes via stability-gated backoff.
 - **7-state FSM (`< 100 ms` Barge-In Audio Pipeline):** Deterministic `640 B` (`20 ms`) `16 kHz` capture frames pass through AEC/NS/AGC, `openWakeWord` ONNX (`< 2%` idle CPU), and `Silero VAD` ONNX. Playback runs over a lock-free SPSC `RingBufferPCM` (`24 kHz`), flushing in `< 50 ms`, halting audio output in `< 100 ms`, and cancelling in-flight `NON_BLOCKING` tools on `BidiGenerateContentToolCallCancellation`.
-- **Universal MCP (`2025-03-26`) Cross-Platform Spokes:** Same-host desktop spokes run over local `stdio` JSON-RPC 2.0; cross-device spokes (Android companion) connect over **TLS 1.3 Streamable HTTP (`/mcp`)** with `Mcp-Session-Id` + Bearer/mTLS auth and a dedicated binary `/ws/audio` WebSocket. Legacy `/sse` is disabled and returns HTTP `410 Gone`.
-- **Persistent SQLite WAL Memory & 8+ Hour Session Resilience:** `SessionResumptionConfig` handles and `memory.remember` / `memory.recall` preferences persist in SQLite WAL (`data/omni_voice.db`), paired with `ContextWindowCompressionConfig` sliding windows (`12000` target tokens) and proactive ephemeral token rotation.
-- **Windows System Tray, Zero-Terminal `.exe` & QR TLS Pairing:** Run headlessly in the Windows System Tray (`scripts/tray_app.py`), compile the native `.NET` zero-terminal **`OMNI-VOICE.exe`** launcher (`scripts/OmniVoiceLauncher.cs`), monitor live state in the dark **Operator Console** (`/ws/ui`), and pair Android devices over a **5-minute QR TLS** window (`core_hub/pairing.py`).
+- **Universal 21-Tool MCP (`2025-03-26`) Cross-Platform Spokes:** Same-host desktop spokes (`Windows`, `macOS`, `Linux`) run over local `stdio` JSON-RPC 2.0; the Android 14+ companion connects over **TLS 1.3 Streamable HTTP (`/mcp`)** with `Mcp-Session-Id` + Bearer/mTLS auth and a dedicated binary `/ws/audio` WebSocket. Legacy `/sse` is disabled and returns HTTP `410 Gone`.
+- **Devanagari / Hinglish / English Tier-2 Confirmations & Zero-Lie Anti-Bluff Guard:** Supports multilingual spoken confirmation/cancellation for sensitive actions (`system.power`, radio kill-switches, `input.dictate(pressEnter=true)`) with `ACTION_NOT_EXECUTED_YET` tool receipt guardrails so unexecuted actions are never claimed as complete.
+- **SQLite WAL Memory, Self-Service Settings & Hot-Reload:** `SessionResumptionConfig` handles, `memory.remember`/`memory.recall`, and Operator Console **Settings & Policies** (Weather City/Coordinates, Custom HTTPS RSS Feeds, Tier-1 App Allowlist, and Additive Privacy Blocklist) persist in SQLite WAL (`data/omni_voice.db`) and hot-reload into `NewsBriefingWorker`, `PolicyEngine`, `PrivacyFilter`, and desktop MCP spokes without restarting the Hub.
+- **Windows System Tray, Zero-Terminal `.exe` & QR TLS Pairing:** Run headlessly in the Windows System Tray (`scripts/tray_app.py`), compile the native `.NET` zero-terminal **`OMNI-VOICE.exe`** launcher (`scripts/OmniVoiceLauncher.cs`), monitor & configure live state in the dark **Operator Console** (`/` + `/ws/ui`), and pair Android devices over a **5-minute QR TLS** window (`core_hub/pairing.py`).
 
 ---
 
@@ -44,7 +47,7 @@ flowchart LR
     Hub --> Policy["3-Tier PolicyEngine + PrivacyFilter + SHA-256 Audit"]
     Policy -->|"stdio JSON-RPC"| Desktop["Windows / macOS / Linux MCP Spokes"]
     Policy -->|"TLS 1.3 Streamable HTTP /mcp"| AndroidMcp["Android 14+ MCP Spoke"]
-    Hub --> Memory["SQLite WAL Memory + Session Resumption"]
+    Hub --> Memory["SQLite WAL Memory, Self-Service Settings & Resumption"]
     Workers["Focus Guard + Notification Triage + RSS/Weather"] --> Hub
 ```
 
@@ -142,7 +145,7 @@ Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchm
 
 *\*`simulated_full_e2e_active_turn` combines measured local orchestrator/audio hot-path timing with the configured cloud uplink/TTFB/downlink latency model.*
 
-- **Static & Zero-Stub Gates:** `scripts/check_zero_stubs.py --strict-dirs` (`violationCount=0` across `68` scanned files), `ruff check .`, `mypy --strict`, `bandit -ll`, and `gitleaks` secret scanning run cleanly in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- **Static, Test & Zero-Stub Gates:** `581` automated tests passing (`pytest`), `scripts/check_zero_stubs.py --strict-dirs` (`violationCount=0` across `71` scanned files), `ruff check .`, `mypy --strict` (Windows & Linux), `bandit -ll`, `trivy`, `semgrep`, and `gitleaks` secret scanning run cleanly ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 
@@ -246,11 +249,11 @@ uv run pytest -v
 
 ---
 
-## Future Roadmap (`v2.x -> v3.0`)
+## Future Roadmap (`v2.5 -> v3.0`)
 
-- **`v2.4` — Signed Windows MSIX / Sparse Package & Live Hardware CI:** Enable native WinRT `UserNotificationListener` package identity alongside UIA fallback and add macOS/Linux desktop harness integration tests.
-- **`v2.5` — LiveKit WebRTC Remote Audio Bridge:** First-class WebRTC media ingress for sub-600 ms Android voice turns over lossy cellular/5G links.
-- **`v3.0` — Multi-Device Mesh & Custom User Workflows:** Simultaneous Hub-routed cross-device orchestration (e.g., *"Copy the tracking link from my phone and open it on my Windows browser"*) plus declarative user-authored Tier-1 voice macros.
+- **`v2.5` — LiveKit WebRTC Audio Bridge & Android ONNX Wake-Word:** Upgrade mobile `/ws/audio` transport to WebRTC media ingress (`< 600 ms` over 4G/5G) plus ONNX Runtime Mobile `openWakeWord` filtering (`WakeWordBridge.kt`) and CI-built signed APK artifacts.
+- **`v2.6` — Signed Windows MSIX Sparse Package, Neural AEC3 & Cross-OS Hardware CI:** Unlock native WinRT `UserNotificationListener` package identity, nonlinear speaker echo cancellation, and live macOS/Linux desktop automation runners.
+- **`v3.0` — Multi-Device Mesh, Vector Memory & Voice Macros:** Simultaneous Hub-routed cross-device orchestration (e.g., *"Copy the tracking link from my phone and open it on my Windows browser"*), `sqlite-vec` semantic recall, and declarative Tier-1 voice macros.
 
 ---
 
@@ -260,5 +263,5 @@ uv run pytest -v
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
-- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.3.0`
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.4.0`
 - [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini

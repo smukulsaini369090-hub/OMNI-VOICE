@@ -41,6 +41,7 @@ from audio_pipeline import (
 )
 from google.genai import types
 from security_policy import (
+    CustomPrivacyRule,
     HashChainedAuditLogger,
     PolicyEngine,
     canonical_action_digest,
@@ -1614,6 +1615,7 @@ class OmniOrchestrator:
         self._closing = False
         if not self._memory_store.is_initialized:
             await self._memory_store.initialize()
+        await self.reload_operator_settings()
 
         if not self._recent_transcripts:
             saved_turns = await self._memory_store.recent_turns(self._session_id, limit=30)
@@ -1649,6 +1651,39 @@ class OmniOrchestrator:
         if connect_live and not self._circuit_breaker.is_open and not self._live_client.connected:
             await self.ensure_live_connected()
         self._started = True
+
+    def apply_operator_settings_snapshot(self, snapshot: Any) -> None:
+        """Hot-apply persisted allowlist and privacy rules onto live PolicyEngine."""
+        apps_raw = getattr(snapshot, "custom_tier1_apps", ())
+        try:
+            self._policy_engine.set_custom_tier1_apps([str(a) for a in apps_raw])
+        except ValueError as exc:
+            _LOGGER.warning("orchestrator.invalid_custom_allowlist", error=str(exc))
+
+        rules_raw = getattr(snapshot, "custom_privacy_rules", ())
+        privacy_rules: list[CustomPrivacyRule] = []
+        for r in rules_raw:
+            pat = getattr(r, "pattern", "")
+            kind_raw = getattr(r, "kind", "title")
+            rid = getattr(r, "id", "")
+            kind_val: Literal["process", "title", "domain"] = (
+                "process"
+                if kind_raw == "process"
+                else ("domain" if kind_raw == "domain" else "title")
+            )
+            privacy_rules.append(
+                CustomPrivacyRule(pattern=str(pat), kind=kind_val, rule_id=str(rid))
+            )
+        try:
+            self._policy_engine.privacy_filter.set_custom_privacy_rules(privacy_rules)
+        except ValueError as exc:
+            _LOGGER.warning("orchestrator.invalid_custom_privacy_rules", error=str(exc))
+
+    async def reload_operator_settings(self) -> Any:
+        """Reload SQLite operator_settings and propagate security rules live."""
+        snapshot = await self._memory_store.get_operator_settings()
+        self.apply_operator_settings_snapshot(snapshot)
+        return snapshot
 
     def start_background_triage(self) -> None:
         """Start periodic non-blocking Windows notification triage + Focus Guard worker."""

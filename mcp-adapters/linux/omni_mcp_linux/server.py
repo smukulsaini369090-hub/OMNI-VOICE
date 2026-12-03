@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -16,6 +17,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, ValidationError
+from security_policy import PrivacyFilter
 from shared_contracts.mcp_types import (
     JsonRpcError,
     JsonRpcRequest,
@@ -55,7 +57,7 @@ from shared_contracts.tool_schemas import (
     UiInspectInput,
     UiSearchInput,
 )
-from workers.news_briefing import NewsBriefingWorker, SsrfBlockedError
+from workers.news_briefing import NewsBriefingWorker, SpokeSecuritySync, SsrfBlockedError
 
 from omni_mcp_linux.dbus_bridge import LinuxNotificationObserver, LinuxToolError
 from omni_mcp_linux.input_control import LinuxInputController
@@ -107,12 +109,20 @@ class LinuxMcpServer:
         notification_observer: LinuxNotificationObserver | None = None,
         screen_capture_service: LinuxScreenCaptureService | None = None,
         news_worker: NewsBriefingWorker | None = None,
+        settings_db_path: str | None = None,
     ) -> None:
-        self._input = input_controller or LinuxInputController()
+        resolved_settings_db = settings_db_path or os.environ.get("OMNI_SQLITE_DB_PATH") or None
+        self._shared_privacy_filter = PrivacyFilter()
+        self._security_sync = SpokeSecuritySync(resolved_settings_db)
+        self._input = input_controller or LinuxInputController(
+            privacy_filter=self._shared_privacy_filter
+        )
         self._sys = system_controller or LinuxSystemController()
         self._notifications = notification_observer or LinuxNotificationObserver()
-        self._screen = screen_capture_service or LinuxScreenCaptureService()
-        self._news = news_worker or NewsBriefingWorker()
+        self._screen = screen_capture_service or LinuxScreenCaptureService(
+            privacy_filter=self._shared_privacy_filter
+        )
+        self._news = news_worker or NewsBriefingWorker(settings_db_path=resolved_settings_db)
 
         self._handlers: dict[str, Callable[[Any], Awaitable[BaseModel]]] = {
             "app.launch": self._handle_app_launch,
@@ -309,6 +319,7 @@ class LinuxMcpServer:
             )
 
         raw_args = dict(arguments or {})
+        await self._security_sync.sync(privacy_filter=self._shared_privacy_filter)
         try:
             parsed_input = spec.input_model.model_validate(raw_args)
         except ValidationError as exc:

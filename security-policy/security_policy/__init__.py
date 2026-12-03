@@ -11,6 +11,7 @@ from security_policy.engine import (
     ALLOWLISTED_APP_STEMS,
     BLOCKED_LAUNCH_TARGETS,
     DICTATION_BLOCKED_PROCESS_STEMS,
+    IMMUTABLE_TIER3_BLOCKED_APP_STEMS,
     PROTECTED_SECURITY_PROCESSES_RE,
     SHORTCUT_EDIT_ACTIONS,
     TIER_2_SHORTCUT_ACTIONS,
@@ -23,11 +24,18 @@ from security_policy.engine import (
     check_shortcut_target_safety,
     normalize_exec_stem,
     target_may_have_unsaved_state,
+    validate_custom_tier1_app_name,
     validate_youtube_url,
 )
 from security_policy.nonce_manager import NonceManager, canonical_action_digest
 from security_policy.path_guard import PathGuard, PathSecurityError
-from security_policy.privacy_filter import PrivacyFilter
+from security_policy.privacy_filter import (
+    LOCKED_PRIVACY_DEFAULT_LABELS,
+    CustomPrivacyRule,
+    PrivacyFilter,
+    PrivacyRuleKind,
+    validate_custom_privacy_rule,
+)
 from security_policy.sanitizer import (
     quarantine_untrusted_text,
     redact_secrets,
@@ -39,15 +47,19 @@ __all__ = [
     "ALLOWED_YOUTUBE_HOSTS",
     "ALLOWLISTED_APP_STEMS",
     "BLOCKED_LAUNCH_TARGETS",
+    "CustomPrivacyRule",
     "DICTATION_BLOCKED_PROCESS_STEMS",
     "GENESIS_PREV_HASH",
     "HashChainedAuditLogger",
+    "IMMUTABLE_TIER3_BLOCKED_APP_STEMS",
+    "LOCKED_PRIVACY_DEFAULT_LABELS",
     "NonceManager",
     "PROTECTED_SECURITY_PROCESSES_RE",
     "PathGuard",
     "PathSecurityError",
     "PolicyEngine",
     "PrivacyFilter",
+    "PrivacyRuleKind",
     "SHORTCUT_EDIT_ACTIONS",
     "TIER_2_SHORTCUT_ACTIONS",
     "TIER_2_UI_CLICK_RE",
@@ -64,6 +76,8 @@ __all__ = [
     "sanitize_dictation_text",
     "sanitize_plain_text",
     "target_may_have_unsaved_state",
+    "validate_custom_privacy_rule",
+    "validate_custom_tier1_app_name",
     "validate_youtube_url",
     "verify_chain",
 ]

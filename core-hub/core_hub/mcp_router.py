@@ -470,6 +470,7 @@ def build_host_stdio_spoke_client(
     platform: OsPlatform,
     *,
     repo_root: Path | None = None,
+    sqlite_db_path: Path | str | None = None,
 ) -> StdioMcpSpokeClient | None:
     """Create a stdio MCP spoke client for the current host OS with workspace PYTHONPATH."""
     spec = _HOST_SPOKE_MODULES.get(platform)
@@ -491,6 +492,8 @@ def build_host_stdio_spoke_client(
     child_env = dict(os.environ)
     child_env["PYTHONPATH"] = os.pathsep.join(workspace_entries)
     child_env["PYTHONUNBUFFERED"] = "1"
+    if sqlite_db_path is not None and str(sqlite_db_path) != ":memory:":
+        child_env["OMNI_SQLITE_DB_PATH"] = str(Path(sqlite_db_path).resolve())
     return StdioMcpSpokeClient(
         platform=platform,
         command=sys.executable,

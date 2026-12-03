@@ -12,9 +12,10 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Literal
+from urllib.parse import quote, urlparse
 
+import httpx
 import structlog
 from audio_pipeline import DesktopAudioConfig, DesktopAudioEngine, DesktopHotkeyManager
 from audio_pipeline.acoustic_frontend import DeviceProbeResult, probe_audio_devices
@@ -22,6 +23,7 @@ from audio_pipeline.wire_spec import INPUT_FRAME_BYTES, OUTPUT_FRAME_BYTES, slic
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from security_policy import validate_custom_privacy_rule, validate_custom_tier1_app_name
 from shared_contracts import (
     MCP_PROTOCOL_VERSION,
     TOOL_REGISTRY,
@@ -30,10 +32,20 @@ from shared_contracts import (
     ToolResultEnvelope,
     inline_schema_defs,
 )
+from workers.news_briefing import (
+    DEFAULT_FEEDS,
+    SsrfBlockedError,
+    validate_custom_rss_feed_url,
+)
 
 from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.mcp_router import build_host_stdio_spoke_client
+from core_hub.memory_store import (
+    CustomPrivacyRuleRecord,
+    CustomRssFeedRecord,
+    SettingsResetSection,
+)
 from core_hub.orchestrator import OmniOrchestrator
 from core_hub.pairing import PairingWindowManager, build_pairing_qr_bundle
 from core_hub.version import get_app_version
@@ -52,6 +64,84 @@ class _MemoryUpsertRequest(BaseModel):
     key: str = Field(min_length=1, max_length=80)
     value: str = Field(min_length=1, max_length=500)
     category: str = Field(default="preference", min_length=1, max_length=40)
+
+
+class _WeatherSettingsRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    city: str = Field(min_length=1, max_length=80)
+    latitude: float = Field(ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float = Field(ge=-180.0, le=180.0, allow_inf_nan=False)
+    units: Literal["celsius", "fahrenheit"] = "celsius"
+
+
+class _RssFeedCreateRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    name: str = Field(min_length=1, max_length=60)
+    url: str = Field(min_length=10, max_length=512)
+    category: str = Field(default="world", min_length=1, max_length=20)
+    enabled: bool = True
+
+
+class _AllowlistAppRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    appName: str = Field(min_length=1, max_length=80)
+
+
+class _PrivacyRuleCreateRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    pattern: str = Field(min_length=1, max_length=120)
+    kind: Literal["process", "title", "domain"] = "title"
+
+
+class _SettingsResetRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    section: SettingsResetSection = "all"
+
+
+async def _geocode_fetch_json(url: str) -> str:
+    """Bounded HTTPS lookup for Open-Meteo city geocoding."""
+    async with httpx.AsyncClient(
+        timeout=3.5,
+        follow_redirects=False,
+        trust_env=False,
+    ) as client:
+        resp = await client.get(url, headers={"User-Agent": "OMNI-VOICE/2.4.0"})
+        resp.raise_for_status()
+        return resp.text
+
+
+def _extract_host_port(host_hdr: str) -> int | None:
+    """Safely parse optional numeric TCP port from an HTTP Host header without URL assembly."""
+    cleaned = host_hdr.strip()
+    if not cleaned:
+        return None
+    if "@" in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError("Invalid Host header")
+    if cleaned.startswith("["):
+        end_bracket = cleaned.find("]")
+        if end_bracket < 0:
+            raise ValueError("Invalid IPv6 Host header")
+        rest = cleaned[end_bracket + 1 :]
+        if not rest:
+            return None
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            raise ValueError("Invalid Host header port")
+        port_val = int(rest[1:])
+    elif ":" in cleaned:
+        _, port_str = cleaned.rsplit(":", 1)
+        if not port_str.isdigit():
+            raise ValueError("Invalid Host header port")
+        port_val = int(port_str)
+    else:
+        return None
+    if not (1 <= port_val <= 65535):
+        raise ValueError("Invalid Host header port range")
+    return port_val
 
 
 def _default_process_shutdown() -> None:
@@ -371,7 +461,10 @@ def create_app(
                 cfg.auto_register_host_spoke
                 and active_orchestrator.mcp_router.get_spoke(cfg.host_platform) is None
             ):
-                host_spoke = build_host_stdio_spoke_client(cfg.host_platform)
+                host_spoke = build_host_stdio_spoke_client(
+                    cfg.host_platform,
+                    sqlite_db_path=cfg.sqlite_db_path,
+                )
                 if host_spoke is not None:
                     try:
                         await asyncio.wait_for(host_spoke.connect(), timeout=8.0)
@@ -596,6 +689,137 @@ def create_app(
                 content={"detail": "Missing or invalid Bearer token"},
             )
         return None
+
+    async def _require_same_origin_loopback(
+        request: Request,
+        endpoint: str,
+        *,
+        require_json: bool = False,
+    ) -> JSONResponse | None:
+        await _ensure_store_ready()
+        token = _extract_bearer_token(request.headers)
+        if token is not None and await _is_authorized_token(token, cfg, active_orchestrator):
+            return None
+        if not _is_loopback_client(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": f"{endpoint} is restricted to localhost clients"},
+            )
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Cross-site requests are forbidden"},
+            )
+        origin = request.headers.get("origin", "").strip()
+        if origin:
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return JSONResponse(status_code=403, content={"detail": "Invalid Origin header"})
+            if parsed_origin.scheme not in {"http", "https"}:
+                return JSONResponse(status_code=403, content={"detail": "Invalid Origin scheme"})
+            origin_host = (parsed_origin.hostname or "").strip().lower()
+            if origin_host not in {"127.0.0.1", "localhost", "::1", "testserver", "testclient"}:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin requests are forbidden"},
+                )
+            origin_port = parsed_origin.port or (
+                443 if parsed_origin.scheme == "https" else 80
+            )
+            host_hdr = request.headers.get("host", "").strip()
+            try:
+                host_port = _extract_host_port(host_hdr)
+            except ValueError:
+                return JSONResponse(status_code=403, content={"detail": "Invalid Host header"})
+            target_port = (
+                host_port or request.url.port or (443 if request.url.scheme == "https" else 80)
+            )
+            if origin_port != target_port and origin_host != "testserver":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-port Origin mismatch forbidden"},
+                )
+        if require_json:
+            ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if ctype and ctype != "application/json":
+                return JSONResponse(
+                    status_code=415,
+                    content={"detail": "Content-Type must be application/json"},
+                )
+        return None
+
+    async def _serialize_operator_settings() -> dict[str, Any]:
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        weather_payload = (
+            {
+                "city": snap.weather.city,
+                "latitude": snap.weather.latitude,
+                "longitude": snap.weather.longitude,
+                "units": snap.weather.units,
+                "updatedUtc": snap.weather.updated_utc,
+                "isCustom": True,
+            }
+            if snap.weather is not None
+            else {
+                "city": "San Francisco (Default)",
+                "latitude": 37.7749,
+                "longitude": -122.4194,
+                "units": "celsius",
+                "updatedUtc": "",
+                "isCustom": False,
+            }
+        )
+        default_feeds = [
+            {
+                "id": f.source,
+                "name": f.source,
+                "url": f.url,
+                "category": f.category.value,
+                "enabled": True,
+            }
+            for f in DEFAULT_FEEDS
+        ]
+        custom_feeds = [
+            {
+                "id": f.id,
+                "name": f.name,
+                "url": f.url,
+                "category": f.category,
+                "enabled": f.enabled,
+            }
+            for f in snap.rss_feeds
+        ]
+        policy = active_orchestrator.policy_engine
+        return {
+            "weather": weather_payload,
+            "rss": {
+                "usingDefaults": len(custom_feeds) == 0,
+                "defaultFeeds": default_feeds,
+                "customFeeds": custom_feeds,
+            },
+            "allowlist": {
+                "customApps": list(snap.custom_tier1_apps),
+            },
+            "privacy": {
+                "customRules": [
+                    {"id": r.id, "pattern": r.pattern, "kind": r.kind}
+                    for r in snap.custom_privacy_rules
+                ],
+            },
+            "lockedDefaults": {
+                "builtInTier1Apps": list(policy.get_built_in_tier1_apps()),
+                "immutableTier3Blocked": list(policy.get_immutable_tier3_blocked_apps()),
+                "lockedPrivacyDefaults": list(policy.privacy_filter.get_locked_privacy_defaults()),
+            },
+            "updatedUtc": snap.updated_utc,
+        }
+
+    def _emit_settings_updated_event(updated_utc: str) -> None:
+        active_orchestrator._emit_ui_event(
+            {"type": "settings_updated", "updatedUtc": updated_utc}
+        )
 
     async def _serialize_memories() -> list[dict[str, str]]:
         store = active_orchestrator.memory_store
@@ -834,6 +1058,295 @@ def create_app(
                 "Cache-Control": "no-store",
             },
         )
+
+    @app.get("/api/settings")
+    async def api_get_settings(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/settings")
+        if denied is not None:
+            return denied
+        payload = await _serialize_operator_settings()
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.put("/api/settings/weather")
+    async def api_update_weather(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/weather", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _WeatherSettingsRequest.model_validate(await request.json())
+            await active_orchestrator.memory_store.update_weather_settings(
+                city=body.city,
+                latitude=body.latitude,
+                longitude=body.longitude,
+                units=body.units,
+            )
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.get("/api/settings/weather/geocode")
+    async def api_geocode_weather_city(request: Request, q: str = "") -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/weather/geocode"
+        )
+        if denied is not None:
+            return denied
+        query = " ".join(q.strip().split())
+        if len(query) < 2 or len(query) > 80:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "City query must be between 2 and 80 characters"},
+            )
+        lookup_url = (
+            "https://geocoding-api.open-meteo.com/v1/search"
+            f"?name={quote(query)}&count=5&language=en&format=json"
+        )
+        try:
+            raw_json = await _geocode_fetch_json(lookup_url)
+            parsed = json.loads(raw_json)
+            raw_results = parsed.get("results") if isinstance(parsed, dict) else []
+            matches: list[dict[str, Any]] = []
+            if isinstance(raw_results, list):
+                for item in raw_results[:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    lat_v = item.get("latitude")
+                    lon_v = item.get("longitude")
+                    name_v = item.get("name")
+                    if (
+                        isinstance(name_v, str)
+                        and isinstance(lat_v, (int, float))
+                        and isinstance(lon_v, (int, float))
+                    ):
+                        matches.append(
+                            {
+                                "name": name_v,
+                                "admin1": str(item.get("admin1") or ""),
+                                "country": str(item.get("country") or ""),
+                                "latitude": round(float(lat_v), 4),
+                                "longitude": round(float(lon_v), 4),
+                            }
+                        )
+            return JSONResponse(
+                status_code=200,
+                content={"results": matches, "offlineFallback": False},
+            )
+        except Exception:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "results": [],
+                    "offlineFallback": True,
+                    "error": (
+                        "Geocoding service unreachable (offline or timed out); "
+                        "enter latitude and longitude manually."
+                    ),
+                },
+            )
+
+    @app.post("/api/settings/rss")
+    async def api_add_rss_feed(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/rss", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _RssFeedCreateRequest.model_validate(await request.json())
+            valid_url = validate_custom_rss_feed_url(body.url)
+        except (SsrfBlockedError, ValueError) as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        new_feed = CustomRssFeedRecord(
+            id=f"rss_{secrets.token_hex(4)}",
+            name=body.name.strip(),
+            url=valid_url,
+            category=body.category.strip().lower(),
+            enabled=body.enabled,
+        )
+        try:
+            await active_orchestrator.memory_store.set_custom_rss_feeds([*snap.rss_feeds, new_feed])
+        except (SsrfBlockedError, ValueError) as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/settings/rss/{feed_id}/toggle")
+    async def api_toggle_rss_feed(feed_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/rss/toggle"
+        )
+        if denied is not None:
+            return denied
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        updated_feeds: list[CustomRssFeedRecord] = []
+        found = False
+        for f in snap.rss_feeds:
+            if f.id == feed_id:
+                found = True
+                updated_feeds.append(
+                    CustomRssFeedRecord(
+                        id=f.id,
+                        name=f.name,
+                        url=f.url,
+                        category=f.category,
+                        enabled=not f.enabled,
+                    )
+                )
+            else:
+                updated_feeds.append(f)
+        if not found:
+            return JSONResponse(status_code=404, content={"detail": f"Unknown feed: {feed_id}"})
+        await active_orchestrator.memory_store.set_custom_rss_feeds(updated_feeds)
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.delete("/api/settings/rss/{feed_id}")
+    async def api_delete_rss_feed(feed_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/rss/{feed_id}"
+        )
+        if denied is not None:
+            return denied
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        remaining = [f for f in snap.rss_feeds if f.id != feed_id]
+        if len(remaining) == len(snap.rss_feeds):
+            return JSONResponse(status_code=404, content={"detail": f"Unknown feed: {feed_id}"})
+        await active_orchestrator.memory_store.set_custom_rss_feeds(remaining)
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/settings/allowlist")
+    async def api_add_allowlist_app(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/allowlist", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _AllowlistAppRequest.model_validate(await request.json())
+            stem = validate_custom_tier1_app_name(body.appName)
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        if stem not in snap.custom_tier1_apps:
+            try:
+                await active_orchestrator.memory_store.set_custom_tier1_apps(
+                    [*snap.custom_tier1_apps, stem]
+                )
+            except ValueError as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.delete("/api/settings/allowlist/{app_name}")
+    async def api_delete_allowlist_app(app_name: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/allowlist/{app_name}"
+        )
+        if denied is not None:
+            return denied
+        target_norm = app_name.strip().lower()
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        remaining = [a for a in snap.custom_tier1_apps if a.lower() != target_norm]
+        if len(remaining) == len(snap.custom_tier1_apps):
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Custom allowlist app not found: {app_name}"},
+            )
+        await active_orchestrator.memory_store.set_custom_tier1_apps(remaining)
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/settings/privacy")
+    async def api_add_privacy_rule(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/privacy", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _PrivacyRuleCreateRequest.model_validate(await request.json())
+            pat_clean, kind_clean = validate_custom_privacy_rule(body.pattern, body.kind)
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        new_rule = CustomPrivacyRuleRecord(
+            id=f"priv_{secrets.token_hex(4)}",
+            pattern=pat_clean,
+            kind=kind_clean,
+        )
+        try:
+            await active_orchestrator.memory_store.set_custom_privacy_rules(
+                [*snap.custom_privacy_rules, new_rule]
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.delete("/api/settings/privacy/{rule_id}")
+    async def api_delete_privacy_rule(rule_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/privacy/{rule_id}"
+        )
+        if denied is not None:
+            return denied
+        snap = await active_orchestrator.memory_store.get_operator_settings()
+        remaining = [r for r in snap.custom_privacy_rules if r.id != rule_id]
+        if len(remaining) == len(snap.custom_privacy_rules):
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Unknown privacy rule: {rule_id}"},
+            )
+        await active_orchestrator.memory_store.set_custom_privacy_rules(remaining)
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/settings/reset")
+    async def api_reset_settings(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/reset", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _SettingsResetRequest.model_validate(await request.json())
+            await active_orchestrator.memory_store.reset_operator_settings(body.section)
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        await active_orchestrator.reload_operator_settings()
+        payload = await _serialize_operator_settings()
+        _emit_settings_updated_event(str(payload["updatedUtc"]))
+        return JSONResponse(status_code=200, content=payload)
 
     @app.api_route(
         "/sse",

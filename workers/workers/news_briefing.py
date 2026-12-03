@@ -6,13 +6,15 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import math
 import socket
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 import aiosqlite
@@ -21,6 +23,13 @@ import httpx
 import structlog
 from defusedxml.common import DefusedXmlException  # type: ignore[import-untyped]
 from security_policy import quarantine_untrusted_text, sanitize_plain_text
+from security_policy.engine import validate_custom_tier1_app_name
+from security_policy.privacy_filter import (
+    CustomPrivacyRule,
+    PrivacyFilter,
+    PrivacyRuleKind,
+    validate_custom_privacy_rule,
+)
 from shared_contracts.tool_schemas import NewsBriefingOutput, NewsCategory, NewsItem
 
 if TYPE_CHECKING:
@@ -33,6 +42,9 @@ _MAX_FEED_RESPONSE_BYTES = 1_048_576
 _PER_REQUEST_TIMEOUT_S = 2.0
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+WeatherUnit = Literal["celsius", "fahrenheit"]
 
 
 class SsrfBlockedError(ValueError):
@@ -110,6 +122,8 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
         if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
             embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
             return _is_forbidden_ip(embedded)
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return True
     return (
         not ip_obj.is_global
         or ip_obj.is_private
@@ -171,6 +185,45 @@ def validate_public_url(url: str) -> str:
         raise SsrfBlockedError(f"Blocked non-public IP address: {host!r}")
 
     return cleaned
+
+
+def validate_custom_rss_feed_url(url: str) -> str:
+    """Strictly validate user-added RSS feed URLs (HTTPS-only + SSRF protection)."""
+    if not isinstance(url, str):
+        raise SsrfBlockedError("Feed URL must be a string")
+    cleaned = url.strip()
+    if len(cleaned) > 512:
+        raise SsrfBlockedError("Feed URL exceeds maximum length of 512 characters")
+    validated = validate_public_url(cleaned)
+    scheme = urlparse(validated).scheme.lower()
+    if scheme != "https":
+        raise SsrfBlockedError(
+            f"Custom RSS feeds must use HTTPS scheme only (got {scheme!r})"
+        )
+    return validated
+
+
+def build_open_meteo_weather_url(
+    latitude: float,
+    longitude: float,
+    units: WeatherUnit = "celsius",
+) -> str:
+    """Build a bounded, strictly formatted Open-Meteo current-weather HTTPS URL."""
+    if not math.isfinite(latitude) or not (-90.0 <= latitude <= 90.0):
+        raise ValueError(f"Latitude must be between -90 and 90, got {latitude!r}")
+    if not math.isfinite(longitude) or not (-180.0 <= longitude <= 180.0):
+        raise ValueError(f"Longitude must be between -180 and 180, got {longitude!r}")
+    if units not in {"celsius", "fahrenheit"}:
+        raise ValueError(f"Unsupported weather unit: {units!r}")
+    lat_str = f"{latitude:.4f}".rstrip("0").rstrip(".") or "0"
+    lon_str = f"{longitude:.4f}".rstrip("0").rstrip(".") or "0"
+    base = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat_str}&longitude={lon_str}&current_weather=true"
+    )
+    if units == "fahrenheit":
+        return f"{base}&temperature_unit=fahrenheit"
+    return base
 
 
 async def _resolve_public_ips(hostname: str, port: int) -> list[str]:
@@ -306,7 +359,12 @@ def _parse_feed_xml(xml_text: str, source: str, category: NewsCategory) -> list[
     return items
 
 
-def _parse_weather_json(json_text: str) -> str | None:
+def _parse_weather_json(
+    json_text: str,
+    *,
+    city: str | None = None,
+    units: WeatherUnit = "celsius",
+) -> str | None:
     try:
         payload: dict[str, Any] = json.loads(json_text)
     except ValueError as exc:
@@ -326,7 +384,13 @@ def _parse_weather_json(json_text: str) -> str | None:
             condition = _WEATHER_CODES.get(int(code_raw), "Current conditions")
         except (TypeError, ValueError):
             condition = "Current conditions"
-    summary = f"{condition}: {temp} C, wind {wind} km/h"
+    unit_label = "F" if units == "fahrenheit" else "C"
+    prefix = ""
+    if city and city.strip():
+        clean_city = sanitize_plain_text(city, max_chars=80).strip()
+        if clean_city:
+            prefix = f"{clean_city} - "
+    summary = f"{prefix}{condition}: {temp} {unit_label}, wind {wind} km/h"
     return quarantine_untrusted_text("weather:open-meteo", summary)
 
 
@@ -346,6 +410,19 @@ def _normalize_feeds(
     return tuple(normalized)
 
 
+def _read_sqlite_mtime_pair(db_path: Path | None) -> tuple[int, int] | None:
+    """Safely read (db_mtime_ns, wal_mtime_ns) off the event loop when DB exists."""
+    if db_path is None or not db_path.is_file():
+        return None
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        db_mtime = db_path.stat().st_mtime_ns
+        wal_mtime = wal_path.stat().st_mtime_ns if wal_path.is_file() else 0
+    except OSError:
+        return None
+    return (db_mtime, wal_mtime)
+
+
 class NewsBriefingWorker:
     """Async SQLite TTL-cached RSS/Atom news & Open-Meteo weather briefing worker."""
 
@@ -353,6 +430,7 @@ class NewsBriefingWorker:
         self,
         *,
         db_path: Path | str = Path("logs") / "briefings_cache.db",
+        settings_db_path: Path | str | None = None,
         ttl_seconds: int = 300,
         feeds: Sequence[FeedConfig | tuple[str, NewsCategory | str, str]] | None = None,
         weather_url: str | None = DEFAULT_WEATHER_URL,
@@ -360,22 +438,153 @@ class NewsBriefingWorker:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._db_path = Path(db_path)
+        self._settings_db_path: Path | None = (
+            Path(settings_db_path) if settings_db_path is not None else None
+        )
         self._ttl_seconds = max(1, int(ttl_seconds))
-        self._feeds = _normalize_feeds(feeds)
+        self._base_feeds = _normalize_feeds(feeds)
+        self._feeds = self._base_feeds
+        self._base_weather_url = weather_url
         self._weather_url = weather_url
+        self._weather_city: str | None = None
+        self._weather_units: WeatherUnit = "celsius"
         self._http_fetcher = http_fetcher or _default_http_fetcher
         self._clock = clock
         self._conn: aiosqlite.Connection | None = None
         self._conn_lock = asyncio.Lock()
+        self._force_fresh_next = False
+        self._last_settings_mtime: tuple[int, int] | None = None
+        self._last_settings_stamp: str = ""
+        self._cache_key = self._compute_cache_key()
+
+    def _compute_cache_key(self) -> str:
         key_material = json.dumps(
             {
                 "feeds": [(f.source, f.category.value, f.url) for f in self._feeds],
                 "weather": self._weather_url,
+                "city": self._weather_city,
+                "units": self._weather_units,
             },
             sort_keys=True,
             separators=(",", ":"),
         )
-        self._cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+        return hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+
+    def apply_runtime_settings(
+        self,
+        *,
+        city: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        units: WeatherUnit = "celsius",
+        rss_feeds: Sequence[FeedConfig | tuple[str, NewsCategory | str, str]] | None = None,
+        reset_weather: bool = False,
+        reset_feeds: bool = False,
+    ) -> None:
+        """Hot-reload weather location/units and custom RSS feeds and invalidate stale cache."""
+        if reset_weather:
+            self._weather_city = None
+            self._weather_units = "celsius"
+            self._weather_url = self._base_weather_url
+        elif latitude is not None and longitude is not None:
+            self._weather_url = build_open_meteo_weather_url(latitude, longitude, units)
+            self._weather_city = (
+                sanitize_plain_text(city, max_chars=80).strip() or None
+                if city is not None
+                else None
+            )
+            self._weather_units = units
+        elif city is not None:
+            self._weather_city = sanitize_plain_text(city, max_chars=80).strip() or None
+            self._weather_units = units
+
+        if reset_feeds:
+            self._feeds = self._base_feeds
+        elif rss_feeds is not None:
+            normalized_custom = _normalize_feeds(rss_feeds)
+            for item in normalized_custom:
+                validate_custom_rss_feed_url(item.url)
+            self._feeds = normalized_custom if normalized_custom else self._base_feeds
+
+        self._cache_key = self._compute_cache_key()
+        self._force_fresh_next = True
+
+    async def _sync_from_settings_db(self) -> None:
+        mtime_pair = await asyncio.to_thread(_read_sqlite_mtime_pair, self._settings_db_path)
+        if mtime_pair is None or self._settings_db_path is None:
+            return
+        if mtime_pair == self._last_settings_mtime:
+            return
+        self._last_settings_mtime = mtime_pair
+
+        try:
+            async with aiosqlite.connect(self._settings_db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("PRAGMA busy_timeout=3000;")
+                async with conn.execute(
+                    "SELECT setting_key, value_json, updated_utc "
+                    "FROM operator_settings WHERE setting_key IN ('weather', 'rss_feeds')"
+                ) as cursor:
+                    rows = await cursor.fetchall()
+        except sqlite3.OperationalError:
+            return
+        except Exception as exc:
+            _LOGGER.warning("news_briefing_settings_sync_failed", error=str(exc))
+            return
+
+        by_key: dict[str, str] = {str(r["setting_key"]): str(r["value_json"]) for r in rows}
+        stamp = "|".join(f"{r['setting_key']}:{r['updated_utc']}" for r in rows)
+        if stamp == self._last_settings_stamp:
+            return
+        self._last_settings_stamp = stamp
+
+        weather_raw = by_key.get("weather")
+        if weather_raw:
+            try:
+                w_data = json.loads(weather_raw)
+                unit_val: WeatherUnit = (
+                    "fahrenheit" if w_data.get("units") == "fahrenheit" else "celsius"
+                )
+                self.apply_runtime_settings(
+                    city=str(w_data.get("city") or ""),
+                    latitude=float(w_data["latitude"]),
+                    longitude=float(w_data["longitude"]),
+                    units=unit_val,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                _LOGGER.warning("news_briefing_invalid_weather_setting", error=str(exc))
+        else:
+            self.apply_runtime_settings(reset_weather=True)
+
+        rss_raw = by_key.get("rss_feeds")
+        if rss_raw:
+            try:
+                raw_feeds = json.loads(rss_raw)
+                enabled_feeds: list[FeedConfig] = []
+                if isinstance(raw_feeds, list):
+                    for item in raw_feeds:
+                        if not isinstance(item, dict) or not item.get("enabled", True):
+                            continue
+                        url_str = validate_custom_rss_feed_url(str(item.get("url") or ""))
+                        name_str = sanitize_plain_text(
+                            str(item.get("name") or item.get("id") or "custom"), max_chars=48
+                        ).strip()
+                        cat_raw = str(item.get("category") or "world").lower()
+                        try:
+                            cat_enum = NewsCategory(cat_raw)
+                        except ValueError:
+                            cat_enum = NewsCategory.WORLD
+                        enabled_feeds.append(
+                            FeedConfig(source=name_str or "custom", category=cat_enum, url=url_str)
+                        )
+                self.apply_runtime_settings(
+                    rss_feeds=enabled_feeds if enabled_feeds else None,
+                    reset_feeds=not enabled_feeds,
+                )
+            except (TypeError, ValueError, SsrfBlockedError) as exc:
+                _LOGGER.warning("news_briefing_invalid_rss_setting", error=str(exc))
+        else:
+            self.apply_runtime_settings(reset_feeds=True)
 
     async def initialize(self) -> None:
         """Open SQLite WAL connection and ensure briefing_cache table exists."""
@@ -493,7 +702,11 @@ class NewsBriefingWorker:
             if isinstance(weather_result, BaseException):
                 _LOGGER.warning("news_briefing_weather_error", error=str(weather_result))
             elif isinstance(weather_result, str):
-                weather_summary = _parse_weather_json(weather_result)
+                weather_summary = _parse_weather_json(
+                    weather_result,
+                    city=self._weather_city,
+                    units=self._weather_units,
+                )
 
         generated_at_utc = _utc_iso(self._clock())
         await self._save_cached(generated_at_utc, weather_summary, all_items)
@@ -508,11 +721,15 @@ class NewsBriefingWorker:
     ) -> NewsBriefingOutput:
         """Return cached or freshly fetched quarantined news items and weather summary."""
         await self.initialize()
+        await self._sync_from_settings_db()
         await self._validate_all_urls()
         parsed_cat = category if isinstance(category, NewsCategory) else NewsCategory(category)
 
+        effective_force = force_refresh or self._force_fresh_next
+        self._force_fresh_next = False
+
         cache_hit = False
-        cached = None if force_refresh else await self._load_cached()
+        cached = None if effective_force else await self._load_cached()
         if cached is not None:
             generated_at_utc, weather_summary, all_items = cached
             cache_hit = True
@@ -534,3 +751,98 @@ class NewsBriefingWorker:
             weather_summary=weather_summary,
             items=filtered_items,
         )
+
+
+class SpokeSecuritySync:
+    """Shared mtime-gated SQLite loader syncing custom allowlist & privacy rules into spokes."""
+
+    def __init__(self, settings_db_path: Path | str | None = None) -> None:
+        self._db_path: Path | None = Path(settings_db_path) if settings_db_path else None
+        self._last_mtime: tuple[int, int] | None = None
+        self._last_stamp: str = ""
+
+    async def sync(
+        self,
+        *,
+        privacy_filter: PrivacyFilter | None = None,
+        on_custom_apps: Callable[[list[str]], None] | None = None,
+    ) -> None:
+        """Reload SQLite security overrides into spoke controllers when DB mtime changes."""
+        mtime_pair = await asyncio.to_thread(_read_sqlite_mtime_pair, self._db_path)
+        if mtime_pair is None or self._db_path is None:
+            return
+        if mtime_pair == self._last_mtime:
+            return
+        self._last_mtime = mtime_pair
+
+        try:
+            async with aiosqlite.connect(self._db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("PRAGMA busy_timeout=3000;")
+                async with conn.execute(
+                    "SELECT setting_key, value_json, updated_utc FROM operator_settings "
+                    "WHERE setting_key IN ('custom_tier1_apps', 'custom_privacy_rules')"
+                ) as cursor:
+                    rows = await cursor.fetchall()
+        except sqlite3.OperationalError:
+            return
+        except Exception as exc:
+            _LOGGER.warning("spoke_security_sync_failed", error=str(exc))
+            return
+
+        stamp = "|".join(f"{r['setting_key']}:{r['updated_utc']}" for r in rows)
+        if stamp == self._last_stamp:
+            return
+        self._last_stamp = stamp
+
+        by_key: dict[str, str] = {str(r["setting_key"]): str(r["value_json"]) for r in rows}
+
+        if on_custom_apps is not None:
+            valid_apps: list[str] = []
+            raw_apps = by_key.get("custom_tier1_apps")
+            if raw_apps:
+                try:
+                    parsed = json.loads(raw_apps)
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if isinstance(item, str):
+                                try:
+                                    valid_apps.append(validate_custom_tier1_app_name(item))
+                                except ValueError:
+                                    continue
+                except ValueError:
+                    valid_apps = []
+            on_custom_apps(valid_apps)
+
+        if privacy_filter is not None:
+            valid_rules: list[CustomPrivacyRule] = []
+            raw_priv = by_key.get("custom_privacy_rules")
+            if raw_priv:
+                try:
+                    parsed_p = json.loads(raw_priv)
+                    if isinstance(parsed_p, list):
+                        for entry in parsed_p:
+                            if not isinstance(entry, dict):
+                                continue
+                            raw_kind = str(entry.get("kind") or "title")
+                            kind_val: PrivacyRuleKind = (
+                                "process"
+                                if raw_kind == "process"
+                                else ("domain" if raw_kind == "domain" else "title")
+                            )
+                            try:
+                                pat_clean, kind_clean = validate_custom_privacy_rule(
+                                    str(entry.get("pattern") or ""), kind_val
+                                )
+                            except ValueError:
+                                continue
+                            valid_rules.append(
+                                CustomPrivacyRule(
+                                    pattern=pat_clean,
+                                    kind=kind_clean,
+                                    rule_id=str(entry.get("id") or ""),
+                                )
+                            )
+                except ValueError:
+                    valid_rules = []
+            privacy_filter.set_custom_privacy_rules(valid_rules)

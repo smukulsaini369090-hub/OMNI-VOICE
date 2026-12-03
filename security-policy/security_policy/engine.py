@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import time
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlparse
 
@@ -134,15 +135,10 @@ ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
         "webcam",
         "settings",
         "explorer",
-        "taskmgr",
-        "taskmanager",
         "winrar",
         "7zip",
         "7z",
         "7zfm",
-        "cmd",
-        "powershell",
-        "pwsh",
         "terminal",
         "wt",
         "vscode",
@@ -282,7 +278,6 @@ ALLOWLISTED_APP_STEMS: frozenset[str] = frozenset(
         "inshorts",
         "ndtv",
         "news",
-        "python",
         "textedit",
         "safari",
         "notes",
@@ -385,6 +380,66 @@ BLOCKED_LAUNCH_TARGETS: frozenset[str] = frozenset(
     }
 )
 _BLOCKED_LAUNCH_TARGETS = BLOCKED_LAUNCH_TARGETS
+
+IMMUTABLE_TIER3_BLOCKED_APP_STEMS: frozenset[str] = (
+    BLOCKED_LAUNCH_TARGETS
+    | SHELL_INTERPRETER_STEMS
+    | frozenset(
+        {
+            "rundll32",
+            "diskpart",
+            "format",
+            "netsh",
+            "taskmgr",
+            "taskmanager",
+            "mmc",
+            "wsl",
+            "su",
+            "terminal",
+            "wt",
+            "windowsterminal",
+            "powershell_ise",
+        }
+    )
+)
+
+_SAFE_CUSTOM_APP_RE = re.compile(r"^[a-z0-9][a-z0-9 ._+@-]{0,63}$")
+
+
+def validate_custom_tier1_app_name(app_name: str) -> str:
+    """Validate and canonicalize a custom Tier-1 app name, blocking shells & dangerous bins."""
+    if not isinstance(app_name, str):
+        raise ValueError("App name must be a string")
+    raw_stripped = app_name.strip().strip("\"'")
+    if not raw_stripped or len(raw_stripped) > 80:
+        raise ValueError("App name must be between 1 and 80 characters")
+    if (
+        "\x00" in raw_stripped
+        or ".." in raw_stripped
+        or "/" in raw_stripped
+        or "\\" in raw_stripped
+        or _SHELL_METACHAR_RE.search(raw_stripped)
+        or _UNSAFE_LAUNCH_SCHEME_RE.search(raw_stripped)
+        or _SSRF_HOST_RE.search(raw_stripped)
+        or _SCRIPT_EXT_RE.search(raw_stripped)
+    ):
+        raise ValueError(f"Unsafe app identifier rejected by Tier-3 policy: {app_name!r}")
+    lowered_raw = raw_stripped.lower()
+    if lowered_raw.endswith((".msi", ".msp", ".dll", ".cpl", ".scr", ".pif")):
+        raise ValueError(f"Executable installer/script type blocked: {app_name!r}")
+    canonical = canonicalize_app_alias(raw_stripped)
+    stem = normalize_exec_stem(canonical)
+    if not stem or not _SAFE_CUSTOM_APP_RE.match(stem):
+        raise ValueError(f"Invalid custom app identifier: {app_name!r}")
+    if (
+        stem in IMMUTABLE_TIER3_BLOCKED_APP_STEMS
+        or _PROTECTED_SECURITY_PROCESSES_RE.search(stem)
+        or any(tok in IMMUTABLE_TIER3_BLOCKED_APP_STEMS for tok in stem.split())
+    ):
+        raise ValueError(
+            f"App '{app_name}' is permanently restricted under immutable Tier-3 security policy"
+        )
+    return stem
 
 PROTECTED_SECURITY_PROCESSES_RE = re.compile(
     r"(?i)\b(?:defender|msmpeng|windefend|crowdstrike|sentinelone|carbonblack|"
@@ -805,6 +860,27 @@ class PolicyEngine:
         self._path_guard = path_guard or PathGuard()
         self._audit_logger = audit_logger
         self._allow_safe_unlisted_app_launch = allow_safe_unlisted_app_launch
+        self._custom_tier1_apps: frozenset[str] = frozenset()
+
+    @staticmethod
+    def get_built_in_tier1_apps() -> tuple[str, ...]:
+        """Return sorted immutable built-in Tier-1 app allowlist stems."""
+        return tuple(sorted(ALLOWLISTED_APP_STEMS))
+
+    @staticmethod
+    def get_immutable_tier3_blocked_apps() -> tuple[str, ...]:
+        """Return sorted immutable Tier-3 dangerous/shell app stems."""
+        return tuple(sorted(IMMUTABLE_TIER3_BLOCKED_APP_STEMS))
+
+    def get_custom_tier1_apps(self) -> tuple[str, ...]:
+        """Return sorted user-configured custom Tier-1 app stems."""
+        return tuple(sorted(self._custom_tier1_apps))
+
+    def set_custom_tier1_apps(self, apps: Sequence[str]) -> tuple[str, ...]:
+        """Validate against Tier-3 blocks and atomically replace custom Tier-1 apps."""
+        validated = frozenset(validate_custom_tier1_app_name(item) for item in apps)
+        self._custom_tier1_apps = validated
+        return tuple(sorted(validated))
 
     @property
     def nonce_manager(self) -> NonceManager:
@@ -891,7 +967,7 @@ class PolicyEngine:
                     or _SCRIPT_EXT_RE.search(raw_ident.strip())
                 ):
                     return "Blocked Tier-3 unsafe appIdentifier path, URI, or shell metacharacters"
-                if stem in _BLOCKED_LAUNCH_TARGETS:
+                if stem in _BLOCKED_LAUNCH_TARGETS or stem in IMMUTABLE_TIER3_BLOCKED_APP_STEMS:
                     return f"Blocked Tier-3 elevated or credential application: {raw_ident!r}"
             raw_launch_args = args.get("launchArgs", args.get("launch_args"))
             if isinstance(raw_launch_args, list):
@@ -1098,8 +1174,9 @@ class PolicyEngine:
             )
             canonical_ident = canonicalize_app_alias(parsed_input.app_identifier)
             stem = normalize_exec_stem(canonical_ident)
+            effective_allowlist = ALLOWLISTED_APP_STEMS | self._custom_tier1_apps
             is_allowlisted = (
-                stem in ALLOWLISTED_APP_STEMS
+                stem in effective_allowlist
                 if request.platform != OsPlatform.ANDROID
                 else bool(request.target_app_allowlisted)
             )
