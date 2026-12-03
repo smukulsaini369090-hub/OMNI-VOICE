@@ -443,8 +443,9 @@ class MainActivity : AppCompatActivity() {
             chipSpacingHorizontal = dp(8)
             chipSpacingVertical = dp(6)
         }
+        val buildChannel = if (BuildConfig.DEBUG) "Debug" else "Release"
         val installedVerChip = createStatusPillChip(
-            "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
+            "v${BuildConfig.VERSION_NAME} $buildChannel (#${BuildConfig.VERSION_CODE})",
             "accent",
         )
         updateStatusChip = createStatusPillChip("Checking...", "neutral")

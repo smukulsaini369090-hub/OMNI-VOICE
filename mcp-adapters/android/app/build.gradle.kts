@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -30,17 +32,34 @@ val omniVersionCode: Int = (
     ?.toIntOrNull()
     ?: computeSemVerCode(omniVersionName)
 
+val localSigningProps = Properties().apply {
+    val propsFile = file("${System.getProperty("user.home")}/.omnivoice/signing.properties")
+    if (propsFile.isFile) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
 val releaseKeystorePath: String? = (
     (project.findProperty("OMNI_ANDROID_KEYSTORE_PATH") as? String)
         ?: System.getenv("OMNI_ANDROID_KEYSTORE_PATH")
+        ?: localSigningProps.getProperty("storeFile")
     )
     ?.trim()
     ?.takeIf { it.isNotEmpty() }
-val releaseStorePassword: String? = System.getenv("OMNI_ANDROID_KEYSTORE_PASSWORD")
+val releaseStorePassword: String? = (
+    System.getenv("OMNI_ANDROID_KEYSTORE_PASSWORD")
+        ?: localSigningProps.getProperty("storePassword")
+    )
     ?.takeIf { it.isNotEmpty() }
-val releaseKeyAlias: String? = System.getenv("OMNI_ANDROID_KEY_ALIAS")
+val releaseKeyAlias: String? = (
+    System.getenv("OMNI_ANDROID_KEY_ALIAS")
+        ?: localSigningProps.getProperty("keyAlias")
+    )
     ?.takeIf { it.isNotEmpty() }
-val releaseKeyPassword: String? = System.getenv("OMNI_ANDROID_KEY_PASSWORD")
+val releaseKeyPassword: String? = (
+    System.getenv("OMNI_ANDROID_KEY_PASSWORD")
+        ?: localSigningProps.getProperty("keyPassword")
+    )
     ?.takeIf { it.isNotEmpty() }
 val hasReleaseSigning: Boolean = !releaseKeystorePath.isNullOrBlank() &&
     file(releaseKeystorePath).isFile &&
@@ -79,7 +98,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {

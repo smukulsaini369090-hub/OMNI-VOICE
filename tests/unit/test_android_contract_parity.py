@@ -378,10 +378,13 @@ def test_zero_stubs_and_zero_banned_models_across_android_spoke() -> None:
     banned_models = canonical["geminiLiveIntegration"]["bannedModels"]
     stub_pattern = re.compile(r"\b(TODO|FIXME|XXX|HACK|NotImplementedError)\b|TODO\(")
 
+    excluded_dirs = {"build", ".gradle", ".idea"}
     all_files = [
         p
         for p in ANDROID_ROOT.rglob("*")
-        if p.is_file() and p.suffix in {".kt", ".kts", ".xml", ".properties"}
+        if p.is_file()
+        and p.suffix in {".kt", ".kts", ".xml", ".properties"}
+        and not any(part in excluded_dirs for part in p.relative_to(ANDROID_ROOT).parts)
     ]
     assert len(all_files) >= 15
 
