@@ -508,12 +508,55 @@ def test_android_10_second_pairing_json_ca_pinning_and_health_ping_wired() -> No
     assert "parseAndValidatePairingPayload" in main_src
     assert "fetchAndVerifyDevCaPem" in main_src
     assert "pingHealth" in main_src
-    assert "com.google.zxing.client.android.SCAN" in main_src
+    assert "com.google.zxing.client.android.SCAN" not in main_src
+    assert "QrScannerActivity" in main_src
+    assert "LanHubDiscoveryManager" in main_src
     assert "/pairing/ca.crt" in main_src and "/pairing/ca.crt" in mcp_src
     assert "X509TrustManager" in mcp_src
     assert "certSha256Hex" in mcp_src
     assert "EXTRA_PAIRED_CA_PEM" in fg_src
     assert "EXTRA_CA_SHA256" in fg_src
+
+
+def test_android_builtin_qr_scanner_and_lan_discovery_contracts() -> None:
+    qr_src = (SPOKE_SRC / "QrScannerActivity.kt").read_text(encoding="utf-8")
+    disc_src = (SPOKE_SRC / "LanHubDiscoveryManager.kt").read_text(encoding="utf-8")
+    manifest_src = (ANDROID_ROOT / "app" / "src" / "main" / "AndroidManifest.xml").read_text(
+        encoding="utf-8"
+    )
+    gradle_src = (ANDROID_ROOT / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    main_src = (SPOKE_SRC / "MainActivity.kt").read_text(encoding="utf-8")
+    fg_src = (SPOKE_SRC / "VoiceForegroundService.kt").read_text(encoding="utf-8")
+
+    # Built-in offline CameraX + ML Kit QR scanner
+    assert "android.permission.CAMERA" in manifest_src
+    assert "android.permission.ACCESS_WIFI_STATE" in manifest_src
+    assert "android.permission.CHANGE_WIFI_MULTICAST_STATE" in manifest_src
+    assert ".QrScannerActivity" in manifest_src
+    assert "androidx.camera:camera-core" in gradle_src
+    assert "androidx.camera:camera-camera2" in gradle_src
+    assert "androidx.camera:camera-lifecycle" in gradle_src
+    assert "androidx.camera:camera-view" in gradle_src
+    assert "com.google.mlkit:barcode-scanning" in gradle_src
+
+    assert "PreviewView" in qr_src
+    assert "ImageAnalysis" in qr_src
+    assert "BarcodeScanning.getClient" in qr_src
+    assert "FORMAT_QR_CODE" in qr_src
+    assert "Manifest.permission.CAMERA" in qr_src
+
+    # Native Android NsdManager + pinned /health subnet discovery (never transmits Bearer token)
+    assert "NsdManager" in disc_src
+    assert "_omnivoice._tcp." in disc_src
+    assert "registerServiceInfoCallback" in disc_src
+    assert "resolveService" in disc_src
+    assert "discoverMatchingHub" in disc_src
+    assert "pingHealth" in disc_src
+    assert "Authorization" not in disc_src
+
+    assert "LanHubDiscoveryManager" in main_src
+    assert "LanHubDiscoveryManager" in fg_src
+    assert "discoverMatchingHub" in fg_src
 
 
 def test_android_tls_pinning_streamable_http_sse_and_envelope_parity() -> None:

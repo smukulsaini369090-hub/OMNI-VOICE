@@ -44,6 +44,7 @@ from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.desktop_health import probe_interactive_desktop
 from core_hub.key_manager import normalize_and_repair_key
 from core_hub.mcp_router import build_host_stdio_spoke_client
+from core_hub.mdns_advertiser import MdnsHubAdvertiser, reload_active_ssl_context
 from core_hub.memory_store import (
     CustomPrivacyRuleRecord,
     CustomRssFeedRecord,
@@ -322,6 +323,7 @@ def create_app(
     orchestrator: OmniOrchestrator | None = None,
     dotenv_path: Path | None = None,
     probe_keys_on_start: bool | None = None,
+    enable_mdns_on_start: bool | None = None,
     shutdown_handler: Callable[[], Any] | None = None,
 ) -> FastAPI:
     """Create the FastAPI Core Hub exposing /, /health, /mcp, /admin/reload-keys, /ws/audio."""
@@ -333,10 +335,16 @@ def create_app(
         if probe_keys_on_start is None
         else probe_keys_on_start
     )
+    should_start_mdns = (
+        (should_probe_startup and cfg.enable_mdns_discovery)
+        if enable_mdns_on_start is None
+        else enable_mdns_on_start
+    )
     mcp_sessions = _McpSessionStore(ttl_seconds=float(max(300, cfg.ephemeral_token_ttl_seconds)))
     cached_audio_probe: list[DeviceProbeResult | None] = [None]
     desktop_audio_holder: list[DesktopAudioEngine | None] = [None]
     hotkey_holder: list[DesktopHotkeyManager | None] = [None]
+    mdns_advertiser_holder: list[MdnsHubAdvertiser | None] = [None]
     desktop_audio_error: list[str | None] = [None]
     selected_devices: dict[str, str | None] = {
         "input": cfg.input_device,
@@ -367,6 +375,40 @@ def create_app(
             return cfg.ca_cert_path
         fallback = Path("certs/ca.crt")
         return fallback if fallback.is_file() else None
+
+    def _mdns_snapshot() -> dict[str, Any]:
+        adv = mdns_advertiser_holder[0]
+        if adv is not None:
+            return adv.snapshot()
+        return {
+            "active": False,
+            "serviceType": "_omnivoice._tcp",
+            "instanceName": None,
+            "port": cfg.hub_port,
+            "advertisedIps": [],
+            "caSha256Fingerprint": None,
+            "lastError": None,
+        }
+
+    async def _on_lan_ip_drift(new_ips: tuple[str, ...]) -> None:
+        ca_path = _resolve_ca_cert_path()
+        certs_dir = ca_path.parent if ca_path is not None else Path("certs")
+        if not (certs_dir / "ca.crt").is_file():
+            return
+        try:
+            await asyncio.to_thread(
+                ensure_pairing_tls_certs,
+                certs_dir,
+                candidate_ips=new_ips,
+            )
+            reloaded = await asyncio.to_thread(reload_active_ssl_context)
+            _LOGGER.info(
+                "hub.tls_san_refreshed_on_ip_drift",
+                ips=list(new_ips),
+                ssl_reloaded=reloaded,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("hub.tls_san_refresh_failed", error=str(exc))
 
     def _is_tls_ready() -> bool:
         ca_path = _resolve_ca_cert_path()
@@ -476,6 +518,7 @@ def create_app(
         snap["androidAudioConnected"] = bool(active_android_audio_ids)
         snap["androidAudioClients"] = len(active_android_audio_ids)
         snap["activeAudioRoute"] = _active_audio_route_label()
+        snap["mdns"] = _mdns_snapshot()
         snap["version"] = get_app_version()
         return snap
 
@@ -701,6 +744,18 @@ def create_app(
                 hk.start(asyncio.get_running_loop())
                 hotkey_holder[0] = hk
 
+            if should_start_mdns:
+                mdns_adv = MdnsHubAdvertiser(
+                    port=cfg.hub_port,
+                    ca_cert_path=_resolve_ca_cert_path(),
+                    tls_enabled=_is_tls_ready() or listener_tls_active[0],
+                    version=get_app_version(),
+                    on_ip_change=_on_lan_ip_drift,
+                    refresh_interval_s=cfg.mdns_refresh_interval_s,
+                )
+                mdns_advertiser_holder[0] = mdns_adv
+                await mdns_adv.start()
+
             yield
         finally:
             hub_closing[0] = True
@@ -717,6 +772,11 @@ def create_app(
                 with contextlib.suppress(BaseException):
                     await task
             probe_bg_tasks.clear()
+            mdns_adv_stop = mdns_advertiser_holder[0]
+            if mdns_adv_stop is not None:
+                mdns_advertiser_holder[0] = None
+                with contextlib.suppress(Exception):
+                    await mdns_adv_stop.stop()
             with contextlib.suppress(Exception):
                 mcp_sessions.close_all()
             if owns_orchestrator or active_orchestrator.memory_store.is_initialized:
@@ -843,6 +903,7 @@ def create_app(
             "pairingActive": pairing_manager.is_active(),
             "pairingRemainingS": pairing_manager.remaining_seconds(),
             "tlsEnabled": _is_tls_ready(),
+            "mdns": _mdns_snapshot(),
             "audio": {
                 "audioAvailable": audio_probe.audio_available,
                 "inputCount": len(audio_probe.input_devices),

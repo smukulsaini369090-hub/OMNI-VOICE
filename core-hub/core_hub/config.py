@@ -198,6 +198,9 @@ class HubSettings(BaseModel):
     auto_connect_live: bool = Field(default=False)
     enable_background_triage: bool = Field(default=False)
     enable_hotkeys: bool = Field(default=False)
+    hub_port: int = Field(default=8765, ge=1, le=65535)
+    enable_mdns_discovery: bool = Field(default=True)
+    mdns_refresh_interval_s: float = Field(default=15.0, ge=0.05, le=300.0)
     allow_safe_unlisted_app_launch: bool = Field(default=True)
     audio_profile: AudioProfile = Field(default=AudioProfile.HEADPHONES_FULL_DUPLEX)
     listening_mode: ListeningMode = Field(default=ListeningMode.WAKE_WORD)
@@ -330,6 +333,9 @@ class HubSettings(BaseModel):
         headphone_timeout_s = float(
             _env_or_default("OMNI_HEADPHONE_CONFIRMATION_TIMEOUT_S", "20.0")
         )
+        hub_port = int(_env_or_default("OMNI_HUB_PORT", "8765"))
+        enable_mdns = _parse_bool_env(os.environ.get("OMNI_ENABLE_MDNS"), True)
+        mdns_refresh_s = float(_env_or_default("OMNI_MDNS_REFRESH_S", "15.0"))
 
         return cls(
             primary_model=primary,
@@ -356,6 +362,9 @@ class HubSettings(BaseModel):
             auto_connect_live=auto_live,
             enable_background_triage=bg_triage,
             enable_hotkeys=hotkeys,
+            hub_port=hub_port,
+            enable_mdns_discovery=enable_mdns,
+            mdns_refresh_interval_s=mdns_refresh_s,
             allow_safe_unlisted_app_launch=allow_dynamic_launch,
             audio_profile=AudioProfile(audio_prof_raw),
             listening_mode=ListeningMode(listen_mode_raw),

@@ -91,12 +91,15 @@ class MainActivity : AppCompatActivity() {
     private val qrScanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val rawScan = result.data?.getStringExtra("SCAN_RESULT")
+        val rawScan = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_RESULT)
+            ?: result.data?.getStringExtra("SCAN_RESULT")
             ?: result.data?.getStringExtra(Intent.EXTRA_TEXT)
             ?: result.data?.dataString
         if (!rawScan.isNullOrBlank()) {
             pairingJsonInput.setText(rawScan)
             applyPairingJson(rawScan)
+        } else if (result.resultCode == RESULT_CANCELED) {
+            pairingStatusText.text = "QR scan canceled."
         } else {
             pairingStatusText.text = "No QR payload returned; paste JSON payload below."
         }
@@ -166,6 +169,13 @@ class MainActivity : AppCompatActivity() {
         }
         styleSecondaryButton(pingBtn)
         statusCard.content.addView(pingBtn, fullWidthParams(top = 8))
+
+        val findHubBtn = MaterialButton(this).apply {
+            text = "Auto-Find Hub on Wi-Fi"
+            setOnClickListener { findHubOnLan(autoStarted = false) }
+        }
+        styleSecondaryButton(findHubBtn)
+        statusCard.content.addView(findHubBtn, fullWidthParams(top = 8))
 
         healthStatusText = TextView(this).apply {
             text = "Health check not run yet."
@@ -262,6 +272,39 @@ class MainActivity : AppCompatActivity() {
         styleSecondaryButton(saveBtn)
         configCard.content.addView(saveBtn, fullWidthParams(top = 12))
         container.addView(configCard.card, fullWidthParams(top = 14))
+
+        lifecycleScope.launch {
+            VoiceForegroundService.discoveredHubUrl.collect { updated ->
+                if (!updated.isNullOrBlank()) {
+                    val justUrl = updated.substringBefore(" (").trim()
+                    if (justUrl.startsWith("https://")) {
+                        hubUrlInput.setText(justUrl)
+                        pairingStatusText.text = "Auto-updated Hub URL: $updated"
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            val savedUrl = prefs.getString(KEY_HUB_URL, "").orEmpty().trim()
+            val caPem = prefs.getString(KEY_PAIRED_CA_PEM, null)
+            val caSha256 = prefs.getString(KEY_CA_SHA256, null)
+            if (!caPem.isNullOrBlank() && !caSha256.isNullOrBlank()) {
+                val reachable = if (savedUrl.startsWith("https://")) {
+                    runCatching {
+                        McpStreamableHttpClient.pingHealth(
+                            hubHttpsUrl = savedUrl,
+                            pairedCaPem = caPem,
+                            expectedSha256Fingerprint = caSha256,
+                        )
+                    }.isSuccess
+                } else {
+                    false
+                }
+                if (!reachable) {
+                    findHubOnLan(autoStarted = true)
+                }
+            }
+        }
 
         // Permissions & OS Bridges Card
         val permCard = createSectionCard(
@@ -421,12 +464,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchQrScanner() {
-        val zxingIntent = Intent("com.google.zxing.client.android.SCAN").apply {
-            putExtra("SCAN_MODE", "QR_CODE_MODE")
+        val scannerIntent = Intent(this, QrScannerActivity::class.java)
+        qrScanLauncher.launch(scannerIntent)
+    }
+
+    private fun findHubOnLan(autoStarted: Boolean) {
+        val caPem = prefs.getString(KEY_PAIRED_CA_PEM, null)
+        val caSha256 = prefs.getString(KEY_CA_SHA256, null)
+        val currentUrl = hubUrlInput.text?.toString().orEmpty().trim()
+        if (caPem.isNullOrBlank() || caSha256.isNullOrBlank()) {
+            if (!autoStarted) {
+                healthStatusText.text =
+                    "Pair once via Scan Pairing QR Code (or Pin Dev CA) first so LAN discovery can verify the Hub certificate."
+            }
+            return
         }
-        runCatching { qrScanLauncher.launch(zxingIntent) }.onFailure {
-            pairingStatusText.text =
-                "No standalone QR scanner app found; scan QR with camera and paste JSON above."
+        healthStatusText.text = "Scanning Wi-Fi (_omnivoice._tcp + pinned TLS)..."
+        lifecycleScope.launch {
+            val found = LanHubDiscoveryManager.discoverMatchingHub(
+                context = applicationContext,
+                pairedCaPem = caPem,
+                caSha256Fingerprint = caSha256,
+                currentConfiguredUrl = currentUrl,
+            )
+            if (found != null) {
+                hubUrlInput.setText(found.hubBaseUrl)
+                persistConfig()
+                pairingStatusText.text = "Auto-discovered Hub (${found.source}) -> ${found.hubBaseUrl}"
+                healthStatusText.text = "Hub Reachable (${found.source}): ${found.hubBaseUrl}"
+                if (VoiceForegroundService.isServiceRunning.value) {
+                    val updateIntent = Intent(this@MainActivity, VoiceForegroundService::class.java).apply {
+                        action = VoiceForegroundService.ACTION_RECONNECT_HUB
+                    }
+                    ContextCompat.startForegroundService(this@MainActivity, updateIntent)
+                }
+            } else if (!autoStarted) {
+                healthStatusText.text =
+                    "No pinned OMNI-VOICE Hub found on current Wi-Fi/Hotspot. Check PC app is running and on same network."
+            }
         }
     }
 

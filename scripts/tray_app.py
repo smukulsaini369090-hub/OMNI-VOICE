@@ -856,10 +856,11 @@ def _spawn_hidden_hub(
     else:
         env["OMNI_ENABLE_DESKTOP_AUDIO"] = "false"
 
+    env["OMNI_HUB_PORT"] = str(port)
     cmd = [
         str(py_exe),
         "-m",
-        "uvicorn",
+        "core_hub.server",
         "core_hub.app:create_app",
         "--factory",
         "--no-proxy-headers",

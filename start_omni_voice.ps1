@@ -169,8 +169,9 @@ if ($SmokeOnly) {
     exit 0
 }
 
+$env:OMNI_HUB_PORT = "$Port"
 $uvicornArgs = @(
-    "-m", "uvicorn",
+    "-m", "core_hub.server",
     "core_hub.app:create_app",
     "--factory",
     "--no-proxy-headers",

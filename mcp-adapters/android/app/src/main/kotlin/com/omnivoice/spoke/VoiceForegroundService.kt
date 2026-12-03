@@ -10,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Binder
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -32,6 +35,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class VoiceForegroundService : Service() {
 
@@ -61,10 +66,19 @@ class VoiceForegroundService : Service() {
     private var uplinkLoopJob: Job? = null
     @Volatile
     private var serverRequestStreamJob: Job? = null
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val lastDiscoveryAttemptMs = AtomicLong(0L)
+    private val discoveryInProgress = AtomicBoolean(false)
+    private val activeBaseUrl = AtomicReference<String?>(null)
+    private val activeBearerToken = AtomicReference<String?>(null)
+    private val activePairedCaPem = AtomicReference<String?>(null)
+    private val activeCaSha256 = AtomicReference<String?>(null)
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerNetworkChangeCallback()
         wakeWordBridge = WakeWordBridge()
         audioStreamEngine = AudioStreamEngine { pcmFrame640 ->
             val transition = wakeWordBridge.processPcmFrame(pcmFrame640)
@@ -96,6 +110,18 @@ class VoiceForegroundService : Service() {
             ACTION_STOP_SPOKE -> {
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_RECONNECT_HUB -> {
+                val stored = readEncryptedHubConfig()
+                if (!stored.hubUrl.isNullOrBlank() && !stored.bearerToken.isNullOrBlank()) {
+                    configureHubConnection(
+                        endpointUrl = stored.hubUrl,
+                        bearerToken = stored.bearerToken,
+                        pairedCaPem = stored.caPem,
+                        caSha256Fingerprint = stored.caSha256,
+                    )
+                }
+                return START_STICKY
             }
         }
 
@@ -171,6 +197,10 @@ class VoiceForegroundService : Service() {
         pairedCaPem: String? = null,
         caSha256Fingerprint: String? = null,
     ) {
+        activeBaseUrl.set(LanHubDiscoveryManager.normalizeCandidateBaseUrl(endpointUrl) ?: endpointUrl.trim())
+        activeBearerToken.set(bearerToken)
+        activePairedCaPem.set(pairedCaPem)
+        activeCaSha256.set(caSha256Fingerprint)
         val mcpUrl = deriveMcpEndpointUrl(endpointUrl)
         serviceScope.launch(Dispatchers.IO) {
             val sharedTlsClient = runCatching {
@@ -209,9 +239,19 @@ class VoiceForegroundService : Service() {
                 onDownlinkPcm = { pcm24k ->
                     audioStreamEngine.enqueuePlayback(pcm24k)
                 },
-                onStateChanged = { state, _ ->
+                onStateChanged = { state, reason ->
                     wsStatusState.value = state
                     refreshForegroundNotification()
+                    if (
+                        LanHubDiscoveryManager.shouldAutoRecoverDiscovery(
+                            wsState = state,
+                            errorReason = reason,
+                            pairedCaPem = activePairedCaPem.get(),
+                            caSha256Fingerprint = activeCaSha256.get(),
+                        )
+                    ) {
+                        triggerAutoDiscoveryIfNeeded(reason ?: state.label)
+                    }
                 },
                 httpClient = sharedTlsClient,
                 onControlMessage = { rawMsg ->
@@ -220,6 +260,75 @@ class VoiceForegroundService : Service() {
             )
             audioWsClient = wsClient
             wsClient.connect()
+        }
+    }
+
+    private fun registerNetworkChangeCallback() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (running.get() && wsStatusState.value != WsConnectionState.CONNECTED) {
+                    triggerAutoDiscoveryIfNeeded("Wi-Fi / network changed")
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }
+    }
+
+    private fun triggerAutoDiscoveryIfNeeded(reason: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDiscoveryAttemptMs.get() < 12_000L) return
+        val stored = readEncryptedHubConfig()
+        val bearer = activeBearerToken.get()?.takeIf { it.isNotBlank() } ?: stored.bearerToken
+        val caPem = activePairedCaPem.get()?.takeIf { it.isNotBlank() } ?: stored.caPem
+        val caSha = activeCaSha256.get()?.takeIf { it.isNotBlank() } ?: stored.caSha256
+        if (bearer.isNullOrBlank() || caPem.isNullOrBlank() || caSha.isNullOrBlank()) return
+        if (!discoveryInProgress.compareAndSet(false, true)) return
+        lastDiscoveryAttemptMs.set(now)
+
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val discovered = LanHubDiscoveryManager.discoverMatchingHub(
+                    context = applicationContext,
+                    pairedCaPem = caPem,
+                    caSha256Fingerprint = caSha,
+                    currentConfiguredUrl = activeBaseUrl.get() ?: stored.hubUrl,
+                ) ?: return@launch
+                val currentNorm = LanHubDiscoveryManager.normalizeCandidateBaseUrl(
+                    activeBaseUrl.get() ?: stored.hubUrl,
+                )
+                if (discovered.hubBaseUrl != currentNorm || wsStatusState.value != WsConnectionState.CONNECTED) {
+                    persistDiscoveredHubUrl(discovered.hubBaseUrl)
+                    discoveredUrlState.value = "${discovered.hubBaseUrl} (${discovered.source}: $reason)"
+                    configureHubConnection(
+                        endpointUrl = discovered.hubBaseUrl,
+                        bearerToken = bearer,
+                        pairedCaPem = caPem,
+                        caSha256Fingerprint = caSha,
+                    )
+                }
+            } finally {
+                discoveryInProgress.set(false)
+            }
+        }
+    }
+
+    private fun persistDiscoveredHubUrl(newBaseUrl: String) {
+        runCatching {
+            val masterKey = MasterKey.Builder(applicationContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            val prefs = EncryptedSharedPreferences.create(
+                applicationContext,
+                PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+            prefs.edit().putString(KEY_HUB_URL, newBaseUrl).apply()
         }
     }
 
@@ -277,6 +386,11 @@ class VoiceForegroundService : Service() {
         directTalkEnabled.set(false)
         serviceRunningState.value = false
         wsStatusState.value = WsConnectionState.DISCONNECTED
+        networkCallback?.let { cb ->
+            networkCallback = null
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
         serverRequestStreamJob?.cancel()
         serverRequestStreamJob = null
         uplinkLoopJob?.cancel()
@@ -368,6 +482,7 @@ class VoiceForegroundService : Service() {
         const val NOTIFICATION_ID: Int = 1001
         const val ACTION_TOGGLE_MUTE: String = "com.omnivoice.spoke.ACTION_TOGGLE_MUTE"
         const val ACTION_STOP_SPOKE: String = "com.omnivoice.spoke.ACTION_STOP_SPOKE"
+        const val ACTION_RECONNECT_HUB: String = "com.omnivoice.spoke.ACTION_RECONNECT_HUB"
         const val EXTRA_HUB_MCP_URL: String = "extra_hub_mcp_url"
         const val EXTRA_BEARER_TOKEN: String = "extra_bearer_token"
         const val EXTRA_PAIRED_CA_PEM: String = "extra_paired_ca_pem"
@@ -381,9 +496,11 @@ class VoiceForegroundService : Service() {
 
         private val serviceRunningState = MutableStateFlow(false)
         private val wsStatusState = MutableStateFlow(WsConnectionState.DISCONNECTED)
+        private val discoveredUrlState = MutableStateFlow<String?>(null)
 
         val isServiceRunning: StateFlow<Boolean> = serviceRunningState.asStateFlow()
         val wsConnectionStatus: StateFlow<WsConnectionState> = wsStatusState.asStateFlow()
+        val discoveredHubUrl: StateFlow<String?> = discoveredUrlState.asStateFlow()
 
         fun shouldStreamUplinkFrame(
             wakeActive: Boolean,
