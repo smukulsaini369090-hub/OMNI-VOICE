@@ -525,9 +525,15 @@ def click_screen_coordinates_win32(x: int, y: int, click_type: str = "single") -
     try:
         hwnd = int(win32gui.WindowFromPoint((x, y)))
         if hwnd:
-            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            root_hwnd = int(win32gui.GetAncestor(hwnd, 2) or hwnd)
+            _, pid = win32process.GetWindowThreadProcessId(root_hwnd)
             if pid > 0:
                 _ = psutil.Process(pid).name()
+            fg_hwnd = int(win32gui.GetForegroundWindow() or 0)
+            if root_hwnd and root_hwnd != fg_hwnd:
+                with suppress(Exception):
+                    win32gui.SetForegroundWindow(root_hwnd)
+                    time.sleep(0.03)
     except psutil.AccessDenied as exc:
         raise WindowsToolError(
             ToolErrorCode.PERMISSION_REQUIRED,
@@ -539,6 +545,7 @@ def click_screen_coordinates_win32(x: int, y: int, click_type: str = "single") -
 
     try:
         win32api.SetCursorPos((x, y))
+        time.sleep(0.015)
         if click_type == ClickType.RIGHT.value:
             win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, x, y, 0, 0)
             win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, x, y, 0, 0)
@@ -748,12 +755,26 @@ def _default_window_actor(hwnd: int, action: str) -> bool:
                         "Target window is elevated and blocked by Windows UIPI",
                         remediation_hint="Focus or run Core Hub with matching elevation.",
                     ) from exc
-                with com_thread_scope():
-                    import uiautomation as auto
+                try:
+                    with com_thread_scope():
+                        import uiautomation as auto
 
-                    ctrl = auto.ControlFromHandle(hwnd)
-                    if ctrl is not None:
-                        ctrl.SetFocus()
+                        ctrl = auto.ControlFromHandle(hwnd)
+                        if ctrl is not None:
+                            ctrl.SetFocus()
+                except Exception as uia_exc:
+                    if _is_uipi_access_denied(uia_exc):
+                        raise WindowsToolError(
+                            ToolErrorCode.PERMISSION_REQUIRED,
+                            "Target window is elevated and blocked by Windows UIPI",
+                            remediation_hint="Focus or run Core Hub with matching elevation.",
+                        ) from uia_exc
+                    _LOGGER.debug(
+                        "window_focus_uia_fallback_failed",
+                        hwnd=hwnd,
+                        error=str(uia_exc),
+                    )
+                    return False
             return True
         if action == AppFocusAction.MINIMIZE.value:
             win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
@@ -861,8 +882,12 @@ def _find_browser_tab_node(
     while queue and visited < 400:
         ctrl, depth = queue.popleft()
         visited += 1
-        role = str(getattr(ctrl, "ControlTypeName", "") or "")
-        ctype = getattr(ctrl, "ControlType", 0)
+        try:
+            role = str(getattr(ctrl, "ControlTypeName", "") or "")
+            ctype = getattr(ctrl, "ControlType", 0)
+        except Exception as exc:
+            _LOGGER.debug("tab_walk_node_skipped", error=str(exc))
+            continue
         if role == "DocumentControl" or ctype == 50030:
             continue
         if role == "TabItemControl" or ctype == 50019:
@@ -981,6 +1006,9 @@ def _try_uia_close_or_select_tab(
                 except Exception as exc:
                     _LOGGER.debug("tab_select_for_ctrl_w_skipped", error=str(exc))
             return "selected", tab_title
+        except Exception as exc:
+            _LOGGER.debug("uia_tab_probe_failed", hwnd=browser_win.hwnd, error=str(exc))
+            return "not_found", None
         finally:
             del inv, sel, close_btn, tab_ctrl, matched_tab, root
 
@@ -1044,10 +1072,15 @@ def _default_browser_tab_actor(
                                     select_fn()
                         except Exception as exc:
                             _LOGGER.debug("tab_select_for_ctrl_w_skipped", error=str(exc))
-                    _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value)
+                    if not _default_window_actor(
+                        browser_win.hwnd, AppFocusAction.FOCUS.value
+                    ):
+                        return None
                     time.sleep(0.06)
                     _send_ctrl_w()
                     return tab_title
+        except Exception as exc:
+            _LOGGER.debug("browser_tab_actor_uia_failed", hwnd=browser_win.hwnd, error=str(exc))
         finally:
             del inv, sel, close_btn, tab_ctrl, matched_tab, root
 
@@ -1060,7 +1093,8 @@ def _default_browser_tab_actor(
     if not active_matches:
         return None
 
-    _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value)
+    if not _default_window_actor(browser_win.hwnd, AppFocusAction.FOCUS.value):
+        return None
     if action == AppFocusAction.CLOSE.value:
         time.sleep(0.06)
         _send_ctrl_w()
@@ -1135,6 +1169,11 @@ def _is_non_app_shell_window(win: WindowSnapshot) -> bool:
     return win.title.strip().lower() in _NON_APP_SHELL_TITLES
 
 
+_GENERIC_BROWSER_QUERIES: frozenset[str] = frozenset(
+    {"browser", "webbrowser", "web browser", "ब्राउज़र", "ब्राउजर"}
+)
+
+
 def _matches_app_window(win: WindowSnapshot, query: str) -> bool:
     """Return True when win is a genuine user window matching raw/canonical app query."""
     if _is_non_app_shell_window(win):
@@ -1142,6 +1181,8 @@ def _matches_app_window(win: WindowSnapshot, query: str) -> bool:
     raw_needle = query.strip().lower()
     canon_needle = canonicalize_app_alias(query).lower()
     compact_canon = _compact_app_key(canon_needle)
+    if raw_needle in _GENERIC_BROWSER_QUERIES or compact_canon in _GENERIC_BROWSER_QUERIES:
+        return _normalize_stem(win.process_name) in _BROWSER_PROCESS_STEMS
     title_low = win.title.lower()
     proc_low = win.process_name.lower()
     title_compact = _compact_app_key(title_low)

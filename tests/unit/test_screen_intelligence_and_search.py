@@ -828,3 +828,98 @@ async def test_orchestrator_probes_foreground_on_demand_for_sensitive_tools(
         assert tool_responses[-1]["result"]["ok"] is True
     finally:
         await orch.close()
+
+
+async def test_screen_find_text_normalizes_ampersand_and_prefers_clickable_button_over_text() -> (
+    None
+):
+    """'Setup and Diagnostics' matches 'Setup & Diagnostics' and prefers UIA ButtonControl."""
+    clicks: list[tuple[int, int, str]] = []
+    nodes = [
+        UiNodeSnapshot(
+            "n_heading", "TextControl", "Setup and Diagnostics", True, [40, 30, 260, 60]
+        ),
+        UiNodeSnapshot(
+            "n_btn", "ButtonControl", "Setup & Diagnostics", True, [40, 180, 260, 220]
+        ),
+    ]
+    fake_ocr_doc = OcrDocument(
+        text="Setup and Diagnostics\nSetup & Diagnostics",
+        lines=(
+            OcrLine(
+                text="Setup and Diagnostics",
+                words=(
+                    OcrWordBox("Setup", 40, 30, 50, 24),
+                    OcrWordBox("and", 95, 30, 35, 24),
+                    OcrWordBox("Diagnostics", 135, 30, 120, 24),
+                ),
+            ),
+            OcrLine(
+                text="Setup & Diagnostics",
+                words=(
+                    OcrWordBox("Setup", 40, 180, 50, 24),
+                    OcrWordBox("&", 95, 180, 20, 24),
+                    OcrWordBox("Diagnostics", 120, 180, 120, 24),
+                ),
+            ),
+        ),
+    )
+
+    async def fake_ocr(_img: Image.Image) -> OcrDocument:
+        return fake_ocr_doc
+
+    fg_snapshot = ("brave.exe", "OMNI-VOICE Console - Brave", (0, 0, 1280, 800))
+
+    # 1. With UIA + OCR combined, ButtonControl at y=200 must outrank TextControl/OCR at y=42.
+    ctrl = WindowsScreenIntelligenceController(
+        platform_name="win32",
+        foreground_bbox_provider=lambda: fg_snapshot,
+        deep_uia_scanner=lambda: list(nodes),
+        grab_region=lambda _b: Image.new("RGB", (1280, 800), (8, 12, 20)),
+        ocr_recognizer=fake_ocr,
+        coord_inspector=lambda _x, _y: ("brave.exe", "OMNI-VOICE Console - Brave"),
+        coord_clicker=lambda x, y, act: clicks.append((x, y, act)) or True,
+    )
+    out_btn = await ctrl.screen_find_text(
+        ScreenFindTextInput(query="Setup and Diagnostics", click=True)
+    )
+    assert out_btn.found is True
+    assert out_btn.clicked is True
+    assert out_btn.selected_match is not None
+    assert out_btn.selected_match.source == ScreenTextSource.ACCESSIBILITY_TREE
+    assert clicks[-1] == (150, 200, "single")
+
+    # 2. When UIA yields 0 nodes (deep DOM), OCR alone matches 'Setup & Diagnostics' via 'and'.
+    ocr_only_doc = OcrDocument(
+        text="Setup & Diagnostics",
+        lines=(
+            OcrLine(
+                text="Setup & Diagnostics",
+                words=(
+                    OcrWordBox("Setup", 40, 180, 50, 24),
+                    OcrWordBox("&", 95, 180, 20, 24),
+                    OcrWordBox("Diagnostics", 120, 180, 120, 24),
+                ),
+            ),
+        ),
+    )
+
+    async def fake_ocr_only(_img: Image.Image) -> OcrDocument:
+        return ocr_only_doc
+
+    ctrl_ocr = WindowsScreenIntelligenceController(
+        platform_name="win32",
+        foreground_bbox_provider=lambda: fg_snapshot,
+        deep_uia_scanner=lambda: [],
+        grab_region=lambda _b: Image.new("RGB", (1280, 800), (8, 12, 20)),
+        ocr_recognizer=fake_ocr_only,
+        coord_inspector=lambda _x, _y: ("brave.exe", "OMNI-VOICE Console - Brave"),
+        coord_clicker=lambda x, y, act: clicks.append((x, y, act)) or True,
+    )
+    out_ocr = await ctrl_ocr.screen_find_text(
+        ScreenFindTextInput(query="Setup and Diagnostics", click=True)
+    )
+    assert out_ocr.found is True
+    assert out_ocr.clicked is True
+    assert out_ocr.selected_match is not None
+    assert out_ocr.selected_match.source == ScreenTextSource.SCREEN_OCR

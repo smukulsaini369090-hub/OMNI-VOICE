@@ -508,3 +508,29 @@ async def test_explorer_ignores_program_manager_and_focuses_real_windows_uwp_app
     res_ig = await ctrl.app_launch(AppLaunchInput(appIdentifier="Instagram"))
     assert res_ig.window_title == "Instagram (web in Brave)"
     assert focused_hwnds == [(31, "focus")]
+
+
+async def test_generic_browser_query_focuses_and_maximizes_open_browser_window() -> None:
+    """Generic targetQuery='browser' or 'web browser' matches open Brave/Chrome/Edge windows."""
+    actions: list[tuple[int, str]] = []
+    windows_pool = [
+        WindowSnapshot(10, "Program Manager", "explorer.exe", (0, 0, 1920, 1080)),
+        WindowSnapshot(20, "YouTube", "brave.exe", (40, 40, 1280, 800)),
+    ]
+    ctrl = WindowsUiaController(
+        window_lister=lambda: list(windows_pool),
+        window_actor=lambda hwnd, act: actions.append((hwnd, act)) or True,
+    )
+
+    res_max = await ctrl.app_focus(
+        AppFocusInput(targetQuery="browser", action=AppFocusAction.MAXIMIZE)
+    )
+    assert res_max.applied is True
+    assert res_max.matched_process == "brave.exe"
+    assert actions[-1] == (20, "maximize")
+
+    res_min = await ctrl.app_focus(
+        AppFocusInput(targetQuery="web browser", action=AppFocusAction.MINIMIZE)
+    )
+    assert res_min.applied is True
+    assert actions[-1] == (20, "minimize")

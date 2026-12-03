@@ -62,6 +62,7 @@ class RawScreenTextMatch:
     center: tuple[int, int]
     source: ScreenTextSource
     rank: int
+    is_clickable: bool = False
 
 
 def parse_winrt_ocr_json(raw_json: str) -> OcrDocument:
@@ -95,6 +96,15 @@ def parse_winrt_ocr_json(raw_json: str) -> OcrDocument:
 
 def _normalize_token(token: str, match_case: bool) -> str:
     return token if match_case else token.lower()
+
+
+def normalize_screen_search_text(text: str, *, match_case: bool = False) -> str:
+    """Normalize whitespace and '&' vs 'and' connectors for resilient UI/OCR matching."""
+    collapsed = " ".join(text.strip().split())
+    if not match_case:
+        collapsed = collapsed.lower()
+    replaced = re.sub(r"\s*&\s*", " and ", collapsed)
+    return " ".join(replaced.split())
 
 
 def _strip_outer_punct(text: str) -> str:
@@ -140,6 +150,8 @@ def find_text_matches_in_ocr(
         return []
     q_tokens = q_clean.split(" ")
     q_norm = _normalize_token(q_clean, match_case)
+    q_norm_conn = normalize_screen_search_text(q_clean, match_case=match_case)
+    q_conn_tokens = q_norm_conn.split(" ")
     q_tokens_norm = [_normalize_token(_strip_outer_punct(t) or t, match_case) for t in q_tokens]
     n_tok = len(q_tokens_norm)
 
@@ -154,6 +166,9 @@ def find_text_matches_in_ocr(
             for start in range(len(words) - n_tok + 1):
                 span = words[start : start + n_tok]
                 span_raw_text = " ".join(w.text for w in span)
+                span_conn_tokens = normalize_screen_search_text(
+                    span_raw_text, match_case=match_case
+                ).split(" ")
                 span_clean = [
                     _normalize_token(_strip_outer_punct(w.text) or w.text, match_case)
                     for w in span
@@ -163,11 +178,16 @@ def find_text_matches_in_ocr(
                 rank: int | None = None
                 if span_exact == [_normalize_token(t, match_case) for t in q_tokens]:
                     rank = 0
-                elif span_clean == q_tokens_norm:
+                elif span_clean == q_tokens_norm or span_conn_tokens == q_conn_tokens:
                     rank = 1
                 elif n_tok == 1 and q_norm in _normalize_token(span[0].text, match_case):
                     rank = 2 if _normalize_token(span[0].text, match_case).startswith(q_norm) else 3
-                elif n_tok > 1 and q_norm in _normalize_token(span_raw_text, match_case):
+                elif n_tok > 1 and (
+                    q_norm in _normalize_token(span_raw_text, match_case)
+                    or q_norm_conn in normalize_screen_search_text(
+                        span_raw_text, match_case=match_case
+                    )
+                ):
                     rank = 2
 
                 if rank is not None:
@@ -195,9 +215,10 @@ def find_text_matches_in_ocr(
                         )
                     )
 
-        # 2. Whole-line substring fallback (helps when OCR splits/merges punctuation unexpectedly).
+        # 2. Whole-line substring fallback (helps when OCR splits/merges punctuation/&).
         line_norm = _normalize_token(line.text, match_case)
-        if q_norm in line_norm:
+        line_conn = normalize_screen_search_text(line.text, match_case=match_case)
+        if q_norm in line_norm or q_norm_conn in line_conn:
             min_x = min(w.x for w in words)
             min_y = min(w.y for w in words)
             max_r = max(w.x + w.w for w in words)

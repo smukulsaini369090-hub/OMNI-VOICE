@@ -603,3 +603,30 @@ async def test_window_lister_clears_stale_win32_lasterror_and_non_retryable_miss
         )
     assert exc_info.value.code == ToolErrorCode.TARGET_NOT_FOUND
     assert exc_info.value.retryable is False
+
+
+async def test_uia_tab_probe_degrades_gracefully_on_transient_com_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient UIA COM failures while probing browser tabs must return not_found, not crash."""
+    import contextlib
+    import sys
+
+    from omni_mcp_windows import uia_control
+
+    class _BrokenAuto:
+        @staticmethod
+        def ControlFromHandle(_hwnd: int) -> Any:
+            raise OSError("Transient COM RPC_E_CANTCALLOUT_ININPUTSYNCCALL")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "uiautomation", _BrokenAuto())
+    monkeypatch.setattr(uia_control, "com_thread_scope", contextlib.nullcontext)
+
+    win = WindowSnapshot(909, "YouTube - Brave", "brave.exe", (0, 0, 1280, 800))
+    status, title = uia_control._try_uia_close_or_select_tab(win, "youtube")
+    assert status == "not_found"
+    assert title is None
+
+    tab_res = uia_control._default_browser_tab_actor(win, "youtube", "close")
+    assert tab_res is None or "YouTube" in tab_res

@@ -66,6 +66,7 @@ from omni_mcp_windows.win_ocr import (
     OcrDocument,
     RawScreenTextMatch,
     find_text_matches_in_ocr,
+    normalize_screen_search_text,
     run_winrt_ocr_on_image,
 )
 
@@ -122,6 +123,7 @@ def find_text_in_uia_nodes(
     if not q_clean:
         return []
     q_cmp = q_clean if match_case else q_clean.lower()
+    q_conn = normalize_screen_search_text(q_clean, match_case=match_case)
 
     candidates: list[RawScreenTextMatch] = []
     for node in nodes:
@@ -131,16 +133,18 @@ def find_text_in_uia_nodes(
         if not raw_label:
             continue
         lbl_cmp = raw_label if match_case else raw_label.lower()
-        if q_cmp not in lbl_cmp:
+        lbl_conn = normalize_screen_search_text(raw_label, match_case=match_case)
+        if q_cmp not in lbl_cmp and q_conn not in lbl_conn:
             continue
 
-        if lbl_cmp == q_cmp:
+        if lbl_cmp == q_cmp or lbl_conn == q_conn:
             rank = 0
-        elif lbl_cmp.startswith(q_cmp):
+        elif lbl_cmp.startswith(q_cmp) or lbl_conn.startswith(q_conn):
             rank = 1
         else:
             rank = 2
 
+        clickable = node.role.strip().lower() in _SEARCH_BUTTON_ROLES
         left, top, right, bottom = node.bounds
         candidates.append(
             RawScreenTextMatch(
@@ -149,10 +153,13 @@ def find_text_in_uia_nodes(
                 center=((left + right) // 2, (top + bottom) // 2),
                 source=ScreenTextSource.ACCESSIBILITY_TREE,
                 rank=rank,
+                is_clickable=clickable,
             )
         )
 
-    candidates.sort(key=lambda item: (item.rank, item.bounds[1], item.bounds[0]))
+    candidates.sort(
+        key=lambda item: (0 if item.is_clickable else 1, item.rank, item.bounds[1], item.bounds[0])
+    )
     return candidates[:max_results]
 
 
@@ -161,10 +168,25 @@ def merge_screen_text_matches(
     ocr_hits: list[RawScreenTextMatch],
     *,
     max_results: int = 10,
+    prefer_clickable: bool = False,
 ) -> list[RawScreenTextMatch]:
     """Merge UIA and WinRT OCR hits cleanly while deduplicating overlapping coordinates."""
-    combined = [*ocr_hits, *uia_hits]
-    combined.sort(key=lambda item: (item.rank, item.bounds[1], item.bounds[0]))
+    combined = [*uia_hits, *ocr_hits] if prefer_clickable else [*ocr_hits, *uia_hits]
+    combined.sort(
+        key=(
+            (
+                lambda item: (
+                    0 if item.is_clickable else 1,
+                    item.rank,
+                    0 if item.source == ScreenTextSource.ACCESSIBILITY_TREE else 1,
+                    item.bounds[1],
+                    item.bounds[0],
+                )
+            )
+            if prefer_clickable
+            else (lambda item: (item.rank, item.bounds[1], item.bounds[0]))
+        )
+    )
     merged: list[RawScreenTextMatch] = []
     for item in combined:
         cx, cy = item.center
@@ -256,6 +278,7 @@ class WindowsScreenIntelligenceController:
         bbox: tuple[int, int, int, int] | None,
         match_case: bool = False,
         uia_nodes: list[UiNodeSnapshot] | None = None,
+        prefer_clickable: bool = False,
     ) -> list[RawScreenTextMatch]:
         nodes = uia_nodes
         if nodes is None:
@@ -305,7 +328,12 @@ class WindowsScreenIntelligenceController:
                         f"Screen text OCR lookup failed: {exc}",
                     ) from exc
 
-        return merge_screen_text_matches(uia_hits, ocr_hits, max_results=10)
+        return merge_screen_text_matches(
+            uia_hits,
+            ocr_hits,
+            max_results=10,
+            prefer_clickable=prefer_clickable,
+        )
 
     def _assert_click_target_policy(
         self,
@@ -360,7 +388,12 @@ class WindowsScreenIntelligenceController:
         proc_name, window_title, bbox = await asyncio.to_thread(self._foreground_bbox_provider)
         if not self._privacy_filter.check_window(proc_name, window_title).allowed:
             return False, None
-        matches = await self._collect_uia_and_ocr_matches(label_query, bbox=bbox, match_case=False)
+        matches = await self._collect_uia_and_ocr_matches(
+            label_query,
+            bbox=bbox,
+            match_case=False,
+            prefer_clickable=True,
+        )
         if not matches:
             return False, None
         hit = matches[0]
@@ -420,6 +453,7 @@ class WindowsScreenIntelligenceController:
             params.query,
             bbox=bbox,
             match_case=params.match_case,
+            prefer_clickable=params.click,
         )
 
         quarantined_matches = [

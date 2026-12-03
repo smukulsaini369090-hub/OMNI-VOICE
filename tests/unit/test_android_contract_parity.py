@@ -620,3 +620,49 @@ def test_android_registry_a11y_notifications_security_and_manifest_hardening() -
     assert "isError" in kotlin_test_src
 
 
+def test_android_launcher_icon_and_aec_voice_communication_routing() -> None:
+    import struct
+
+    audio_src = (SPOKE_SRC / "AudioStreamEngine.kt").read_text(encoding="utf-8")
+    fg_src = (SPOKE_SRC / "VoiceForegroundService.kt").read_text(encoding="utf-8")
+    assert "AudioAttributes.USAGE_VOICE_COMMUNICATION" in audio_src
+    assert "AudioAttributes.USAGE_ASSISTANT" not in audio_src
+    assert "R.drawable.ic_stat_omni_voice" in fg_src
+
+    manifest_root = DefusedET.fromstring(MANIFEST_PATH.read_text(encoding="utf-8"))
+    application = manifest_root.find("application")
+    assert application is not None
+    assert application.attrib.get(f"{ANDROID_NS}icon") == "@mipmap/ic_launcher"
+    assert application.attrib.get(f"{ANDROID_NS}roundIcon") == "@mipmap/ic_launcher_round"
+
+    res_dir = ANDROID_ROOT / "app" / "src" / "main" / "res"
+    xml_resources = (
+        res_dir / "mipmap-anydpi-v26" / "ic_launcher.xml",
+        res_dir / "mipmap-anydpi-v26" / "ic_launcher_round.xml",
+        res_dir / "drawable" / "ic_launcher_background.xml",
+        res_dir / "drawable" / "ic_launcher_foreground.xml",
+        res_dir / "drawable" / "ic_launcher_monochrome.xml",
+        res_dir / "drawable" / "ic_stat_omni_voice.xml",
+    )
+    for xml_path in xml_resources:
+        assert xml_path.is_file(), f"Missing Android vector/adaptive XML: {xml_path}"
+        DefusedET.fromstring(xml_path.read_text(encoding="utf-8"))
+
+    expected_sizes = {
+        "mipmap-mdpi": 48,
+        "mipmap-hdpi": 72,
+        "mipmap-xhdpi": 96,
+        "mipmap-xxhdpi": 144,
+        "mipmap-xxxhdpi": 192,
+    }
+    for density, expected_px in expected_sizes.items():
+        for name in ("ic_launcher.png", "ic_launcher_round.png"):
+            png_path = res_dir / density / name
+            assert png_path.is_file(), f"Missing launcher mipmap: {png_path}"
+            raw = png_path.read_bytes()
+            assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+            width, height = struct.unpack(">II", raw[16:24])
+            assert (width, height) == (expected_px, expected_px)
+
+
+

@@ -348,7 +348,7 @@ class VoiceForegroundService : Service() {
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle("OMNI-VOICE Android Spoke")
             .setContentText(statusLabel)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_stat_omni_voice)
             .setOngoing(true)
             .addAction(
                 android.R.drawable.ic_lock_silent_mode,
