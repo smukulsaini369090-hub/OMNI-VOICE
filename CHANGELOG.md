@@ -5,6 +5,25 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-06
+
+### Added
+- **Always-On-Top Floating Voice HUD & `/hud` Route (`core_hub/hud.py`, `scripts/floating_hud.py`, `scripts/tray_app.py`):**
+  - Added native layered glassmorphic Dynamic Island overlay for Windows and responsive web `/hud` view displaying live audio reactivity, live captions, 1-click Mute / Vision Share / Pause / Stop, and inline Tier-2 / Headphone action approvals, wired into tray menu & `start_omni_voice.ps1` (`-NoHud`).
+- **Continuous Live Screen & Phone Camera Vision Streaming (`core_hub/vision_stream.py`, `orchestrator.py`, `LiveVisionCameraStreamer.kt`):**
+  - Added opt-in ~1 FPS JPEG streaming over `/ws/audio` & desktop capture while preserving fail-closed `PrivacyFilter` checks before pixels leave the device.
+- **Operator Console UX, Hotkey Collision Diagnostics & Windows Tray Auto-Updater (`console.py`, `audio_pipeline/hotkeys.py`, `tray_app.py`):**
+  - Clarified Operator Console copy and accessibility state labels, surfaced exact conflicting default hotkey diagnostics with 1-click fallback binding replacement, added `"Check for Hub Updates"` in the Windows tray using verified GitHub release metadata + `SHA256SUMS.txt`, and synced workspace version to `2.6.0`.
+
+### Security
+- **Strict SHA-256 CSP, HTTP Hardening Headers & Non-Loopback Lockdown (`core_hub/rate_limit.py`, `core_hub/app.py`, `core_hub/config.py`, `scripts/floating_hud.py`):**
+  - Enforced strict SHA-256 `Content-Security-Policy` (`script-src 'self' 'sha256-...'`, zero `'unsafe-inline'` scripts, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store`.
+  - Gated non-loopback `/`, `/hud`, `/docs`, and `/openapi.json` behind Bearer auth (`403` otherwise), minimized unauthenticated non-loopback `GET /health` responses, restricted `"testclient"`/`"testserver"` identities strictly to `PYTEST_CURRENT_TEST`, removed `?token=` query-parameter auth from `/ws/audio` and `/ws/ui`, added sliding-window rate limits + `429 Retry-After` auth brute-force lockout, passed Bearer auth on tray/HUD/Android `/health` checks, and refused unencrypted non-loopback Hub URLs in `HudHubBridge`.
+
+### Fixed
+- **Notification Fallback Log Spam (`mcp-adapters/windows/omni_mcp_windows/notifications.py`):**
+  - Deduplicated repeated `winrt_notification_fallback_to_uia` info logs and `uia_notification_observer_degraded` warning logs so fallback status logs once per state/reason transition instead of every 3-second poll.
+
 ## [2.5.0] - 2026-12-03
 
 ### Added

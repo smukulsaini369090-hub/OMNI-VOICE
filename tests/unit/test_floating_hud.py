@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 from core_hub.app import create_app
 from core_hub.config import HubSettings
 from core_hub.console import OPERATOR_CONSOLE_HTML, render_operator_console_html
@@ -231,6 +232,22 @@ def test_hud_hub_bridge_dispatches_ws_actions() -> None:
         {"type": "tier2_response", "approved": True},
     ]
     bridge.stop()
+
+
+def test_hud_hub_bridge_enforces_tls_on_non_loopback_urls() -> None:
+    """HudHubBridge allows loopback ws://, upgrades https:// to wss://, and blocks LAN http://."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+
+    local_bridge = hud.HudHubBridge(hub_url="http://127.0.0.1:8765")
+    assert local_bridge._ws_uri() == "ws://127.0.0.1:8765/ws/ui"
+    local_bridge.stop()
+
+    tls_bridge = hud.HudHubBridge(hub_url="https://192.168.1.25:8765")
+    assert tls_bridge._ws_uri() == "wss://192.168.1.25:8765/ws/ui"
+    tls_bridge.stop()
+
+    with pytest.raises(ValueError, match="non-loopback"):
+        hud.HudHubBridge(hub_url="http://192.168.1.25:8765")
 
 
 def test_web_hud_route_and_console_link_security_and_wcag(tmp_path: Path) -> None:

@@ -66,6 +66,7 @@ jobs:
           mcp-adapters/macos/omni_mcp_macos
           mcp-adapters/linux/omni_mcp_linux
           scripts/tray_app.py
+          scripts/floating_hud.py
           scripts/health_check.py
           scripts/benchmark_latency.py
           scripts/check_zero_stubs.py

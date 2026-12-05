@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
+import ipaddress
 import json
 import math
 import os
@@ -19,6 +20,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import numpy as np
@@ -1039,6 +1041,19 @@ def rgba_to_premultiplied_bgra(img: Image.Image) -> bytes:
     return out.tobytes()
 
 
+def _is_loopback_hub_host(hostname: str | None) -> bool:
+    """Return True when hostname represents a local loopback interface."""
+    if not hostname:
+        return False
+    normalized = hostname.strip().rstrip(".").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 class HudHubBridge:
     """Synchronizes HudState over /ws/ui with HTTPS/CA support and REST control fallback."""
 
@@ -1050,7 +1065,17 @@ class HudHubBridge:
         ca_cert_path: Path | None = None,
         on_state_changed: Callable[[HudState], None] | None = None,
     ) -> None:
-        self._hub_url = hub_url.rstrip("/")
+        raw_url = hub_url.strip().rstrip("/")
+        parsed = urlsplit(raw_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"https", "http", "wss", "ws"} or not parsed.netloc:
+            raise ValueError(f"Unsupported Hub URL for Floating HUD: {hub_url!r}")
+        if scheme in {"http", "ws"} and not _is_loopback_hub_host(parsed.hostname):
+            raise ValueError(
+                f"Refusing unencrypted non-loopback Hub URL: {parsed.hostname or '<empty>'}"
+            )
+        self._hub_url = raw_url
+        self._parsed_hub_url = parsed
         self._bearer_token = bearer_token.strip()
         self._ca_cert_path = ca_cert_path
         self._on_state_changed = on_state_changed
@@ -1059,7 +1084,7 @@ class HudHubBridge:
         self._ws: ClientConnection | None = None
         self._stop_event = threading.Event()
         self._ssl_ctx: ssl.SSLContext | None = None
-        if self._hub_url.startswith("https://"):
+        if scheme in {"https", "wss"}:
             if ca_cert_path is not None and ca_cert_path.is_file():
                 self._ssl_ctx = ssl.create_default_context(cafile=str(ca_cert_path))
             else:
@@ -1080,13 +1105,12 @@ class HudHubBridge:
             return self._state
 
     def _ws_uri(self) -> str:
-        if self._hub_url.startswith("https://"):
-            base = "wss://" + self._hub_url[len("https://") :]
-        elif self._hub_url.startswith("http://"):
-            base = "ws://" + self._hub_url[len("http://") :]
-        else:
-            base = self._hub_url
-        return f"{base}/ws/ui"
+        parsed = self._parsed_hub_url
+        scheme = parsed.scheme.lower()
+        is_loopback = _is_loopback_hub_host(parsed.hostname)
+        ws_scheme = "wss" if (scheme in {"https", "wss"} or not is_loopback) else "ws"
+        base_path = parsed.path.rstrip("/")
+        return urlunsplit((ws_scheme, parsed.netloc, f"{base_path}/ws/ui", "", ""))
 
     def _update_state(self, payload: Mapping[str, Any]) -> None:
         with self._lock:

@@ -712,6 +712,8 @@ class WindowsNotificationObserver:
         self._uia_toast_probe = uia_toast_probe or _default_uia_toast_probe
         self._listener_state: ListenerState = ListenerState.DEGRADED
         self._fallback_reason: str | None = None
+        self._logged_fallback_reason: str | None = None
+        self._logged_degraded_error: str | None = None
         self._privacy_filter = PrivacyFilter()
 
     @property
@@ -742,18 +744,27 @@ class WindowsNotificationObserver:
             items = self._sanitize_batch(self._winrt_probe())
             self._listener_state = ListenerState.ACTIVE_WINRT
             self._fallback_reason = None
+            self._logged_fallback_reason = None
+            self._logged_degraded_error = None
             return self._listener_state, items
         except Exception as exc:
-            self._fallback_reason = str(exc)
-            _LOGGER.info("winrt_notification_fallback_to_uia", reason=self._fallback_reason)
+            reason = str(exc)
+            self._fallback_reason = reason
+            if self._logged_fallback_reason != reason:
+                _LOGGER.info("winrt_notification_fallback_to_uia", reason=reason)
+                self._logged_fallback_reason = reason
             try:
                 uia_items = self._sanitize_batch(self._uia_toast_probe())
                 self._listener_state = ListenerState.ACTIVE_UIA_FALLBACK
+                self._logged_degraded_error = None
                 return self._listener_state, uia_items
             except Exception as uia_exc:
-                self._fallback_reason = f"{exc}; uia_error={uia_exc}"
+                uia_err = str(uia_exc)
+                self._fallback_reason = f"{exc}; uia_error={uia_err}"
                 self._listener_state = ListenerState.DEGRADED
-                _LOGGER.warning("uia_notification_observer_degraded", error=str(uia_exc))
+                if self._logged_degraded_error != uia_err:
+                    _LOGGER.warning("uia_notification_observer_degraded", error=uia_err)
+                    self._logged_degraded_error = uia_err
                 return self._listener_state, []
 
     async def poll(self) -> ListenerState:

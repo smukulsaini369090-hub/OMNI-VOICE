@@ -487,6 +487,50 @@ async def test_observer_sanitizes_custom_probe_chrome_shell_and_sensitive_apps()
     assert "SecretVaultPass987654" not in item.quarantined_payload
 
 
+def test_observer_deduplicates_repeated_fallback_and_degraded_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback and degraded logs emit once per transition/reason instead of every poll."""
+    events: list[tuple[str, str]] = []
+
+    class _RecordingLogger:
+        def info(self, event: str, **kwargs: object) -> None:
+            events.append((event, str(kwargs.get("reason", ""))))
+
+        def warning(self, event: str, **kwargs: object) -> None:
+            events.append((event, str(kwargs.get("error", ""))))
+
+    monkeypatch.setattr(win_notif, "_LOGGER", _RecordingLogger())
+
+    fail_winrt = True
+
+    def _winrt_probe() -> list[RawNotification]:
+        if fail_winrt:
+            raise RuntimeError("WinRT winsdk/winrt notification listener package is not installed")
+        return []
+
+    observer = WindowsNotificationObserver(
+        winrt_probe=_winrt_probe,
+        uia_toast_probe=lambda: [],
+    )
+
+    # Multiple polls with identical fallback reason emit only once
+    observer._poll_sync()
+    observer._poll_sync()
+    observer._poll_sync()
+    assert len(events) == 1
+    assert events[0][0] == "winrt_notification_fallback_to_uia"
+
+    # Recovering to WinRT resets the latch so a later fallback logs once again
+    fail_winrt = False
+    observer._poll_sync()
+    fail_winrt = True
+    observer._poll_sync()
+    observer._poll_sync()
+    assert len(events) == 2
+    assert events[1][0] == "winrt_notification_fallback_to_uia"
+
+
 def test_triage_antigravity_permission_prompt_and_p0_range_not_critical() -> None:
     guard = FocusGuard(
         foreground_probe=lambda: ("notepad.exe", "notes.txt", False),
