@@ -556,8 +556,9 @@ class TrayHubClient:
 
     def fetch_health(self) -> dict[str, Any] | None:
         """Fetch /health JSON or return None if Hub is unreachable."""
+        headers = {"Authorization": f"Bearer {self._bearer_token}"} if self._bearer_token else {}
         try:
-            resp = self._client.get(f"{self._hub_url}/health")
+            resp = self._client.get(f"{self._hub_url}/health", headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
                 return data if isinstance(data, dict) else None

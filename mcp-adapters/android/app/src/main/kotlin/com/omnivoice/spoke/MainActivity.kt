@@ -833,13 +833,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun testHubConnection() {
-        val (hubUrl, _) = persistConfig()
+        val (hubUrl, bearer) = persistConfig()
         val caPem = prefs.getString(KEY_PAIRED_CA_PEM, null)
         val fp = prefs.getString(KEY_CA_SHA256, null)
         healthStatusText.text = "Pinging $hubUrl/health over TLS 1.3..."
         lifecycleScope.launch {
             val outcome = runCatching {
-                McpStreamableHttpClient.pingHealth(hubUrl, caPem, fp)
+                McpStreamableHttpClient.pingHealth(hubUrl, caPem, fp, bearer)
             }
             outcome.onSuccess { msg ->
                 healthStatusText.text = "Hub Ping: $msg"

@@ -557,6 +557,7 @@ class McpStreamableHttpClient(
             hubHttpsUrl: String,
             pairedCaPem: String? = null,
             expectedSha256Fingerprint: String? = null,
+            bearerToken: String? = null,
         ): String = withContext(Dispatchers.IO) {
             val base = hubHttpsUrl.trim().trimEnd('/')
             val parsed = URI.create(base)
@@ -566,7 +567,11 @@ class McpStreamableHttpClient(
             val client = buildDefaultTls13Client(pairedCaPem, expectedSha256Fingerprint)
             val startNs = System.nanoTime()
             try {
-                val req = Request.Builder().url("$base/health").get().build()
+                val reqBuilder = Request.Builder().url("$base/health").get()
+                if (!bearerToken.isNullOrBlank()) {
+                    reqBuilder.header(HEADER_AUTHORIZATION, "Bearer ${bearerToken.trim()}")
+                }
+                val req = reqBuilder.build()
                 client.newCall(req).execute().use { resp ->
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                     val body = resp.body?.string().orEmpty()

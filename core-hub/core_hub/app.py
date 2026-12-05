@@ -24,6 +24,8 @@ from audio_pipeline.acoustic_frontend import DeviceProbeResult, probe_audio_devi
 from audio_pipeline.hotkeys import HOTKEY_ACTION_DEFAULTS, validate_hotkey_map
 from audio_pipeline.wire_spec import INPUT_FRAME_BYTES, OUTPUT_FRAME_BYTES, slice_pcm_frames
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from security_policy import validate_custom_privacy_rule, validate_custom_tier1_app_name
@@ -60,6 +62,7 @@ from core_hub.pairing import (
     build_pairing_qr_bundle,
     ensure_pairing_tls_certs,
 )
+from core_hub.rate_limit import SlidingWindowRateLimiter, compute_script_csp_sources
 from core_hub.secret_store import EncryptedSecretVault, default_vault_backend
 from core_hub.version import get_app_version
 
@@ -426,6 +429,9 @@ def create_app(
         if (scheme or "").lower() in {"https", "wss"}:
             listener_tls_active[0] = True
 
+    def _allow_asgi_test_identities() -> bool:
+        return bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
     def _is_valid_loopback_host_header(headers: Mapping[str, str]) -> bool:
         host_hdr = headers.get("host", "").strip()
         if not host_hdr:
@@ -437,7 +443,10 @@ def create_app(
         if parsed_host.username or parsed_host.password:
             return False
         hostname = (parsed_host.hostname or "").strip().lower()
-        return hostname in {"127.0.0.1", "::1", "localhost", "testserver", "testclient"}
+        allowed_hosts = {"127.0.0.1", "::1", "localhost"}
+        if _allow_asgi_test_identities():
+            allowed_hosts = allowed_hosts | {"testserver", "testclient"}
+        return hostname in allowed_hosts
 
     def _is_loopback_client(request: Request) -> bool:
         _mark_scheme_tls(request.url.scheme)
@@ -445,7 +454,10 @@ def create_app(
         if client is None:
             return False
         host = client.host.strip().lower()
-        if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        allowed_ips = {"127.0.0.1", "::1", "localhost"}
+        if _allow_asgi_test_identities():
+            allowed_ips = allowed_ips | {"testclient"}
+        if host not in allowed_ips:
             return False
         return _is_valid_loopback_host_header(request.headers)
 
@@ -455,7 +467,10 @@ def create_app(
         if client is None:
             return False
         host = client.host.strip().lower()
-        if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        allowed_ips = {"127.0.0.1", "::1", "localhost"}
+        if _allow_asgi_test_identities():
+            allowed_ips = allowed_ips | {"testclient"}
+        if host not in allowed_ips:
             return False
         if not _is_valid_loopback_host_header(websocket.headers):
             return False
@@ -473,7 +488,9 @@ def create_app(
         if (parsed.path or "") not in {"", "/"}:
             return False
         origin_host = (parsed.hostname or "").strip().lower()
-        if origin_host not in {"127.0.0.1", "localhost", "::1"}:
+        if origin_host not in allowed_ips | (
+            {"testserver"} if _allow_asgi_test_identities() else set()
+        ):
             return False
         origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         host_hdr = websocket.headers.get("host", "").strip()
@@ -817,7 +834,91 @@ def create_app(
         title="OMNI-VOICE Core Hub",
         version=get_app_version(),
         lifespan=_lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+
+    rate_limiter = SlidingWindowRateLimiter(
+        lan_max_requests=cfg.lan_rate_limit_requests,
+        max_auth_failures=cfg.max_auth_failures_per_minute,
+    )
+    console_script_srcs = " ".join(
+        compute_script_csp_sources(render_operator_console_html())
+    ) or "'none'"
+    hud_script_srcs = " ".join(
+        compute_script_csp_sources(render_floating_hud_html())
+    ) or "'none'"
+    console_csp = (
+        f"default-src 'self'; script-src 'self' {console_script_srcs}; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'; object-src 'none'"
+    )
+    hud_csp = (
+        f"default-src 'self'; script-src 'self' {hud_script_srcs}; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'; object-src 'none'"
+    )
+    default_api_csp = (
+        "default-src 'none'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'; object-src 'none'"
+    )
+    docs_csp = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "img-src 'self' data: https://fastapi.tiangolo.com; "
+        "frame-ancestors 'none'; object-src 'none'"
+    )
+
+    def _apply_security_headers(resp: Response, *, req_path: str) -> None:
+        if not cfg.enable_security_headers:
+            return
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
+        )
+        resp.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        if "Content-Security-Policy" not in resp.headers:
+            if req_path == "/":
+                resp.headers["Content-Security-Policy"] = console_csp
+            elif req_path == "/hud":
+                resp.headers["Content-Security-Policy"] = hud_csp
+            elif req_path == "/docs":
+                resp.headers["Content-Security-Policy"] = docs_csp
+            else:
+                resp.headers["Content-Security-Policy"] = default_api_csp
+        if "Cache-Control" not in resp.headers:
+            resp.headers["Cache-Control"] = "no-store"
+
+    @app.middleware("http")
+    async def security_and_rate_limit_middleware(
+        request: Request,
+        call_next: Any,
+    ) -> Response:
+        client_ip = request.client.host.strip() if request.client else "unknown"
+        is_lb = _is_loopback_client(request)
+        if cfg.enable_rate_limiting:
+            rl = rate_limiter.check_request(client_ip, is_loopback=is_lb)
+            if not rl.allowed:
+                blocked_resp = JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(rl.retry_after_s)},
+                    content={"detail": rl.reason},
+                )
+                _apply_security_headers(blocked_resp, req_path=request.url.path)
+                return blocked_resp
+
+        response: Response = await call_next(request)
+        if cfg.enable_rate_limiting and response.status_code == 401:
+            rate_limiter.record_auth_failure(client_ip, is_loopback=is_lb)
+        _apply_security_headers(response, req_path=request.url.path)
+        return response
 
     async def _ensure_store_ready() -> None:
         if not active_orchestrator.memory_store.is_initialized:
@@ -847,13 +948,17 @@ def create_app(
 
     @app.get("/", response_model=None)
     async def root_info(request: Request) -> Response | dict[str, Any]:
-        """Root route: serves unslopped Operator Console to browsers and JSON descriptor to APIs."""
+        """Root route: localhost/Bearer-guarded Operator Console or JSON descriptor."""
+        denied = await _require_same_origin_loopback(request, "/")
+        if denied is not None:
+            return denied
         accept = request.headers.get("accept", "").lower()
         if "text/html" in accept:
             return HTMLResponse(content=render_operator_console_html(), status_code=200)
         return {
             "service": "OMNI-VOICE Core Hub",
             "version": "1.0.0",
+            "appVersion": get_app_version(),
             "status": "running",
             "endpoints": {
                 "health": "/health",
@@ -866,10 +971,33 @@ def create_app(
             "docs": "/docs",
         }
 
-    @app.get("/hud", response_class=HTMLResponse)
-    async def floating_hud() -> HTMLResponse:
-        """Serve the compact Spatial Dark Glassmorphism Dynamic-Island HUD."""
+    @app.get("/hud", response_class=HTMLResponse, response_model=None)
+    async def floating_hud(request: Request) -> Response:
+        """Serve the compact Spatial Dark Glassmorphism Dynamic-Island HUD to authorized clients."""
+        denied = await _require_same_origin_loopback(request, "/hud")
+        if denied is not None:
+            return denied
         return HTMLResponse(content=render_floating_hud_html(), status_code=200)
+
+    @app.get("/openapi.json", include_in_schema=False)
+    async def openapi_schema(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/openapi.json")
+        if denied is not None:
+            return denied
+        return JSONResponse(
+            get_openapi(
+                title=app.title,
+                version=app.version,
+                routes=app.routes,
+            )
+        )
+
+    @app.get("/docs", include_in_schema=False, response_model=None)
+    async def protected_swagger_docs(request: Request) -> Response:
+        denied = await _require_same_origin_loopback(request, "/docs")
+        if denied is not None:
+            return denied
+        return get_swagger_ui_html(openapi_url="/openapi.json", title=f"{app.title} - API Docs")
 
     @app.get("/favicon.ico")
     async def favicon() -> Response:
@@ -883,6 +1011,16 @@ def create_app(
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
         _mark_scheme_tls(request.url.scheme)
+        token = _extract_bearer_token(request.headers)
+        is_full_access = _is_loopback_client(request) or await _is_authorized_token(
+            token, cfg, active_orchestrator
+        )
+        if not is_full_access:
+            return {
+                "status": "ok",
+                "version": get_app_version(),
+                "mcpProtocolVersion": MCP_PROTOCOL_VERSION,
+            }
         key_statuses = active_orchestrator.key_manager.status_snapshot()
         audio_probe = cached_audio_probe[0]
         if audio_probe is None:
@@ -999,7 +1137,10 @@ def create_app(
             if parsed_origin.scheme not in {"http", "https"}:
                 return JSONResponse(status_code=403, content={"detail": "Invalid Origin scheme"})
             origin_host = (parsed_origin.hostname or "").strip().lower()
-            if origin_host not in {"127.0.0.1", "localhost", "::1", "testserver", "testclient"}:
+            allowed_origin_hosts = {"127.0.0.1", "localhost", "::1"}
+            if _allow_asgi_test_identities():
+                allowed_origin_hosts = allowed_origin_hosts | {"testserver", "testclient"}
+            if origin_host not in allowed_origin_hosts:
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Cross-origin requests are forbidden"},
@@ -1015,7 +1156,9 @@ def create_app(
             target_port = (
                 host_port or request.url.port or (443 if request.url.scheme == "https" else 80)
             )
-            if origin_port != target_port and origin_host != "testserver":
+            if origin_port != target_port and not (
+                _allow_asgi_test_identities() and origin_host == "testserver"
+            ):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Cross-port Origin mismatch forbidden"},
@@ -2276,10 +2419,17 @@ def create_app(
     @app.websocket("/ws/audio")
     async def ws_audio(websocket: WebSocket) -> None:
         await _ensure_store_ready()
+        client_ip = websocket.client.host.strip() if websocket.client else "unknown"
+        is_lb_ws = _is_loopback_websocket(websocket)
+        if cfg.enable_rate_limiting and not rate_limiter.check_request(
+            client_ip, is_loopback=is_lb_ws
+        ).allowed:
+            await websocket.close(code=1008, reason="Too many requests")
+            return
         token = _extract_bearer_token(websocket.headers)
-        if token is None:
-            token = websocket.query_params.get("token")
         if not await _is_authorized_token(token, cfg, active_orchestrator):
+            if cfg.enable_rate_limiting:
+                rate_limiter.record_auth_failure(client_ip, is_loopback=is_lb_ws)
             await websocket.close(code=1008, reason="Unauthorized")
             return
 
@@ -2514,9 +2664,18 @@ def create_app(
     @app.websocket("/ws/ui")
     async def ws_ui(websocket: WebSocket) -> None:
         await _ensure_store_ready()
-        if not _is_loopback_websocket(websocket):
-            token = _extract_bearer_token(websocket.headers) or websocket.query_params.get("token")
+        client_ip = websocket.client.host.strip() if websocket.client else "unknown"
+        is_lb_ws = _is_loopback_websocket(websocket)
+        if cfg.enable_rate_limiting and not rate_limiter.check_request(
+            client_ip, is_loopback=is_lb_ws
+        ).allowed:
+            await websocket.close(code=1008, reason="Too many requests")
+            return
+        if not is_lb_ws:
+            token = _extract_bearer_token(websocket.headers)
             if not await _is_authorized_token(token, cfg, active_orchestrator):
+                if cfg.enable_rate_limiting:
+                    rate_limiter.record_auth_failure(client_ip, is_loopback=False)
                 await websocket.close(code=1008, reason="Unauthorized")
                 return
 

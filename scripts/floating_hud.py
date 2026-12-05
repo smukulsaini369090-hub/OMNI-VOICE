@@ -1160,8 +1160,9 @@ class HudHubBridge:
 
     def poll_health_once(self) -> bool:
         """Fetch /health once to update HUD state immediately when WS is connecting."""
+        headers = {"Authorization": f"Bearer {self._bearer_token}"} if self._bearer_token else {}
         try:
-            resp = self._http.get(f"{self._hub_url}/health")
+            resp = self._http.get(f"{self._hub_url}/health", headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, Mapping):

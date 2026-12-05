@@ -219,6 +219,10 @@ class HubSettings(BaseModel):
     vision_jpeg_quality: int = Field(default=75, ge=40, le=90)
     vision_max_payload_bytes: int = Field(default=524_288, ge=16_384, le=1_048_576)
     vision_auto_stop_seconds: float = Field(default=900.0, ge=10.0, le=7200.0)
+    enable_security_headers: bool = Field(default=True)
+    enable_rate_limiting: bool = Field(default=True)
+    lan_rate_limit_requests: int = Field(default=120, ge=10, le=5000)
+    max_auth_failures_per_minute: int = Field(default=15, ge=3, le=200)
 
     @field_validator("default_browser")
     @classmethod
@@ -346,6 +350,10 @@ class HubSettings(BaseModel):
         vision_jpeg_quality = int(_env_or_default("OMNI_VISION_JPEG_QUALITY", "75"))
         vision_max_bytes = int(_env_or_default("OMNI_VISION_MAX_PAYLOAD_BYTES", "524288"))
         vision_auto_stop_s = float(_env_or_default("OMNI_VISION_AUTO_STOP_S", "900.0"))
+        enable_sec_headers = _parse_bool_env(os.environ.get("OMNI_ENABLE_SECURITY_HEADERS"), True)
+        enable_rate_lim = _parse_bool_env(os.environ.get("OMNI_ENABLE_RATE_LIMITING"), True)
+        lan_rl_reqs = int(_env_or_default("OMNI_LAN_RATE_LIMIT_REQUESTS", "120"))
+        max_auth_fail = int(_env_or_default("OMNI_MAX_AUTH_FAILURES_PER_MIN", "15"))
 
         return cls(
             primary_model=primary,
@@ -393,4 +401,8 @@ class HubSettings(BaseModel):
             vision_jpeg_quality=vision_jpeg_quality,
             vision_max_payload_bytes=vision_max_bytes,
             vision_auto_stop_seconds=vision_auto_stop_s,
+            enable_security_headers=enable_sec_headers,
+            enable_rate_limiting=enable_rate_lim,
+            lan_rate_limit_requests=lan_rl_reqs,
+            max_auth_failures_per_minute=max_auth_fail,
         )
