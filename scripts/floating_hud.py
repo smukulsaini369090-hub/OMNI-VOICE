@@ -1,0 +1,1850 @@
+"""Native Windows Always-On-Top Dynamic Island Floating Voice HUD for OMNI-VOICE."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import ctypes.wintypes as wt
+import json
+import math
+import os
+import ssl
+import sys
+import threading
+import time
+import webbrowser
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import numpy as np
+import structlog
+from PIL import Image, ImageDraw, ImageFont
+from websockets.sync.client import ClientConnection
+from websockets.sync.client import connect as ws_connect
+
+_LOGGER = structlog.get_logger(__name__)
+
+_DEFAULT_ANCHORS = ("top_center", "top_right", "bottom_right", "custom")
+
+
+class HudTone(StrEnum):
+    """Visual semantic state colors aligned with docs/DESIGN_SYSTEM.md."""
+
+    IDLE = "idle"
+    LISTENING = "listening"
+    SPEAKING = "speaking"
+    WARN = "warn"
+    ERROR = "err"
+    OFFLINE = "offline"
+
+
+_FSM_LABELS: dict[str, str] = {
+    "IDLE_WAKEWORD": "Wake Standby",
+    "LISTENING": "Listening",
+    "STREAMING_AUDIO": "Sending Audio",
+    "MODEL_SPEAKING": "AI Speaking",
+    "BARGE_IN_FLUSH": "Interrupting",
+    "ASYNC_TOOL_RUNNING": "Running Action",
+    "FOLLOWUP_WINDOW": "Follow-Up",
+}
+
+_TONE_ACCENTS: dict[HudTone, tuple[int, int, int]] = {
+    HudTone.IDLE: (56, 189, 248),
+    HudTone.LISTENING: (52, 211, 153),
+    HudTone.SPEAKING: (125, 211, 252),
+    HudTone.WARN: (251, 191, 36),
+    HudTone.ERROR: (248, 113, 113),
+    HudTone.OFFLINE: (251, 191, 36),
+}
+
+_BAR_WEIGHTS: tuple[float, ...] = (0.42, 0.72, 1.0, 0.85, 0.96, 0.65, 0.38)
+_SUBTITLE_TTL_S = 7.5
+_COMPACT_W = 368
+_COMPACT_H = 58
+_SUBTITLE_W = 448
+_SUBTITLE_H = 116
+_APPROVAL_W = 468
+_APPROVAL_H = 156
+
+
+@dataclass(frozen=True, slots=True)
+class HudApprovalPrompt:
+    """Active confirmation challenge displayed inside the expanded Dynamic Island."""
+
+    kind: Literal["tier2", "headphone"]
+    title: str
+    summary: str
+    request_id: str | None
+    expires_at_mono: float
+    ttl_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class HudState:
+    """Normalized live state backing both the renderer and desktop event loop."""
+
+    connected: bool = False
+    fsm_state: str = "IDLE_WAKEWORD"
+    muted: bool = False
+    paused: bool = False
+    local_only: bool = False
+    vision_mode: Literal["off", "screen", "camera"] = "off"
+    vision_privacy_paused: bool = False
+    vision_blocked_reason: str = ""
+    vision_frames_sent: int = 0
+    active_model: str = "gemini-3.8-live"
+    ollama_model: str = "qwen2.5:3b"
+    rms: float = 0.0
+    bars: tuple[float, ...] = (0.20, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20)
+    subtitle_role: str = ""
+    subtitle_text: str = ""
+    subtitle_source: str = ""
+    subtitle_updated_mono: float = 0.0
+    approval: HudApprovalPrompt | None = None
+    high_contrast: bool = False
+    reduced_motion: bool = False
+    error_note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HudHitRect:
+    """Interactive clickable pill button bounds in 1x DIP coordinates."""
+
+    action: str
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    def contains(self, x: int, y: int) -> bool:
+        """Return True if point (x, y) falls inside button bounds."""
+        return self.x0 <= x <= self.x1 and self.y0 <= y <= self.y1
+
+
+@dataclass(frozen=True, slots=True)
+class HudGeometry:
+    """Dynamic Island target dimensions and clickable button rectangles."""
+
+    width: int
+    height: int
+    corner_radius: int
+    mode: Literal["compact", "subtitle", "approval"]
+    buttons: tuple[HudHitRect, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HudLayoutConfig:
+    """Saved desktop HUD overlay position and accessibility preferences."""
+
+    anchor: str = "top_center"
+    x: int | None = None
+    y: int | None = None
+    high_contrast: bool = False
+    visible: bool = True
+
+
+def _merge_caption(prev: str, incoming: str) -> str:
+    old = prev.strip()
+    inc = incoming.strip()
+    if not inc:
+        return old
+    if not old or inc == old:
+        return inc
+    if len(old) >= 4 and inc.startswith(old):
+        return inc
+    if len(inc) >= 6 and old.endswith(inc):
+        return old
+    max_ov = min(len(old), len(inc))
+    for k in range(max_ov, 5, -1):
+        if old.endswith(inc[:k]):
+            return old + inc[k:]
+    return f"{old} {inc}" if old[-1] in ".!?" else f"{old} {inc}"
+
+
+def classify_hud_tone_and_label(state: HudState) -> tuple[HudTone, str, str]:
+    """Compute semantic tone, headline status label, and concise sublabel."""
+    if not state.connected:
+        return HudTone.ERROR, "Reconnecting...", "Core Hub offline"
+    if state.approval is not None:
+        tone = HudTone.WARN if state.approval.kind == "tier2" else HudTone.IDLE
+        head = "Approval Required" if state.approval.kind == "tier2" else "Headphones Ready"
+        return tone, head, state.active_model or "OMNI-VOICE"
+    if state.muted:
+        engine = state.ollama_model if state.local_only else (state.active_model or "Gemini Live")
+        return HudTone.WARN, "Mic Muted", engine
+    if state.vision_mode != "off" and state.vision_privacy_paused:
+        return HudTone.WARN, "Privacy Paused", "Sensitive window hidden"
+    fsm = state.fsm_state or "IDLE_WAKEWORD"
+    vision_sub = (
+        "Screen Live · 1 FPS"
+        if state.vision_mode == "screen"
+        else ("Phone Camera Live" if state.vision_mode == "camera" else "")
+    )
+    if state.paused and fsm == "IDLE_WAKEWORD":
+        engine = state.ollama_model if state.local_only else (state.active_model or "Gemini Live")
+        return HudTone.IDLE, "Paused", engine
+    label = _FSM_LABELS.get(fsm, fsm)
+    if state.local_only:
+        sub = f"Offline ({state.ollama_model or 'Ollama'})"
+        tone = HudTone.LISTENING if fsm in {"LISTENING", "STREAMING_AUDIO"} else HudTone.OFFLINE
+        return tone, label, sub
+    if fsm == "MODEL_SPEAKING":
+        return HudTone.SPEAKING, label, vision_sub or (state.active_model or "Gemini Live")
+    if fsm in {"LISTENING", "STREAMING_AUDIO", "FOLLOWUP_WINDOW"}:
+        return HudTone.LISTENING, label, vision_sub or (state.active_model or "Gemini Live")
+    if fsm == "BARGE_IN_FLUSH":
+        return HudTone.WARN, label, vision_sub or (state.active_model or "Gemini Live")
+    if fsm == "ASYNC_TOOL_RUNNING":
+        return HudTone.IDLE, label, vision_sub or (state.active_model or "Gemini Live")
+    return HudTone.IDLE, label, vision_sub or (state.active_model or "Gemini Live")
+
+
+def reduce_hud_event(
+    state: HudState,
+    payload: Mapping[str, Any],
+    *,
+    now_mono: float | None = None,
+) -> HudState:
+    """Pure state transition reducing /ws/ui or /health JSON messages into HudState."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    ev_type = str(payload.get("type") or "")
+
+    if ev_type == "disconnected":
+        return replace(state, connected=False, rms=0.0, error_note=str(payload.get("reason") or ""))
+
+    if ev_type == "rms":
+        fsm = str(payload.get("fsmState") or state.fsm_state)
+        return replace(
+            state,
+            connected=True,
+            fsm_state=fsm,
+            rms=max(0.0, float(payload.get("rms") or 0.0)),
+        )
+
+    if ev_type in {"transcript", "transcript_final"}:
+        role = str(payload.get("role") or "assistant").upper()
+        src = str(payload.get("source") or "Live")
+        txt = str(payload.get("text") or "").strip()
+        if not txt:
+            return state
+        merged = (
+            _merge_caption(state.subtitle_text, txt)
+            if state.subtitle_role == role and (now - state.subtitle_updated_mono) < 4.5
+            else txt
+        )
+        return replace(
+            state,
+            connected=True,
+            subtitle_role=role,
+            subtitle_text=merged,
+            subtitle_source=src,
+            subtitle_updated_mono=now,
+        )
+
+    if ev_type == "tool_event":
+        tool_name = str(payload.get("toolName") or "Action")
+        ok = bool(payload.get("ok", True))
+        msg = f"{tool_name} completed" if ok else f"{tool_name} blocked"
+        return replace(
+            state,
+            connected=True,
+            subtitle_role="ACTION",
+            subtitle_text=msg,
+            subtitle_source="Computer Action" if ok else "Blocked",
+            subtitle_updated_mono=now,
+        )
+
+    if ev_type == "tier2_challenge":
+        ttl = max(1.0, float(payload.get("ttlSeconds") or 15.0))
+        tool = str(payload.get("toolName") or "action")
+        summary = str(payload.get("summary") or f"Approve {tool}?")
+        return replace(
+            state,
+            connected=True,
+            approval=HudApprovalPrompt(
+                kind="tier2",
+                title=f"Approval Required: {tool}",
+                summary=summary,
+                request_id=None,
+                expires_at_mono=now + ttl,
+                ttl_seconds=ttl,
+            ),
+        )
+
+    if ev_type == "tier2_resolved":
+        if state.approval and state.approval.kind == "tier2":
+            return replace(state, connected=True, approval=None)
+        return replace(state, connected=True)
+
+    if ev_type == "headphone_switch_prompt":
+        dev_name = str(payload.get("deviceName") or "Headphones")
+        prompt = str(payload.get("prompt") or f"Switch audio to {dev_name}?")
+        req_id = str(payload.get("requestId") or "").strip() or None
+        return replace(
+            state,
+            connected=True,
+            approval=HudApprovalPrompt(
+                kind="headphone",
+                title="Headphones Connected",
+                summary=prompt,
+                request_id=req_id,
+                expires_at_mono=now + 20.0,
+                ttl_seconds=20.0,
+            ),
+        )
+
+    if ev_type == "headphone_switch_resolved":
+        if state.approval and state.approval.kind == "headphone":
+            return replace(state, connected=True, approval=None)
+        return replace(state, connected=True)
+
+    # Initial/enriched state_snapshot or /health JSON
+    raw_vm = str(payload.get("visionMode") or state.vision_mode).strip().lower()
+    norm_vm: Literal["off", "screen", "camera"] = (
+        "screen" if raw_vm == "screen" else ("camera" if raw_vm == "camera" else "off")
+    )
+    next_state = replace(
+        state,
+        connected=True,
+        fsm_state=str(payload.get("fsmState") or state.fsm_state),
+        muted=bool(payload.get("muted", state.muted)),
+        paused=bool(payload.get("paused", state.paused)),
+        local_only=bool(
+            payload.get("localOnly", False)
+            or str(payload.get("circuitState") or "") == "OPEN"
+        ),
+        vision_mode=norm_vm,
+        vision_privacy_paused=bool(
+            payload.get("visionPrivacyPaused", state.vision_privacy_paused)
+        ),
+        vision_blocked_reason=str(
+            payload.get("visionBlockedReason") or ""
+        )
+        if "visionBlockedReason" in payload
+        else state.vision_blocked_reason,
+        vision_frames_sent=int(payload.get("visionFramesSent", state.vision_frames_sent) or 0),
+        active_model=str(
+            payload.get("activeModel") or payload.get("primaryModel") or state.active_model
+        ),
+        ollama_model=str(payload.get("ollamaModel") or state.ollama_model),
+        rms=max(0.0, float(payload.get("rms", state.rms) or 0.0)),
+    )
+
+    a11y = payload.get("accessibility")
+    if isinstance(a11y, Mapping):
+        next_state = replace(
+            next_state,
+            high_contrast=bool(a11y.get("highContrast", next_state.high_contrast)),
+        )
+
+    if "pendingTier2" in payload:
+        t2 = payload.get("pendingTier2")
+        if isinstance(t2, Mapping):
+            ttl = max(1.0, float(t2.get("ttlSeconds") or 15.0))
+            tool = str(t2.get("toolName") or "action")
+            next_state = replace(
+                next_state,
+                approval=HudApprovalPrompt(
+                    kind="tier2",
+                    title=f"Approval Required: {tool}",
+                    summary=str(t2.get("summary") or f"Approve {tool}?"),
+                    request_id=None,
+                    expires_at_mono=now + ttl,
+                    ttl_seconds=ttl,
+                ),
+            )
+        elif next_state.approval and next_state.approval.kind == "tier2":
+            next_state = replace(next_state, approval=None)
+
+    if "pendingHeadphoneSwitch" in payload:
+        hp = payload.get("pendingHeadphoneSwitch")
+        if isinstance(hp, Mapping):
+            dev_name = str(hp.get("deviceName") or "Headphones")
+            next_state = replace(
+                next_state,
+                approval=HudApprovalPrompt(
+                    kind="headphone",
+                    title="Headphones Connected",
+                    summary=str(hp.get("prompt") or f"Switch audio to {dev_name}?"),
+                    request_id=str(hp.get("requestId") or "").strip() or None,
+                    expires_at_mono=now + 20.0,
+                    ttl_seconds=20.0,
+                ),
+            )
+        elif next_state.approval and next_state.approval.kind == "headphone":
+            next_state = replace(next_state, approval=None)
+
+    recent_t = payload.get("recentTranscripts")
+    if isinstance(recent_t, list) and recent_t:
+        last_item = recent_t[-1]
+        if isinstance(last_item, Mapping):
+            txt = str(last_item.get("text") or "").strip()
+            if txt:
+                next_state = replace(
+                    next_state,
+                    subtitle_role=str(last_item.get("role") or "assistant").upper(),
+                    subtitle_text=txt,
+                    subtitle_source=str(last_item.get("source") or "Live"),
+                    subtitle_updated_mono=now,
+                )
+    return next_state
+
+
+def advance_hud_visuals(
+    state: HudState,
+    *,
+    now_mono: float | None = None,
+) -> HudState:
+    """Advance acoustic bar animation and prune expired captions/confirmations."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    next_state = state
+
+    if (
+        next_state.approval is not None
+        and now >= next_state.approval.expires_at_mono
+    ):
+        next_state = replace(next_state, approval=None)
+
+    if (
+        next_state.subtitle_text
+        and next_state.subtitle_updated_mono > 0.0
+        and (now - next_state.subtitle_updated_mono) >= _SUBTITLE_TTL_S
+    ):
+        next_state = replace(
+            next_state,
+            subtitle_text="",
+            subtitle_role="",
+            subtitle_source="",
+            subtitle_updated_mono=0.0,
+        )
+
+    speaking = next_state.fsm_state == "MODEL_SPEAKING"
+    norm = 0.0 if next_state.muted or not next_state.connected else min(
+        1.0, max(0.0, next_state.rms / 1700.0)
+    )
+    if next_state.muted or not next_state.connected:
+        target_bars = tuple(0.18 for _ in _BAR_WEIGHTS)
+    elif speaking:
+        phase = now * 6.5
+        target_bars = tuple(
+            min(
+                1.0,
+                max(
+                    0.22,
+                    0.26
+                    + (0.58 * (0.5 + 0.5 * math.sin(phase + idx * 0.85))) * w
+                    if not next_state.reduced_motion
+                    else 0.62 * w,
+                ),
+            )
+            for idx, w in enumerate(_BAR_WEIGHTS)
+        )
+    elif norm > 0.03:
+        target_bars = tuple(min(1.0, 0.20 + 0.80 * norm * w) for w in _BAR_WEIGHTS)
+    else:
+        target_bars = tuple(0.22 for _ in _BAR_WEIGHTS)
+
+    if next_state.reduced_motion:
+        smoothed = target_bars
+    else:
+        smoothed = tuple(
+            round(old * 0.45 + tgt * 0.55, 3)
+            for old, tgt in zip(next_state.bars, target_bars, strict=True)
+        )
+    return replace(next_state, bars=smoothed)
+
+
+def compute_hud_geometry(state: HudState) -> HudGeometry:
+    """Compute Dynamic Island dimensions and hit-test rectangles for current state."""
+    if state.approval is not None:
+        w, h, r = _APPROVAL_W, _APPROVAL_H, 24
+        mode: Literal["compact", "subtitle", "approval"] = "approval"
+    elif state.subtitle_text.strip():
+        w, h, r = _SUBTITLE_W, _SUBTITLE_H, 24
+        mode = "subtitle"
+    else:
+        w, h, r = _COMPACT_W, _COMPACT_H, 28
+        mode = "compact"
+
+    # Top row interactive circular buttons on right edge (36x36 inside 58px header)
+    btn_sz = 36
+    top_y0 = 11
+    listen_x1 = w - 12
+    listen_x0 = listen_x1 - btn_sz
+    mute_x1 = listen_x0 - 6
+    mute_x0 = mute_x1 - btn_sz
+    vision_x1 = mute_x0 - 6
+    vision_x0 = vision_x1 - btn_sz
+    listen_action = "interrupt" if state.fsm_state == "MODEL_SPEAKING" else "listen"
+
+    buttons: list[HudHitRect] = [
+        HudHitRect("vision", vision_x0, top_y0, vision_x1, top_y0 + btn_sz),
+        HudHitRect("mute", mute_x0, top_y0, mute_x1, top_y0 + btn_sz),
+        HudHitRect(listen_action, listen_x0, top_y0, listen_x1, top_y0 + btn_sz),
+    ]
+
+    if mode == "approval":
+        pad_x = 14
+        gap_x = 10
+        btn_h = 38
+        btn_y1 = h - 12
+        btn_y0 = btn_y1 - btn_h
+        half_w = (w - (pad_x * 2) - gap_x) // 2
+        buttons.append(HudHitRect("approve", pad_x, btn_y0, pad_x + half_w, btn_y1))
+        buttons.append(
+            HudHitRect("cancel", pad_x + half_w + gap_x, btn_y0, w - pad_x, btn_y1)
+        )
+
+    return HudGeometry(width=w, height=h, corner_radius=r, mode=mode, buttons=tuple(buttons))
+
+
+def hit_test_hud(geometry: HudGeometry, x: int, y: int) -> str | None:
+    """Return interactive button action at (x, y) or None for drag/window region."""
+    for btn in geometry.buttons:
+        if btn.contains(x, y):
+            return btn.action
+    return None
+
+
+def compute_anchor_origin(
+    anchor: str,
+    width: int,
+    height: int,
+    work_area: tuple[int, int, int, int],
+    *,
+    custom_x: int | None = None,
+    custom_y: int | None = None,
+) -> tuple[int, int]:
+    """Compute top-left pixel origin inside monitor work_area=(left, top, right, bottom)."""
+    left, top, right, bottom = work_area
+    margin = 14
+    if anchor == "custom" and custom_x is not None and custom_y is not None:
+        return clamp_to_work_area(custom_x, custom_y, width, height, work_area)
+    if anchor == "top_right":
+        x = right - width - margin
+        y = top + margin
+    elif anchor == "bottom_right":
+        x = right - width - margin
+        y = bottom - height - margin
+    else:
+        x = left + (right - left - width) // 2
+        y = top + margin
+    return clamp_to_work_area(x, y, width, height, work_area)
+
+
+def clamp_to_work_area(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    work_area: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Clamp window origin strictly within visible desktop monitor bounds."""
+    left, top, right, bottom = work_area
+    max_x = max(left, right - width)
+    max_y = max(top, bottom - height)
+    return min(max(x, left), max_x), min(max(y, top), max_y)
+
+
+class HudLayoutStore:
+    """Persistent atomic JSON store for HUD position and contrast preferences."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def load(self) -> HudLayoutConfig:
+        """Load persisted layout or return clean defaults on missing/corrupt data."""
+        if not self._path.is_file():
+            return HudLayoutConfig()
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except Exception:
+            return HudLayoutConfig()
+        if not isinstance(raw, dict):
+            return HudLayoutConfig()
+        anchor_raw = str(raw.get("anchor") or "top_center")
+        anchor = anchor_raw if anchor_raw in _DEFAULT_ANCHORS else "top_center"
+        x_val = raw.get("x")
+        y_val = raw.get("y")
+        return HudLayoutConfig(
+            anchor=anchor,
+            x=int(x_val) if isinstance(x_val, int) else None,
+            y=int(y_val) if isinstance(y_val, int) else None,
+            high_contrast=bool(raw.get("high_contrast", False)),
+            visible=bool(raw.get("visible", True)),
+        )
+
+    def save(self, cfg: HudLayoutConfig) -> None:
+        """Persist HUD layout atomically via temporary file replacement."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        payload = {
+            "anchor": cfg.anchor,
+            "x": cfg.x,
+            "y": cfg.y,
+            "high_contrast": cfg.high_contrast,
+            "visible": cfg.visible,
+        }
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(self._path)
+
+
+FontHandle = ImageFont.FreeTypeFont | ImageFont.ImageFont
+_FONT_CACHE: dict[tuple[int, bool], FontHandle] = {}
+
+
+def _load_ui_font(px_size: int, *, bold: bool = False) -> FontHandle:
+    key = (px_size, bold)
+    cached = _FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    candidates = (
+        ["segoeuib.ttf", "SegUIVar.ttf", "segoeui.ttf"]
+        if bold
+        else ["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"]
+    )
+    font: FontHandle | None = None
+    for fname in candidates:
+        fp = win_fonts / fname
+        if fp.is_file():
+            with contextlib.suppress(Exception):
+                font = ImageFont.truetype(str(fp), px_size)
+                break
+    if font is None:
+        font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def _wrap_caption_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: FontHandle,
+    max_width: int,
+    *,
+    max_lines: int = 2,
+) -> list[str]:
+    words = text.strip().split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = words[0]
+    for word in words[1:]:
+        candidate = f"{cur} {word}"
+        if draw.textlength(candidate, font=font) <= max_width:
+            cur = candidate
+        else:
+            lines.append(cur)
+            cur = word
+            if len(lines) >= max_lines - 1:
+                break
+    consumed = len(" ".join(lines).split()) if lines else 0
+    rest_words = words[consumed:] if lines else words
+    last_line = " ".join(rest_words)
+    if draw.textlength(last_line, font=font) > max_width:
+        while len(last_line) > 3 and draw.textlength(last_line + "...", font=font) > max_width:
+            last_line = last_line[:-1].rstrip()
+        last_line = last_line + "..."
+    lines.append(last_line)
+    return lines[:max_lines]
+
+
+def _draw_vector_icon(
+    draw: ImageDraw.ImageDraw,
+    kind: str,
+    cx: float,
+    cy: float,
+    r: float,
+    color: tuple[int, int, int, int],
+    s: int,
+) -> None:
+    sw = max(2, round(1.8 * s))
+    if kind in {"mute", "muted"}:
+        mw = r * 0.42
+        mh = r * 0.66
+        draw.rounded_rectangle(
+            [cx - mw, cy - mh - r * 0.10, cx + mw, cy + r * 0.14],
+            radius=max(2, round(mw)),
+            outline=color,
+            width=sw,
+        )
+        draw.arc(
+            [cx - r * 0.68, cy - r * 0.25, cx + r * 0.68, cy + r * 0.58],
+            start=0,
+            end=180,
+            fill=color,
+            width=sw,
+        )
+        draw.line([(cx, cy + r * 0.58), (cx, cy + r * 0.88)], fill=color, width=sw)
+        if kind == "muted":
+            draw.line(
+                [(cx - r * 0.72, cy + r * 0.72), (cx + r * 0.72, cy - r * 0.72)],
+                fill=(248, 113, 113, 255),
+                width=max(2, round(2.2 * s)),
+            )
+    elif kind == "pause":
+        bar_w = max(2, round(r * 0.24))
+        gap = r * 0.26
+        bh = r * 0.56
+        draw.rounded_rectangle(
+            [cx - gap - bar_w, cy - bh, cx - gap, cy + bh],
+            radius=max(1, bar_w // 2),
+            fill=color,
+        )
+        draw.rounded_rectangle(
+            [cx + gap, cy - bh, cx + gap + bar_w, cy + bh],
+            radius=max(1, bar_w // 2),
+            fill=color,
+        )
+    elif kind == "play":
+        pts = [
+            (cx - r * 0.34, cy - r * 0.52),
+            (cx - r * 0.34, cy + r * 0.52),
+            (cx + r * 0.58, cy),
+        ]
+        draw.polygon(pts, fill=color)
+    elif kind == "stop":
+        box = r * 0.44
+        draw.rounded_rectangle(
+            [cx - box, cy - box, cx + box, cy + box],
+            radius=max(2, round(2 * s)),
+            fill=color,
+        )
+    elif kind in {"vision_off", "vision_live", "vision_priv"}:
+        mw = r * 0.80
+        mh = r * 0.54
+        draw.rounded_rectangle(
+            [cx - mw, cy - mh - r * 0.14, cx + mw, cy + mh - r * 0.14],
+            radius=max(2, round(2.2 * s)),
+            outline=color,
+            width=sw,
+        )
+        draw.line(
+            [(cx - r * 0.40, cy + mh + r * 0.22), (cx + r * 0.40, cy + mh + r * 0.22)],
+            fill=color,
+            width=sw,
+        )
+        if kind == "vision_live":
+            dot_r = max(2, round(r * 0.24))
+            draw.ellipse(
+                [cx - dot_r, cy - r * 0.14 - dot_r, cx + dot_r, cy - r * 0.14 + dot_r],
+                fill=color,
+            )
+        elif kind == "vision_priv":
+            draw.line(
+                [(cx - r * 0.65, cy + r * 0.55), (cx + r * 0.65, cy - r * 0.65)],
+                fill=(251, 191, 36, 255),
+                width=max(2, round(2.0 * s)),
+            )
+
+
+def render_hud_surface(
+    state: HudState,
+    *,
+    hover_action: str | None = None,
+    pressed_action: str | None = None,
+    scale: int = 2,
+    now_mono: float | None = None,
+) -> tuple[Image.Image, HudGeometry]:
+    """Render supersampled Spatial Dark Glassmorphism HUD surface and hit-test map."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    geom = compute_hud_geometry(state)
+    s = max(1, min(3, scale))
+    w_px = geom.width * s
+    h_px = geom.height * s
+    base_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+    base_draw = ImageDraw.Draw(base_img)
+    overlay_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+    overlay_draw = ImageDraw.Draw(overlay_img)
+    fg_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(fg_img)
+
+    tone, headline, subline = classify_hud_tone_and_label(state)
+    accent = _TONE_ACCENTS.get(tone, (56, 189, 248))
+
+    # Surface fill + border matching Spatial Dark Glassmorphism & High Contrast tokens
+    if state.high_contrast:
+        bg_fill = (10, 12, 16, 250)
+        border_col = (255, 255, 255, 225)
+        rim_col = (255, 255, 255, 0)
+        text_primary = (255, 255, 255, 255)
+        text_muted = (226, 232, 240, 255)
+    else:
+        bg_fill = (12, 17, 27, 232)
+        border_col = (accent[0], accent[1], accent[2], 145)
+        rim_col = (255, 255, 255, 38)
+        text_primary = (248, 250, 252, 255)
+        text_muted = (154, 163, 178, 255)
+
+    pad = 1 * s
+    rad = geom.corner_radius * s
+    base_draw.rounded_rectangle(
+        [pad, pad, w_px - pad - 1, h_px - pad - 1],
+        radius=rad,
+        fill=bg_fill,
+        outline=border_col,
+        width=max(1, round(1.5 * s)),
+    )
+    if rim_col[3] > 0:
+        overlay_draw.line(
+            [(pad + rad, pad + s * 2), (w_px - pad - rad - 1, pad + s * 2)],
+            fill=rim_col,
+            width=max(1, s),
+        )
+
+    # Top header row (y: 0 .. 58)
+    orb_cx = 28 * s
+    orb_cy = 29 * s
+    orb_scale = 1.0 + min(0.18, state.rms / 9000.0) if not state.reduced_motion else 1.0
+    halo_r = round(14 * s * orb_scale)
+    core_r = round(5.5 * s)
+    overlay_draw.ellipse(
+        [orb_cx - halo_r, orb_cy - halo_r, orb_cx + halo_r, orb_cy + halo_r],
+        fill=(accent[0], accent[1], accent[2], 42),
+        outline=(accent[0], accent[1], accent[2], 195),
+        width=max(1, round(1.5 * s)),
+    )
+    draw.ellipse(
+        [orb_cx - core_r, orb_cy - core_r, orb_cx + core_r, orb_cy + core_r],
+        fill=(accent[0], accent[1], accent[2], 255),
+    )
+
+    f_title = _load_ui_font(round(13.5 * s), bold=True)
+    f_sub = _load_ui_font(round(10.5 * s), bold=False)
+    f_badge = _load_ui_font(round(10 * s), bold=True)
+    f_caption = _load_ui_font(round(12 * s), bold=False)
+
+    text_x = 52 * s
+    draw.text((text_x, 12 * s), headline, font=f_title, fill=text_primary)
+    draw.text((text_x, 31 * s), subline[:26], font=f_sub, fill=text_muted)
+
+    # Live 7-bar acoustic waveform before control buttons
+    header_buttons = [
+        btn for btn in geom.buttons if btn.action in {"vision", "mute", "listen", "interrupt"}
+    ]
+    leftmost_btn_x = min((btn.x0 for btn in header_buttons), default=geom.width - 12)
+    wave_right = (leftmost_btn_x - 10) * s
+    bar_w = max(2, round(2.6 * s))
+    bar_gap = max(2, round(2.6 * s))
+    wave_w = len(state.bars) * bar_w + (len(state.bars) - 1) * bar_gap
+    wave_x0 = wave_right - wave_w
+    max_bar_h = 20 * s
+    for idx, amp in enumerate(state.bars):
+        bx0 = wave_x0 + idx * (bar_w + bar_gap)
+        bh = max(4 * s, round(max_bar_h * min(1.0, max(0.18, amp))))
+        by0 = orb_cy - bh // 2
+        draw.rounded_rectangle(
+            [bx0, by0, bx0 + bar_w, by0 + bh],
+            radius=max(1, bar_w // 2),
+            fill=(accent[0], accent[1], accent[2], 235 if not state.muted else 110),
+        )
+
+    # Interactive control buttons in header
+    for btn in header_buttons:
+        is_hover = hover_action == btn.action
+        is_press = pressed_action == btn.action
+        x0, y0, x1, y1 = btn.x0 * s, btn.y0 * s, btn.x1 * s, btn.y1 * s
+        btn_fill = (25, 34, 52, 220) if not is_press else (38, 52, 78, 240)
+        btn_out = (148, 163, 184, 95)
+        icon_col = (248, 250, 252, 255)
+        if btn.action == "vision" and state.vision_mode != "off":
+            if state.vision_privacy_paused:
+                btn_fill = (58, 42, 12, 225)
+                btn_out = (251, 191, 36, 195)
+                icon_col = (251, 191, 36, 255)
+            else:
+                btn_fill = (14, 48, 38, 215)
+                btn_out = (52, 211, 153, 185)
+                icon_col = (52, 211, 153, 255)
+        elif btn.action == "mute" and state.muted:
+            btn_fill = (68, 24, 28, 225)
+            btn_out = (248, 113, 113, 185)
+            icon_col = (248, 113, 113, 255)
+        elif btn.action == "listen" and not state.paused and state.connected:
+            btn_fill = (14, 48, 38, 215)
+            btn_out = (52, 211, 153, 170)
+            icon_col = (52, 211, 153, 255)
+        elif btn.action == "interrupt":
+            btn_fill = (58, 42, 12, 225)
+            btn_out = (251, 191, 36, 195)
+            icon_col = (251, 191, 36, 255)
+        if is_hover:
+            btn_out = (56, 189, 248, 240)
+            btn_fill = (32, 44, 68, 240)
+
+        overlay_draw.ellipse(
+            [x0, y0, x1, y1],
+            fill=btn_fill,
+            outline=btn_out,
+            width=max(1, round((1.8 if is_hover else 1.2) * s)),
+        )
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        ir = 8.5 * s
+        if btn.action == "vision":
+            vis_icon = (
+                "vision_off"
+                if state.vision_mode == "off"
+                else ("vision_priv" if state.vision_privacy_paused else "vision_live")
+            )
+            _draw_vector_icon(draw, vis_icon, cx, cy, ir, icon_col, s)
+        elif btn.action == "mute":
+            _draw_vector_icon(draw, "muted" if state.muted else "mute", cx, cy, ir, icon_col, s)
+        elif btn.action == "interrupt":
+            _draw_vector_icon(draw, "stop", cx, cy, ir, icon_col, s)
+        else:
+            _draw_vector_icon(draw, "play" if state.paused else "pause", cx, cy, ir, icon_col, s)
+
+    # Expanded subtitle capsule
+    if geom.mode == "subtitle":
+        card_x0, card_y0 = 12 * s, 58 * s
+        card_x1, card_y1 = w_px - 12 * s, h_px - 10 * s
+        overlay_draw.rounded_rectangle(
+            [card_x0, card_y0, card_x1, card_y1],
+            radius=16 * s,
+            fill=(8, 12, 20, 220),
+            outline=(148, 163, 184, 70),
+            width=max(1, s),
+        )
+        role_txt = (
+            "YOU"
+            if state.subtitle_role == "USER"
+            else ("ACTION" if state.subtitle_role == "ACTION" else "OMNI")
+        )
+        badge_col = (52, 211, 153) if role_txt == "YOU" else (56, 189, 248)
+        draw.rounded_rectangle(
+            [card_x0 + 10 * s, card_y0 + 8 * s, card_x0 + 62 * s, card_y0 + 23 * s],
+            radius=8 * s,
+            fill=(badge_col[0], badge_col[1], badge_col[2], 38),
+            outline=(badge_col[0], badge_col[1], badge_col[2], 120),
+            width=max(1, s),
+        )
+        draw.text(
+            (card_x0 + 18 * s, card_y0 + 9 * s),
+            role_txt,
+            font=f_badge,
+            fill=(*badge_col, 255),
+        )
+        lines = _wrap_caption_lines(
+            draw,
+            state.subtitle_text,
+            f_caption,
+            card_x1 - card_x0 - 24 * s,
+            max_lines=2,
+        )
+        for i, line in enumerate(lines):
+            draw.text(
+                (card_x0 + 10 * s, card_y0 + (26 + i * 16) * s),
+                line,
+                font=f_caption,
+                fill=text_primary,
+            )
+
+    # Expanded Approval / Headphone confirmation card
+    if geom.mode == "approval" and state.approval is not None:
+        ap = state.approval
+        is_t2 = ap.kind == "tier2"
+        ap_accent = (251, 191, 36) if is_t2 else (56, 189, 248)
+        ap_bg = (34, 25, 12, 232) if is_t2 else (13, 25, 43, 232)
+        cx0, cy0, cx1, cy1 = 12 * s, 58 * s, w_px - 12 * s, h_px - 8 * s
+        overlay_draw.rounded_rectangle(
+            [cx0, cy0, cx1, cy1],
+            radius=16 * s,
+            fill=ap_bg,
+            outline=(*ap_accent, 150),
+            width=max(1, round(1.2 * s)),
+        )
+        rem = max(0.0, ap.expires_at_mono - now)
+        timer_txt = f"{rem:.1f}s left"
+        draw.text(
+            (cx0 + 10 * s, cy0 + 8 * s),
+            ap.title[:34],
+            font=f_title,
+            fill=(*ap_accent, 255),
+        )
+        t_w = draw.textlength(timer_txt, font=f_badge)
+        draw.text(
+            (cx1 - t_w - 12 * s, cy0 + 9 * s),
+            timer_txt,
+            font=f_badge,
+            fill=(*ap_accent, 255),
+        )
+        sum_lines = _wrap_caption_lines(
+            draw,
+            ap.summary,
+            f_caption,
+            cx1 - cx0 - 22 * s,
+            max_lines=1,
+        )
+        if sum_lines:
+            draw.text(
+                (cx0 + 10 * s, cy0 + 27 * s),
+                sum_lines[0],
+                font=f_caption,
+                fill=text_primary,
+            )
+
+        approval_buttons = [btn for btn in geom.buttons if btn.action in {"approve", "cancel"}]
+        for btn in approval_buttons:
+            is_h = hover_action == btn.action
+            bx0, by0, bx1, by1 = btn.x0 * s, btn.y0 * s, btn.x1 * s, btn.y1 * s
+            if btn.action == "approve":
+                fill_b = (248, 250, 252, 255) if not is_h else (125, 211, 252, 255)
+                out_b = (255, 255, 255, 240)
+                txt_b = (8, 12, 20, 255)
+                lbl_b = "Approve Action" if is_t2 else "Switch Audio"
+            else:
+                fill_b = (56, 22, 26, 230) if not is_h else (82, 28, 34, 245)
+                out_b = (248, 113, 113, 210)
+                txt_b = (248, 113, 113, 255)
+                lbl_b = "Cancel Action" if is_t2 else "Keep Speakers"
+            overlay_draw.rounded_rectangle(
+                [bx0, by0, bx1, by1],
+                radius=19 * s,
+                fill=fill_b,
+                outline=out_b,
+                width=max(1, round(1.5 * s)),
+            )
+            lw = draw.textlength(lbl_b, font=f_title)
+            draw.text(
+                (bx0 + (bx1 - bx0 - lw) / 2.0, by0 + 9 * s),
+                lbl_b,
+                font=f_title,
+                fill=txt_b,
+            )
+
+    img = Image.alpha_composite(Image.alpha_composite(base_img, overlay_img), fg_img)
+    if s > 1:
+        img = img.resize((geom.width, geom.height), Image.Resampling.LANCZOS)
+    return img, geom
+
+
+def rgba_to_premultiplied_bgra(img: Image.Image) -> bytes:
+    """Convert PIL RGBA image into premultiplied BGRA bytes for UpdateLayeredWindow."""
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint16)
+    alpha = arr[..., 3:4]
+    premul_rgb = (arr[..., :3] * alpha + 127) // 255
+    out = np.empty_like(arr, dtype=np.uint8)
+    out[..., 0] = premul_rgb[..., 2]
+    out[..., 1] = premul_rgb[..., 1]
+    out[..., 2] = premul_rgb[..., 0]
+    out[..., 3] = alpha[..., 0]
+    return out.tobytes()
+
+
+class HudHubBridge:
+    """Synchronizes HudState over /ws/ui with HTTPS/CA support and REST control fallback."""
+
+    def __init__(
+        self,
+        *,
+        hub_url: str,
+        bearer_token: str = "",
+        ca_cert_path: Path | None = None,
+        on_state_changed: Callable[[HudState], None] | None = None,
+    ) -> None:
+        self._hub_url = hub_url.rstrip("/")
+        self._bearer_token = bearer_token.strip()
+        self._ca_cert_path = ca_cert_path
+        self._on_state_changed = on_state_changed
+        self._lock = threading.Lock()
+        self._state = HudState()
+        self._ws: ClientConnection | None = None
+        self._stop_event = threading.Event()
+        self._ssl_ctx: ssl.SSLContext | None = None
+        if self._hub_url.startswith("https://"):
+            if ca_cert_path is not None and ca_cert_path.is_file():
+                self._ssl_ctx = ssl.create_default_context(cafile=str(ca_cert_path))
+            else:
+                self._ssl_ctx = ssl.create_default_context()
+        self._http = httpx.Client(
+            timeout=3.5,
+            verify=str(ca_cert_path) if (ca_cert_path and ca_cert_path.is_file()) else True,
+        )
+
+    def set_on_state_changed(self, callback: Callable[[HudState], None] | None) -> None:
+        """Set or replace UI redraw notification callback."""
+        self._on_state_changed = callback
+
+    @property
+    def state(self) -> HudState:
+        """Return latest synchronized HudState snapshot."""
+        with self._lock:
+            return self._state
+
+    def _ws_uri(self) -> str:
+        if self._hub_url.startswith("https://"):
+            base = "wss://" + self._hub_url[len("https://") :]
+        elif self._hub_url.startswith("http://"):
+            base = "ws://" + self._hub_url[len("http://") :]
+        else:
+            base = self._hub_url
+        return f"{base}/ws/ui"
+
+    def _update_state(self, payload: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._state = reduce_hud_event(self._state, payload)
+            snap = self._state
+        if self._on_state_changed is not None:
+            self._on_state_changed(snap)
+
+    def send_action(
+        self,
+        action: str,
+        *,
+        high_contrast_cb: Callable[[], None] | None = None,
+    ) -> None:
+        """Dispatch HUD button action over WebSocket or REST control fallback."""
+        with self._lock:
+            st = self._state
+            ws_conn = self._ws
+        payload: dict[str, Any] | None = None
+        rest_action: str | None = None
+        if action == "mute":
+            payload = {"type": "toggle_mute"}
+            rest_action = "toggle_mute"
+        elif action == "listen":
+            payload = {"type": "toggle_listen"}
+            rest_action = "toggle_listen"
+        elif action == "interrupt":
+            payload = {"type": "barge_in"}
+            rest_action = "barge_in"
+        elif action == "vision":
+            if st.vision_mode == "camera":
+                payload = {"type": "set_vision_mode", "mode": "off"}
+                rest_action = "set_vision_mode"
+            else:
+                payload = {"type": "toggle_screen_share"}
+                rest_action = "toggle_screen_share"
+        elif action in {"approve", "cancel"} and st.approval is not None:
+            approved = action == "approve"
+            if st.approval.kind == "tier2":
+                payload = {"type": "tier2_response", "approved": approved}
+            else:
+                payload = {
+                    "type": "headphone_response",
+                    "approved": approved,
+                    "requestId": st.approval.request_id,
+                }
+        elif action == "high_contrast" and high_contrast_cb is not None:
+            high_contrast_cb()
+            return
+
+        if payload is None:
+            return
+        if ws_conn is not None:
+            try:
+                ws_conn.send(json.dumps(payload))
+                return
+            except Exception as exc:
+                _LOGGER.debug("hud.ws_send_failed", error=type(exc).__name__)
+        if rest_action is not None:
+            headers = (
+                {"Authorization": f"Bearer {self._bearer_token}"}
+                if self._bearer_token
+                else {}
+            )
+            with contextlib.suppress(Exception):
+                self._http.post(
+                    f"{self._hub_url}/admin/control",
+                    json={"action": rest_action},
+                    headers=headers,
+                )
+
+    def poll_health_once(self) -> bool:
+        """Fetch /health once to update HUD state immediately when WS is connecting."""
+        try:
+            resp = self._http.get(f"{self._hub_url}/health")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, Mapping):
+                    self._update_state(data)
+                    return True
+        except Exception:
+            self._update_state({"type": "disconnected", "reason": "Hub unreachable"})
+        return False
+
+    def run_loop(self) -> None:
+        """Maintain persistent /ws/ui connection with exponential backoff."""
+        backoff = 0.6
+        headers = (
+            {"Authorization": f"Bearer {self._bearer_token}"}
+            if self._bearer_token
+            else None
+        )
+        while not self._stop_event.is_set():
+            try:
+                with ws_connect(
+                    self._ws_uri(),
+                    ssl=self._ssl_ctx,
+                    additional_headers=headers,
+                    open_timeout=5.0,
+                    close_timeout=2.0,
+                ) as conn:
+                    with self._lock:
+                        self._ws = conn
+                    backoff = 0.6
+                    for raw_msg in conn:
+                        if self._stop_event.is_set():
+                            break
+                        if not isinstance(raw_msg, str):
+                            continue
+                        try:
+                            data = json.loads(raw_msg)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(data, Mapping):
+                            self._update_state(data)
+            except Exception as exc:
+                _LOGGER.debug("hud.ws_disconnected", error=type(exc).__name__)
+            finally:
+                with self._lock:
+                    self._ws = None
+            if not self._stop_event.is_set():
+                if not self.poll_health_once():
+                    self._update_state({"type": "disconnected"})
+                self._stop_event.wait(backoff)
+                backoff = min(6.0, backoff * 1.6)
+
+    def stop(self) -> None:
+        """Stop WS loop cleanly and close HTTP pool."""
+        self._stop_event.set()
+        with self._lock:
+            ws_conn = self._ws
+            self._ws = None
+        if ws_conn is not None:
+            with contextlib.suppress(Exception):
+                ws_conn.close()
+        with contextlib.suppress(Exception):
+            self._http.close()
+
+
+def _resolve_hud_token(repo_root: Path) -> str:
+    env_tok = os.environ.get("OMNI_MCP_BEARER_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    token_file = repo_root / "data" / "pairing_token.bin"
+    core_dir = str(repo_root / "core-hub")
+    if core_dir not in sys.path:
+        sys.path.insert(0, core_dir)
+    for rel in ("shared-contracts", "security-policy"):
+        p = str(repo_root / rel)
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    try:
+        from core_hub.secret_store import read_persistent_bearer_token
+
+        tok = read_persistent_bearer_token(token_file)
+        return tok or ""
+    except Exception:
+        return ""
+
+
+def _acquire_hud_singleton(port: int) -> Any:
+    if sys.platform != "win32":
+        return None
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is None:
+        return None
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+    kernel32.CreateMutexW.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    handle = kernel32.CreateMutexW(None, False, f"Local\\OMNI_VOICE_FLOATING_HUD_{port}")
+    if kernel32.GetLastError() == 183:
+        if handle:
+            kernel32.CloseHandle(handle)
+        return False
+    return handle
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.kill(pid, 0)
+            return True
+        return False
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is None:
+        return True
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel32.WaitForSingleObject.restype = wt.DWORD
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    synchronize = 0x00100000
+    handle = kernel32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return False
+    try:
+        wait_timeout = 0x00000102
+        return bool(kernel32.WaitForSingleObject(handle, 0) == wait_timeout)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _run_win32_overlay(
+    *,
+    bridge: HudHubBridge,
+    layout_store: HudLayoutStore,
+    hub_url: str,
+    parent_pid: int,
+) -> int:
+    """Create and run always-on-top non-focus-stealing Win32 layered HUD loop."""
+    if sys.platform != "win32":
+        _LOGGER.info("hud.win32_skipped_non_windows", platform=sys.platform)
+        return 0
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 1
+
+    user32 = windll.user32
+    gdi32 = windll.gdi32
+    kernel32 = windll.kernel32
+
+    lresult_t = ctypes.c_ssize_t
+    wndproc_t = ctypes.WINFUNCTYPE(
+        lresult_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM
+    )
+
+    class _Point(ctypes.Structure):
+        _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
+
+    class _Size(ctypes.Structure):
+        _fields_ = [("cx", wt.LONG), ("cy", wt.LONG)]
+
+    class _BlendFunction(ctypes.Structure):
+        _fields_ = [
+            ("BlendOp", wt.BYTE),
+            ("BlendFlags", wt.BYTE),
+            ("SourceConstantAlpha", wt.BYTE),
+            ("AlphaFormat", wt.BYTE),
+        ]
+
+    class _BitmapInfoHeader(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wt.DWORD),
+            ("biWidth", wt.LONG),
+            ("biHeight", wt.LONG),
+            ("biPlanes", wt.WORD),
+            ("biBitCount", wt.WORD),
+            ("biCompression", wt.DWORD),
+            ("biSizeImage", wt.DWORD),
+            ("biXPelsPerMeter", wt.LONG),
+            ("biYPelsPerMeter", wt.LONG),
+            ("biClrUsed", wt.DWORD),
+            ("biClrImportant", wt.DWORD),
+        ]
+
+    class _BitmapInfo(ctypes.Structure):
+        _fields_ = [
+            ("bmiHeader", _BitmapInfoHeader),
+            ("bmiColors", wt.DWORD * 3),
+        ]
+
+    class _MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("rcMonitor", wt.RECT),
+            ("rcWork", wt.RECT),
+            ("dwFlags", wt.DWORD),
+        ]
+
+    class _TrackMouseEvent(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("dwFlags", wt.DWORD),
+            ("hwndTrack", wt.HWND),
+            ("dwHoverTime", wt.DWORD),
+        ]
+
+    class _WndClassExW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.UINT),
+            ("style", wt.UINT),
+            ("lpfnWndProc", wndproc_t),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wt.HINSTANCE),
+            ("hIcon", wt.HICON),
+            ("hCursor", wt.HANDLE),
+            ("hbrBackground", wt.HBRUSH),
+            ("lpszMenuName", wt.LPCWSTR),
+            ("lpszClassName", wt.LPCWSTR),
+            ("hIconSm", wt.HICON),
+        ]
+
+    class _Msg(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wt.HWND),
+            ("message", wt.UINT),
+            ("wParam", wt.WPARAM),
+            ("lParam", wt.LPARAM),
+            ("time", wt.DWORD),
+            ("pt", _Point),
+        ]
+
+    user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.DefWindowProcW.restype = lresult_t
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WndClassExW)]
+    user32.RegisterClassExW.restype = wt.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wt.HWND
+    user32.UpdateLayeredWindow.argtypes = [
+        wt.HWND, wt.HDC, ctypes.POINTER(_Point), ctypes.POINTER(_Size),
+        wt.HDC, ctypes.POINTER(_Point), wt.COLORREF,
+        ctypes.POINTER(_BlendFunction), wt.DWORD,
+    ]
+    user32.UpdateLayeredWindow.restype = wt.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(_Msg), wt.HWND, wt.UINT, wt.UINT]
+    user32.GetMessageW.restype = wt.BOOL
+    user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.PostMessageW.restype = wt.BOOL
+    user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.MonitorFromPoint.argtypes = [_Point, wt.DWORD]
+    user32.MonitorFromPoint.restype = wt.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MonitorInfo)]
+    user32.GetMonitorInfoW.restype = wt.BOOL
+    user32.TrackMouseEvent.argtypes = [ctypes.POINTER(_TrackMouseEvent)]
+    user32.TrackMouseEvent.restype = wt.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(_Point)]
+    user32.GetCursorPos.restype = wt.BOOL
+    user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+    user32.SystemParametersInfoW.restype = wt.BOOL
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.SetForegroundWindow.restype = wt.BOOL
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wt.HMENU
+    user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+    user32.AppendMenuW.restype = wt.BOOL
+    user32.TrackPopupMenu.argtypes = [
+        wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, wt.HWND, ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenu.restype = wt.BOOL
+    user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+    user32.LoadCursorW.restype = wt.HANDLE
+    user32.SetCursor.argtypes = [wt.HANDLE]
+    user32.SetCursor.restype = wt.HANDLE
+    user32.DestroyMenu.argtypes = [wt.HMENU]
+    user32.DestroyMenu.restype = wt.BOOL
+    user32.DestroyWindow.argtypes = [wt.HWND]
+    user32.DestroyWindow.restype = wt.BOOL
+    user32.GetDC.argtypes = [wt.HWND]
+    user32.GetDC.restype = wt.HDC
+    user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+    gdi32.CreateCompatibleDC.restype = wt.HDC
+    gdi32.DeleteDC.argtypes = [wt.HDC]
+    gdi32.DeleteDC.restype = wt.BOOL
+    gdi32.CreateDIBSection.argtypes = [
+        wt.HDC, ctypes.POINTER(_BitmapInfo), wt.UINT,
+        ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = wt.HBITMAP
+    gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+    gdi32.SelectObject.restype = wt.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+    gdi32.DeleteObject.restype = wt.BOOL
+    kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wt.HINSTANCE
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.SetCapture.argtypes = [wt.HWND]
+    user32.SetCapture.restype = wt.HWND
+    user32.ReleaseCapture.argtypes = []
+    user32.ReleaseCapture.restype = wt.BOOL
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(_Msg)]
+    user32.TranslateMessage.restype = wt.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(_Msg)]
+    user32.DispatchMessageW.restype = lresult_t
+    with contextlib.suppress(AttributeError):
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+
+    with contextlib.suppress(Exception):
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+
+    anim_flag = wt.BOOL(1)
+    with contextlib.suppress(Exception):
+        user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(anim_flag), 0)
+    os_reduced_motion = not bool(anim_flag.value)
+
+    cfg = layout_store.load()
+    hwnd_holder: list[int] = [0]
+    render_state_ref: list[HudState] = [
+        replace(bridge.state, high_contrast=cfg.high_contrast, reduced_motion=os_reduced_motion)
+    ]
+    geom_ref: list[HudGeometry] = [compute_hud_geometry(render_state_ref[0])]
+    pos_ref: list[tuple[int, int]] = [(0, 0)]
+    hover_ref: list[str | None] = [None]
+    pressed_ref: list[str | None] = [None]
+    dragging_ref: list[bool] = [False]
+    drag_moved_ref: list[bool] = [False]
+    drag_offset_ref: list[tuple[int, int]] = [(0, 0)]
+    drag_start_pt_ref: list[tuple[int, int]] = [(0, 0)]
+    tme_active_ref: list[bool] = [False]
+    last_render_sig_ref: list[tuple[Any, ...] | None] = [None]
+    arrow_cursor = user32.LoadCursorW(0, ctypes.c_void_p(32512))
+    hand_cursor = user32.LoadCursorW(0, ctypes.c_void_p(32649))
+
+    def _current_work_area() -> tuple[int, int, int, int]:
+        hmon = user32.MonitorFromPoint(_Point(pos_ref[0][0], pos_ref[0][1]), 2)
+        mi = _MonitorInfo()
+        mi.cbSize = ctypes.sizeof(_MonitorInfo)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            rc = mi.rcWork
+            return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+        return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+
+    pos_ref[0] = compute_anchor_origin(
+        cfg.anchor,
+        geom_ref[0].width,
+        geom_ref[0].height,
+        _current_work_area(),
+        custom_x=cfg.x,
+        custom_y=cfg.y,
+    )
+
+    def _redraw(*, force: bool = True) -> None:
+        hwnd = hwnd_holder[0]
+        if not hwnd:
+            return
+        cur_st = advance_hud_visuals(
+            replace(
+                bridge.state,
+                high_contrast=cfg.high_contrast,
+                reduced_motion=os_reduced_motion,
+            )
+        )
+        ap_timer_bucket = (
+            round(max(0.0, cur_st.approval.expires_at_mono - time.monotonic()), 1)
+            if cur_st.approval is not None
+            else None
+        )
+        sig: tuple[Any, ...] = (
+            cur_st.connected,
+            cur_st.fsm_state,
+            cur_st.muted,
+            cur_st.paused,
+            cur_st.local_only,
+            cur_st.active_model,
+            cur_st.bars,
+            cur_st.subtitle_text,
+            cur_st.subtitle_role,
+            cur_st.approval.title if cur_st.approval else None,
+            ap_timer_bucket,
+            cur_st.high_contrast,
+            hover_ref[0],
+            pressed_ref[0],
+            pos_ref[0],
+        )
+        if not force and last_render_sig_ref[0] == sig:
+            return
+        last_render_sig_ref[0] = sig
+        render_state_ref[0] = cur_st
+        img, geom = render_hud_surface(
+            cur_st,
+            hover_action=hover_ref[0],
+            pressed_action=pressed_ref[0],
+            scale=2,
+        )
+        geom_ref[0] = geom
+        if not dragging_ref[0]:
+            pos_ref[0] = compute_anchor_origin(
+                cfg.anchor,
+                geom.width,
+                geom.height,
+                _current_work_area(),
+                custom_x=cfg.x,
+                custom_y=cfg.y,
+            )
+
+        raw_bgra = rgba_to_premultiplied_bgra(img)
+        screen_dc = user32.GetDC(0)
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        hbmp = None
+        old_obj = None
+        try:
+            bmi = _BitmapInfo()
+            bmi.bmiHeader.biSize = ctypes.sizeof(_BitmapInfoHeader)
+            bmi.bmiHeader.biWidth = geom.width
+            bmi.bmiHeader.biHeight = -geom.height
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0  # BI_RGB
+            bits = ctypes.c_void_p()
+            hbmp = gdi32.CreateDIBSection(screen_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), 0, 0)
+            if not hbmp or not bits.value:
+                return
+            ctypes.memmove(bits.value, raw_bgra, len(raw_bgra))
+            old_obj = gdi32.SelectObject(mem_dc, hbmp)
+            dst_pt = _Point(pos_ref[0][0], pos_ref[0][1])
+            src_pt = _Point(0, 0)
+            sz = _Size(geom.width, geom.height)
+            blend = _BlendFunction(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
+            user32.UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                ctypes.byref(dst_pt),
+                ctypes.byref(sz),
+                mem_dc,
+                ctypes.byref(src_pt),
+                0,
+                ctypes.byref(blend),
+                2,  # ULW_ALPHA
+            )
+        finally:
+            if old_obj:
+                gdi32.SelectObject(mem_dc, old_obj)
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(0, screen_dc)
+
+    def _xy_from_lparam(lp: int) -> tuple[int, int]:
+        lx = ctypes.c_short(lp & 0xFFFF).value
+        ly = ctypes.c_short((lp >> 16) & 0xFFFF).value
+        return lx, ly
+
+    def _show_context_menu(hwnd: int) -> None:
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        try:
+            items = [
+                (1001, "Snap: Top Center"),
+                (1002, "Snap: Top Right"),
+                (1003, "Snap: Bottom Right"),
+                (1004, "Toggle High Contrast"),
+                (1005, "Open Operator Console"),
+                (1006, "Hide Floating HUD"),
+            ]
+            for cmd_id, label in items:
+                user32.AppendMenuW(menu, 0x0000, cmd_id, label)
+            cur = _Point()
+            user32.GetCursorPos(ctypes.byref(cur))
+            user32.SetForegroundWindow(hwnd)
+            chosen = user32.TrackPopupMenu(menu, 0x0100 | 0x0002, cur.x, cur.y, 0, hwnd, 0)
+            if chosen in {1001, 1002, 1003}:
+                cfg_map = {1001: "top_center", 1002: "top_right", 1003: "bottom_right"}
+                new_anchor = cfg_map[chosen]
+                nonlocal cfg
+                cfg = replace(cfg, anchor=new_anchor, x=None, y=None)
+                layout_store.save(cfg)
+                _redraw()
+            elif chosen == 1004:
+                cfg = replace(cfg, high_contrast=not cfg.high_contrast)
+                layout_store.save(cfg)
+                _redraw()
+            elif chosen == 1005:
+                webbrowser.open(f"{hub_url.rstrip('/')}/")
+            elif chosen == 1006:
+                user32.DestroyWindow(hwnd)
+        finally:
+            user32.DestroyMenu(menu)
+
+    def _wnd_proc(hwnd: int, msg: int, wp: int, lp: int) -> int:
+        nonlocal cfg
+        if msg == 0x0021:  # WM_MOUSEACTIVATE -> never steal focus
+            return 3  # MA_NOACTIVATE
+        if msg == 0x0020:  # WM_SETCURSOR -> pointer over action pills
+            user32.SetCursor(hand_cursor if hover_ref[0] is not None else arrow_cursor)
+            return 1
+        if msg == 0x0401:  # Custom dirty signal
+            _redraw(force=True)
+            return 0
+        if msg == 0x0113:  # WM_TIMER
+            if wp == 2 and parent_pid > 0 and not _is_pid_alive(parent_pid):
+                user32.DestroyWindow(hwnd)
+                return 0
+            _redraw(force=False)
+            return 0
+        if msg == 0x0200:  # WM_MOUSEMOVE
+            lx, ly = _xy_from_lparam(lp)
+            if dragging_ref[0]:
+                cur = _Point()
+                user32.GetCursorPos(ctypes.byref(cur))
+                dx = abs(cur.x - drag_start_pt_ref[0][0])
+                dy = abs(cur.y - drag_start_pt_ref[0][1])
+                if dx > 4 or dy > 4:
+                    drag_moved_ref[0] = True
+                nx, ny = clamp_to_work_area(
+                    cur.x - drag_offset_ref[0][0],
+                    cur.y - drag_offset_ref[0][1],
+                    geom_ref[0].width,
+                    geom_ref[0].height,
+                    _current_work_area(),
+                )
+                pos_ref[0] = (nx, ny)
+                _redraw()
+                return 0
+            if not tme_active_ref[0]:
+                tme = _TrackMouseEvent(ctypes.sizeof(_TrackMouseEvent), 0x00000002, hwnd, 0)
+                user32.TrackMouseEvent(ctypes.byref(tme))
+                tme_active_ref[0] = True
+            hit = hit_test_hud(geom_ref[0], lx, ly)
+            if hit != hover_ref[0]:
+                hover_ref[0] = hit
+                _redraw()
+            return 0
+        if msg == 0x02A3:  # WM_MOUSELEAVE
+            tme_active_ref[0] = False
+            if hover_ref[0] is not None or pressed_ref[0] is not None:
+                hover_ref[0] = None
+                pressed_ref[0] = None
+                _redraw()
+            return 0
+        if msg == 0x0201:  # WM_LBUTTONDOWN
+            lx, ly = _xy_from_lparam(lp)
+            hit = hit_test_hud(geom_ref[0], lx, ly)
+            if hit is not None:
+                pressed_ref[0] = hit
+                _redraw()
+                return 0
+            dragging_ref[0] = True
+            drag_moved_ref[0] = False
+            cur = _Point()
+            user32.GetCursorPos(ctypes.byref(cur))
+            drag_start_pt_ref[0] = (cur.x, cur.y)
+            drag_offset_ref[0] = (cur.x - pos_ref[0][0], cur.y - pos_ref[0][1])
+            user32.SetCapture(hwnd)
+            return 0
+        if msg == 0x0202:  # WM_LBUTTONUP
+            lx, ly = _xy_from_lparam(lp)
+            if dragging_ref[0]:
+                dragging_ref[0] = False
+                user32.ReleaseCapture()
+                if drag_moved_ref[0]:
+                    cfg = replace(cfg, anchor="custom", x=pos_ref[0][0], y=pos_ref[0][1])
+                    layout_store.save(cfg)
+                return 0
+            was_pressed = pressed_ref[0]
+            pressed_ref[0] = None
+            hit = hit_test_hud(geom_ref[0], lx, ly)
+            if was_pressed and hit == was_pressed:
+                bridge.send_action(hit)
+            _redraw()
+            return 0
+        if msg == 0x0203:  # WM_LBUTTONDBLCLK
+            lx, ly = _xy_from_lparam(lp)
+            if hit_test_hud(geom_ref[0], lx, ly) is None:
+                webbrowser.open(f"{hub_url.rstrip('/')}/")
+            return 0
+        if msg == 0x0205:  # WM_RBUTTONUP
+            _show_context_menu(hwnd)
+            return 0
+        if msg == 0x0002:  # WM_DESTROY
+            user32.PostQuitMessage(0)
+            return 0
+        return int(user32.DefWindowProcW(hwnd, msg, wp, lp))
+
+    wndproc_cb = wndproc_t(_wnd_proc)
+    hinst = kernel32.GetModuleHandleW(None)
+    cls_name = "OmniVoiceFloatingHudWnd"
+    wc = _WndClassExW()
+    wc.cbSize = ctypes.sizeof(_WndClassExW)
+    wc.style = 0x0008  # CS_DBLCLKS
+    wc.lpfnWndProc = wndproc_cb
+    wc.hInstance = hinst
+    wc.hCursor = arrow_cursor
+    wc.lpszClassName = cls_name
+    user32.RegisterClassExW(ctypes.byref(wc))
+
+    # WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    ex_style = 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000
+    style = 0x80000000 | 0x10000000  # WS_POPUP | WS_VISIBLE
+    hwnd = user32.CreateWindowExW(
+        ex_style,
+        cls_name,
+        "OMNI-VOICE Floating HUD",
+        style,
+        pos_ref[0][0],
+        pos_ref[0][1],
+        geom_ref[0].width,
+        geom_ref[0].height,
+        0,
+        0,
+        hinst,
+        None,
+    )
+    if not hwnd:
+        return 1
+    hwnd_holder[0] = int(hwnd)
+
+    def _notify_redraw(_st: HudState) -> None:
+        user32.PostMessageW(hwnd, 0x0401, 0, 0)
+
+    bridge.set_on_state_changed(_notify_redraw)
+    ws_thread = threading.Thread(target=bridge.run_loop, daemon=True)
+    ws_thread.start()
+    _redraw()
+
+    user32.SetTimer(hwnd, 1, 45, None)
+    if parent_pid > 0:
+        user32.SetTimer(hwnd, 2, 1000, None)
+
+    msg = _Msg()
+    try:
+        while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    finally:
+        bridge.stop()
+        ws_thread.join(timeout=1.5)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point launching the OMNI-VOICE Windows Floating Voice HUD overlay."""
+    parser = argparse.ArgumentParser(description="OMNI-VOICE Floating Voice HUD Overlay")
+    parser.add_argument("--hub-url", default="http://127.0.0.1:8765")
+    parser.add_argument("--ca-cert", default="")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--parent-pid", type=int, default=0)
+    args = parser.parse_args(argv)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    singleton = _acquire_hud_singleton(args.port)
+    if singleton is False:
+        _LOGGER.info("hud.already_running", port=args.port)
+        return 0
+
+    ca_path = Path(args.ca_cert) if args.ca_cert else (repo_root / "certs" / "ca.crt")
+    resolved_ca = ca_path if ca_path.is_file() else None
+    bearer = _resolve_hud_token(repo_root)
+    layout_store = HudLayoutStore(repo_root / "data" / "hud_layout.json")
+    bridge = HudHubBridge(
+        hub_url=args.hub_url,
+        bearer_token=bearer,
+        ca_cert_path=resolved_ca,
+    )
+    return _run_win32_overlay(
+        bridge=bridge,
+        layout_store=layout_store,
+        hub_url=args.hub_url,
+        parent_pid=args.parent_pid,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,357 @@
+"""Unit, contract, and visual-render tests for the Windows & Web Floating Voice HUD."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from core_hub.app import create_app
+from core_hub.config import HubSettings
+from core_hub.console import OPERATOR_CONSOLE_HTML, render_operator_console_html
+from core_hub.hud import FLOATING_HUD_HTML, render_floating_hud_html
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_script_module(rel_path: str, mod_name: str) -> Any:
+    target = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(mod_name, target)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_hud_state_reducer_lifecycle_transcripts_and_confirmations() -> None:
+    """HudState handles snapshot, merged transcripts, Tier-2, headphones, and timeouts cleanly."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+    st = hud.HudState()
+
+    st = hud.reduce_hud_event(
+        st,
+        {
+            "type": "state_snapshot",
+            "fsmState": "LISTENING",
+            "muted": False,
+            "paused": False,
+            "localOnly": False,
+            "activeModel": "gemini-3.8-live",
+            "rms": 920.0,
+        },
+        now_mono=10.0,
+    )
+    assert st.connected is True
+    assert st.fsm_state == "LISTENING"
+    tone, label, sub = hud.classify_hud_tone_and_label(st)
+    assert tone == hud.HudTone.LISTENING
+    assert label == "Listening"
+    assert sub == "gemini-3.8-live"
+
+    st = hud.reduce_hud_event(
+        st,
+        {"type": "transcript", "role": "assistant", "text": "Opening YouTube", "source": "live"},
+        now_mono=11.0,
+    )
+    st = hud.reduce_hud_event(
+        st,
+        {
+            "type": "transcript_final",
+            "role": "assistant",
+            "text": "Opening YouTube for Lo-Fi music.",
+            "source": "live",
+        },
+        now_mono=11.5,
+    )
+    assert st.subtitle_text == "Opening YouTube for Lo-Fi music."
+
+    st = hud.reduce_hud_event(
+        st,
+        {
+            "type": "tier2_challenge",
+            "toolName": "system.power",
+            "summary": "Restart PC cleanly?",
+            "ttlSeconds": 15.0,
+        },
+        now_mono=12.0,
+    )
+    assert st.approval is not None
+    assert st.approval.kind == "tier2"
+    tone, label, _ = hud.classify_hud_tone_and_label(st)
+    assert tone == hud.HudTone.WARN
+    assert label == "Approval Required"
+
+    st = hud.reduce_hud_event(st, {"type": "tier2_resolved", "approved": True}, now_mono=13.0)
+    assert st.approval is None
+
+    st = hud.reduce_hud_event(
+        st,
+        {
+            "type": "headphone_switch_prompt",
+            "requestId": "hp_1",
+            "deviceName": "Sony WH-1000XM5",
+            "prompt": "Switch audio to Sony WH-1000XM5?",
+        },
+        now_mono=14.0,
+    )
+    assert st.approval is not None
+    assert st.approval.kind == "headphone"
+    assert st.approval.request_id == "hp_1"
+
+    st = hud.advance_hud_visuals(st, now_mono=35.0)
+    assert st.approval is None
+    assert st.subtitle_text == ""
+
+
+def test_hud_geometry_hit_testing_and_work_area_clamping(tmp_path: Path) -> None:
+    """Dynamic Island hitboxes, monitor work-area clamps, and layout persistence work reliably."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+    compact_geom = hud.compute_hud_geometry(hud.HudState(connected=True, fsm_state="IDLE_WAKEWORD"))
+    assert compact_geom.mode == "compact"
+    assert (compact_geom.width, compact_geom.height) == (368, 58)
+    mute_btn = next(b for b in compact_geom.buttons if b.action == "mute")
+    listen_btn = next(b for b in compact_geom.buttons if b.action == "listen")
+    assert hud.hit_test_hud(compact_geom, (mute_btn.x0 + mute_btn.x1) // 2, 25) == "mute"
+    assert hud.hit_test_hud(compact_geom, (listen_btn.x0 + listen_btn.x1) // 2, 25) == "listen"
+    assert hud.hit_test_hud(compact_geom, 24, 24) is None
+
+    speaking_geom = hud.compute_hud_geometry(
+        hud.HudState(connected=True, fsm_state="MODEL_SPEAKING")
+    )
+    assert any(b.action == "interrupt" for b in speaking_geom.buttons)
+
+    approval_state = hud.HudState(
+        connected=True,
+        approval=hud.HudApprovalPrompt(
+            kind="tier2",
+            title="Approval Required: system.power",
+            summary="Confirm shutdown",
+            request_id=None,
+            expires_at_mono=50.0,
+            ttl_seconds=15.0,
+        ),
+    )
+    app_geom = hud.compute_hud_geometry(approval_state)
+    assert app_geom.mode == "approval"
+    assert (app_geom.width, app_geom.height) == (468, 156)
+    approve_btn = next(b for b in app_geom.buttons if b.action == "approve")
+    cancel_btn = next(b for b in app_geom.buttons if b.action == "cancel")
+    assert (
+        hud.hit_test_hud(app_geom, (approve_btn.x0 + approve_btn.x1) // 2, approve_btn.y0 + 10)
+        == "approve"
+    )
+    assert (
+        hud.hit_test_hud(app_geom, (cancel_btn.x0 + cancel_btn.x1) // 2, cancel_btn.y0 + 10)
+        == "cancel"
+    )
+
+    work = (0, 0, 1920, 1040)
+    cx, cy = hud.compute_anchor_origin("top_center", 368, 58, work)
+    assert cx == (1920 - 368) // 2
+    assert cy == 14
+    cx_bad, cy_bad = hud.clamp_to_work_area(5000, -50, 368, 58, work)
+    assert (cx_bad, cy_bad) == (1920 - 368, 0)
+
+    store = hud.HudLayoutStore(tmp_path / "hud_layout.json")
+    assert store.load().anchor == "top_center"
+    saved_cfg = hud.HudLayoutConfig(anchor="top_right", high_contrast=True, visible=True)
+    store.save(saved_cfg)
+    reloaded = store.load()
+    assert reloaded.anchor == "top_right"
+    assert reloaded.high_contrast is True
+
+
+def test_hud_supersampled_glass_render_and_premul_bgra() -> None:
+    """Rendered Dynamic Island preserves rounded alpha corners and solid composited glass."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+    st = hud.HudState(
+        connected=True,
+        fsm_state="MODEL_SPEAKING",
+        subtitle_role="ASSISTANT",
+        subtitle_text="Playing Lo-Fi focus stream cleanly on YouTube now.",
+        subtitle_updated_mono=100.0,
+        rms=1100.0,
+    )
+    st = hud.advance_hud_visuals(st, now_mono=101.0)
+    img, geom = hud.render_hud_surface(st, hover_action="interrupt", scale=2, now_mono=101.0)
+    assert img.size == (geom.width, geom.height)
+    assert img.mode == "RGBA"
+    # Extreme outside corner (0, 0) stays transparent while glass interior & halo remain rich
+    assert img.getpixel((0, 0))[3] == 0
+    assert img.getpixel((geom.width // 2, geom.height // 2))[3] >= 220
+    assert img.getpixel((28, 29))[3] >= 220
+
+    bgra = hud.rgba_to_premultiplied_bgra(img)
+    assert len(bgra) == geom.width * geom.height * 4
+
+
+def test_hud_hub_bridge_dispatches_ws_actions() -> None:
+    """HudHubBridge serializes mute, listen, interrupt, and approval responses accurately."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+
+        def send(self, payload: str) -> None:
+            self.sent.append(json.loads(payload))
+
+        def close(self) -> None:
+            return None
+
+    bridge = hud.HudHubBridge(hub_url="http://127.0.0.1:8765", bearer_token="test-token")
+    fake_ws = _FakeWs()
+    bridge._ws = fake_ws
+    bridge._state = hud.HudState(
+        connected=True,
+        approval=hud.HudApprovalPrompt(
+            kind="tier2",
+            title="Approval Required: app.focus",
+            summary="Close VS Code",
+            request_id=None,
+            expires_at_mono=999999.0,
+            ttl_seconds=15.0,
+        ),
+    )
+
+    bridge.send_action("mute")
+    bridge.send_action("listen")
+    bridge.send_action("interrupt")
+    bridge.send_action("approve")
+    assert fake_ws.sent == [
+        {"type": "toggle_mute"},
+        {"type": "toggle_listen"},
+        {"type": "barge_in"},
+        {"type": "tier2_response", "approved": True},
+    ]
+    bridge.stop()
+
+
+def test_web_hud_route_and_console_link_security_and_wcag(tmp_path: Path) -> None:
+    """GET /hud serves zero-innerHTML Spatial Glassmorphism Dynamic Island linked from Console."""
+    settings = HubSettings(
+        local_only_mode=True,
+        sqlite_db_path=tmp_path / "hud.db",
+        secret_vault_path=tmp_path / "vault.bin",
+        audit_log_path=tmp_path / "actions.jsonl",
+        auto_register_host_spoke=False,
+        enable_desktop_audio=False,
+        auto_connect_live=False,
+        enable_background_triage=False,
+        enable_hotkeys=False,
+        enable_mdns_discovery=False,
+    )
+    app = create_app(settings=settings, probe_keys_on_start=False, enable_mdns_on_start=False)
+    with TestClient(app) as client:
+        resp = client.get("/hud")
+        assert resp.status_code == 200
+        html_hud = resp.text
+        assert "innerHTML" not in FLOATING_HUD_HTML
+        assert "innerHTML" not in html_hud
+        assert "linear-gradient" not in html_hud.lower()
+        assert "animate-pulse" not in html_hud.lower()
+        assert "fonts.googleapis.com" not in html_hud
+        assert "--glass-hud:" in html_hud
+        assert "backdrop-filter: blur(" in html_hud
+        assert "prefers-reduced-motion: reduce" in html_hud
+        assert 'data-high-contrast="true"' in html_hud
+        assert 'role="status"' in html_hud
+        assert "min-height: 44px" in html_hud
+        assert "/ws/ui" in html_hud
+
+    rendered_console = render_operator_console_html("2.5.0")
+    assert 'href="/hud"' in OPERATOR_CONSOLE_HTML
+    assert "open-hud-btn" in rendered_console
+    rendered_hud = render_floating_hud_html("2.6.0")
+    assert "OMNI-VOICE Floating HUD" in rendered_hud
+    assert "v2.6.0" in rendered_hud
+
+    with TestClient(app) as client, client.websocket_connect("/ws/ui") as ws:
+        snap = ws.receive_json()
+        assert snap["type"] == "state_snapshot"
+        ws.send_json({"type": "toggle_mute"})
+        snap_after = ws.receive_json()
+        assert snap_after["type"] == "state_snapshot"
+        assert snap_after["muted"] is True
+
+
+async def test_tray_hud_spawn_spec_no_secret_in_argv_and_ps1_nohud(tmp_path: Path) -> None:
+    """Tray HUD launcher keeps bearer secrets out of CLI argv and cleans up on shutdown."""
+    tray = _load_script_module("scripts/tray_app.py", "omni_tray_hud_test")
+    ca_file = tmp_path / "ca.crt"
+    ca_file.write_text("DUMMY_CERT", encoding="utf-8")
+    secret_val = "SuperSecretBearerToken987654321"
+    cmd, env = tray.build_hud_spawn_spec(
+        repo_root=REPO_ROOT,
+        hub_url="https://127.0.0.1:8765",
+        port=8765,
+        ca_cert_path=ca_file,
+        bearer_token=secret_val,
+        parent_pid=43210,
+    )
+    joined = " ".join(cmd)
+    assert "floating_hud.py" in joined
+    assert "--hub-url" in cmd
+    assert "--parent-pid" in cmd
+    assert secret_val not in joined
+    assert env["OMNI_MCP_BEARER_TOKEN"] == secret_val
+
+    class _FakeChild:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    fake_hud = _FakeChild()
+    client = tray.TrayHubClient(hub_url="http://127.0.0.1:8765", bearer_token="")
+    app = tray.OmniTrayApplication(
+        hub_url="http://127.0.0.1:8765",
+        client=client,
+        hud_enabled=True,
+        hud_launcher=lambda: fake_hud,
+    )
+    assert app.start_hud() is True
+    assert app.is_hud_running() is True
+    app.clean_shutdown()
+    assert fake_hud.terminated is True
+    assert app.is_hud_running() is False
+
+    ps1_text = (REPO_ROOT / "start_omni_voice.ps1").read_text(encoding="utf-8")
+    assert "[switch]$NoHud" in ps1_text
+    assert "--no-hud" in ps1_text
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps_exe:
+        ps1_path = REPO_ROOT / "start_omni_voice.ps1"
+        parse_cmd = (
+            "$errs=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("
+            f"'{ps1_path}',[ref]$null,[ref]$errs); "
+            "if($errs -and $errs.Count -gt 0){ $errs | ForEach-Object { $_.Message }; exit 1 }"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            ps_exe,
+            "-NoProfile",
+            "-Command",
+            parse_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        assert proc.returncode == 0, stderr_b.decode() + stdout_b.decode()

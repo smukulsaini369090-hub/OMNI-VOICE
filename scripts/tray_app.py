@@ -16,12 +16,14 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
+from urllib.parse import urlparse
 
 import httpx
 import pystray
@@ -32,6 +34,203 @@ from PIL import Image, ImageDraw
 _LOGGER = structlog.get_logger(__name__)
 _GUI_LOG_HANDLER: logging.FileHandler | None = None
 _GUI_FALLBACK_STREAM: TextIO | None = None
+
+DEFAULT_GITHUB_RELEASE_API = (
+    "https://api.github.com/repos/smukulsaini369090-hub/OMNI-VOICE/releases/latest"
+)
+DEFAULT_GITHUB_RELEASES_PAGE = (
+    "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases"
+)
+ALLOWED_UPDATE_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+
+
+def resolve_local_tray_version(pyproject_path: Path | None = None) -> str:
+    """Resolve current OMNI-VOICE Hub version from pyproject.toml without external imports."""
+    target = pyproject_path or (Path(__file__).resolve().parents[1] / "pyproject.toml")
+    if target.is_file():
+        with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
+            parsed = tomllib.loads(target.read_text(encoding="utf-8"))
+            project_tbl = parsed.get("project")
+            if isinstance(project_tbl, dict):
+                ver = project_tbl.get("version")
+                if isinstance(ver, str) and ver.strip():
+                    return ver.strip().lstrip("vV")
+    return "2.6.0"
+
+
+def parse_semver_tuple(raw: str) -> tuple[int, int, int]:
+    """Parse 'v2.6.0' or '2.6.0-rc1' into comparable (major, minor, patch) ints."""
+    cleaned = raw.strip().lstrip("vV").split("-", 1)[0]
+    parts: list[int] = []
+    for seg in cleaned.split(".")[:3]:
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def is_allowed_github_update_url(url: str) -> bool:
+    """Validate that an update API or asset URL strictly targets trusted GitHub HTTPS hosts."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ALLOWED_UPDATE_HOSTS
+
+
+@dataclass(frozen=True, slots=True)
+class HubUpdateCheckResult:
+    """Outcome of checking GitHub Releases for a newer OMNI-VOICE Hub build."""
+
+    status: Literal["up_to_date", "update_available", "error"]
+    installed_version: str
+    latest_version: str
+    tag_name: str
+    release_url: str
+    asset_name: str | None = None
+    asset_download_url: str | None = None
+    message: str = ""
+
+
+def parse_github_release_update(
+    payload: dict[str, Any],
+    *,
+    installed_version: str,
+) -> HubUpdateCheckResult:
+    """Evaluate a GitHub Releases API JSON object against installed_version."""
+    tag_name = str(payload.get("tag_name") or "").strip()
+    latest_ver = tag_name.lstrip("vV") or installed_version.lstrip("vV")
+    html_raw = str(payload.get("html_url") or "").strip()
+    release_url = (
+        html_raw if is_allowed_github_update_url(html_raw) else DEFAULT_GITHUB_RELEASES_PAGE
+    )
+    asset_name: str | None = None
+    asset_url: str | None = None
+    raw_assets = payload.get("assets")
+    if isinstance(raw_assets, list):
+        for item in raw_assets:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            dl_url = str(item.get("browser_download_url") or "").strip()
+            low = name.lower()
+            if (
+                name
+                and ("windows" in low or low.endswith(".zip") or low.endswith(".exe"))
+                and not low.endswith(".apk")
+                and "sha256" not in low
+                and is_allowed_github_update_url(dl_url)
+            ):
+                asset_name = name
+                asset_url = dl_url
+                break
+
+    if tag_name and parse_semver_tuple(latest_ver) > parse_semver_tuple(installed_version):
+        return HubUpdateCheckResult(
+            status="update_available",
+            installed_version=installed_version,
+            latest_version=latest_ver,
+            tag_name=tag_name,
+            release_url=release_url,
+            asset_name=asset_name,
+            asset_download_url=asset_url,
+            message=f"OMNI-VOICE {tag_name} is available (installed v{installed_version}).",
+        )
+    return HubUpdateCheckResult(
+        status="up_to_date",
+        installed_version=installed_version,
+        latest_version=latest_ver,
+        tag_name=tag_name or f"v{installed_version}",
+        release_url=release_url,
+        asset_name=asset_name,
+        asset_download_url=asset_url,
+        message=f"You are on the latest OMNI-VOICE Hub build (v{installed_version}).",
+    )
+
+
+def check_for_hub_updates(
+    installed_version: str | None = None,
+    *,
+    http_client: httpx.Client | None = None,
+    api_url: str = DEFAULT_GITHUB_RELEASE_API,
+) -> HubUpdateCheckResult:
+    """Safely query GitHub Releases over HTTPS to check for a newer Hub release."""
+    current = (installed_version or resolve_local_tray_version()).strip().lstrip("vV")
+    if not is_allowed_github_update_url(api_url):
+        return HubUpdateCheckResult(
+            status="error",
+            installed_version=current,
+            latest_version=current,
+            tag_name=f"v{current}",
+            release_url=DEFAULT_GITHUB_RELEASES_PAGE,
+            message="Blocked untrusted GitHub update host.",
+        )
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=6.0, verify=True, follow_redirects=False)
+    try:
+        resp = client.get(
+            api_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"OMNI-VOICE-Tray/{current}",
+            },
+        )
+        if resp.status_code == 404:
+            return HubUpdateCheckResult(
+                status="up_to_date",
+                installed_version=current,
+                latest_version=current,
+                tag_name=f"v{current}",
+                release_url=DEFAULT_GITHUB_RELEASES_PAGE,
+                message=f"No newer GitHub Release published beyond v{current}.",
+            )
+        if resp.status_code != 200:
+            return HubUpdateCheckResult(
+                status="error",
+                installed_version=current,
+                latest_version=current,
+                tag_name=f"v{current}",
+                release_url=DEFAULT_GITHUB_RELEASES_PAGE,
+                message=f"GitHub update check returned HTTP {resp.status_code}.",
+            )
+        data = resp.json()
+        if not isinstance(data, dict):
+            return HubUpdateCheckResult(
+                status="error",
+                installed_version=current,
+                latest_version=current,
+                tag_name=f"v{current}",
+                release_url=DEFAULT_GITHUB_RELEASES_PAGE,
+                message="Unexpected GitHub Release JSON response.",
+            )
+        return parse_github_release_update(data, installed_version=current)
+    except Exception as exc:  # noqa: BLE001
+        return HubUpdateCheckResult(
+            status="error",
+            installed_version=current,
+            latest_version=current,
+            tag_name=f"v{current}",
+            release_url=DEFAULT_GITHUB_RELEASES_PAGE,
+            message=f"Could not reach GitHub Releases ({type(exc).__name__}).",
+        )
+    finally:
+        if owns_client:
+            with contextlib.suppress(Exception):
+                client.close()
 
 
 def _ensure_gui_safe_streams(repo_root: Path | None = None) -> Path | None:
@@ -207,6 +406,8 @@ class TraySnapshot:
     audio_profile: str
     active_model: str
     hub_reachable: bool
+    vision_mode: str = "off"
+    vision_privacy_paused: bool = False
 
 
 def determine_tray_visual_state(health: dict[str, Any] | None) -> TraySnapshot:
@@ -242,7 +443,14 @@ def determine_tray_visual_state(health: dict[str, Any] | None) -> TraySnapshot:
         state = TrayVisualState.LISTENING
 
     mode_tag = "Offline/Ollama" if circuit_open else active_model
-    tooltip = f"OMNI-VOICE [{state.value}] ({mode_tag})"
+    vision_mode = str(health.get("visionMode") or "off")
+    vision_priv_paused = bool(health.get("visionPrivacyPaused", False))
+    vision_tag = (
+        " [Privacy Paused]"
+        if vision_mode != "off" and vision_priv_paused
+        else (" [Vision Live]" if vision_mode != "off" else "")
+    )
+    tooltip = f"OMNI-VOICE [{state.value}]{vision_tag} ({mode_tag})"
     return TraySnapshot(
         visual_state=state,
         tooltip=tooltip[:120],
@@ -252,6 +460,8 @@ def determine_tray_visual_state(health: dict[str, Any] | None) -> TraySnapshot:
         audio_profile=audio_profile,
         active_model=active_model,
         hub_reachable=True,
+        vision_mode=vision_mode,
+        vision_privacy_paused=vision_priv_paused,
     )
 
 
@@ -411,6 +621,10 @@ class OmniTrayApplication:
         hub_launcher: Callable[[], subprocess.Popen[bytes]] | None = None,
         watchdog_policy: HubWatchdogPolicy | None = None,
         ca_cert_path: Path | None = None,
+        hud_enabled: bool = False,
+        hud_launcher: Callable[[], subprocess.Popen[bytes]] | None = None,
+        installed_version: str | None = None,
+        update_checker: Callable[[str], HubUpdateCheckResult] | None = None,
     ) -> None:
         self._hub_url = hub_url.rstrip("/")
         self._client = client
@@ -421,6 +635,18 @@ class OmniTrayApplication:
         self._hub_launcher = hub_launcher
         self._watchdog = watchdog_policy or HubWatchdogPolicy()
         self._ca_cert_path = ca_cert_path
+        self._hud_enabled = hud_enabled
+        self._hud_launcher = hud_launcher
+        self._hud_process: subprocess.Popen[bytes] | None = None
+        self._installed_version = (
+            installed_version or resolve_local_tray_version()
+        ).strip().lstrip("vV")
+        self._update_checker: Callable[[str], HubUpdateCheckResult] = (
+            update_checker or (lambda ver: check_for_hub_updates(ver))
+        )
+        self._update_result: HubUpdateCheckResult | None = None
+        self._update_checking: bool = False
+        self._update_lock = threading.Lock()
         self._status_override: str | None = None
         self._stop_event = threading.Event()
         self._snapshot = determine_tray_visual_state(None)
@@ -438,9 +664,122 @@ class OmniTrayApplication:
         """Open the Operator Console in the default desktop web browser."""
         webbrowser.open(f"{self._hub_url}/")
 
+    def open_web_hud(self) -> None:
+        """Open the browser Dynamic-Island HUD view cleanly."""
+        webbrowser.open(f"{self._hub_url}/hud")
+
+    def is_hud_running(self) -> bool:
+        """Return True if the managed native Floating HUD process is currently alive."""
+        return self._hud_process is not None and self._hud_process.poll() is None
+
+    def start_hud(self) -> bool:
+        """Launch the Windows Floating Voice HUD overlay if not already active."""
+        if self._hud_launcher is None:
+            return False
+        if self.is_hud_running():
+            return True
+        try:
+            self._hud_process = self._hud_launcher()
+            return True
+        except Exception as exc:
+            _LOGGER.warning("tray.hud_start_failed", error=str(exc))
+            return False
+
+    def stop_hud(self) -> None:
+        """Terminate the managed native Floating HUD process cleanly."""
+        proc = self._hud_process
+        self._hud_process = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=1.5)
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+    def toggle_hud(self) -> None:
+        """Toggle visibility of the native Windows Floating Voice HUD overlay."""
+        if self.is_hud_running():
+            self.stop_hud()
+        else:
+            self.start_hud()
+        if self._icon is not None:
+            with contextlib.suppress(Exception):
+                self._icon.update_menu()
+
     def enable_android_pairing(self) -> None:
         """Enable 5-minute Android pairing window and open Console if needed."""
         self._client.enable_pairing()
+
+    def update_menu_label(self) -> str:
+        """Format dynamic tray menu text reflecting Hub update check state."""
+        with self._update_lock:
+            checking = self._update_checking
+            result = self._update_result
+        if checking:
+            return "Checking for Hub Updates..."
+        if result is not None and result.status == "update_available":
+            return f"Update Available: Download {result.tag_name}"
+        if result is not None and result.status == "up_to_date":
+            return f"Check for Hub Updates (v{self._installed_version} · Latest)"
+        return f"Check for Hub Updates (v{self._installed_version})"
+
+    def check_for_hub_updates_now(self, *, notify: bool = True) -> HubUpdateCheckResult:
+        """Run GitHub Release update check synchronously and notify tray user cleanly."""
+        with self._update_lock:
+            self._update_checking = True
+        if self._icon is not None:
+            with contextlib.suppress(Exception):
+                self._icon.update_menu()
+        try:
+            res = self._update_checker(self._installed_version)
+        finally:
+            with self._update_lock:
+                self._update_checking = False
+        with self._update_lock:
+            self._update_result = res
+        if notify and self._icon is not None:
+            notify_fn = getattr(self._icon, "notify", None)
+            if callable(notify_fn):
+                title = (
+                    f"OMNI-VOICE {res.tag_name} Available"
+                    if res.status == "update_available"
+                    else (
+                        "OMNI-VOICE Hub Up to Date"
+                        if res.status == "up_to_date"
+                        else "OMNI-VOICE Update Check"
+                    )
+                )
+                with contextlib.suppress(Exception):
+                    notify_fn(res.message, title)
+        if self._icon is not None:
+            with contextlib.suppress(Exception):
+                self._icon.update_menu()
+        return res
+
+    def handle_check_for_updates_click(self) -> None:
+        """Open discovered GitHub release or start background update check on tray click."""
+        with self._update_lock:
+            existing = self._update_result
+            already_checking = self._update_checking
+        if existing is not None and existing.status == "update_available":
+            target_url = (
+                existing.release_url
+                if is_allowed_github_update_url(existing.release_url)
+                else DEFAULT_GITHUB_RELEASES_PAGE
+            )
+            webbrowser.open(target_url)
+            return
+        if already_checking:
+            return
+        threading.Thread(
+            target=self.check_for_hub_updates_now,
+            kwargs={"notify": True},
+            name="omni-tray-update-check",
+            daemon=True,
+        ).start()
 
     def trust_windows_ca(self) -> None:
         """Import local OMNI-VOICE dev CA into CurrentUser Trusted Root when clicked."""
@@ -467,6 +806,13 @@ class OmniTrayApplication:
     def toggle_mute(self) -> None:
         """Toggle microphone mute gate on the Hub."""
         self._client.send_control("toggle_mute")
+
+    def toggle_screen_share(self) -> None:
+        """Toggle opt-in live desktop screen sharing on the Hub."""
+        if self._snapshot.vision_mode == "camera":
+            self._client.send_control("set_vision_mode", value="off")
+        else:
+            self._client.send_control("toggle_screen_share")
 
     def switch_audio_profile(self) -> None:
         """Toggle Echo-Safe laptop speaker vs Headphones Full-Duplex profile."""
@@ -511,6 +857,7 @@ class OmniTrayApplication:
     def clean_shutdown(self) -> None:
         """Trigger graceful Core Hub shutdown and close the tray icon cleanly."""
         self._stop_event.set()
+        self.stop_hud()
         self._shutdown_child_hub()
         if self._icon is not None:
             with contextlib.suppress(Exception):
@@ -520,9 +867,23 @@ class OmniTrayApplication:
         """Construct dynamic right-click pystray Menu."""
         return pystray.Menu(
             pystray.MenuItem("Open Operator Console", lambda _icon, _item: self.open_console()),
+            pystray.MenuItem("Open Web Floating HUD", lambda _icon, _item: self.open_web_hud()),
+            pystray.MenuItem(
+                lambda _item: (
+                    "Hide Floating Voice HUD"
+                    if self.is_hud_running()
+                    else "Show Floating Voice HUD"
+                ),
+                lambda _icon, _item: self.toggle_hud(),
+                visible=lambda _item: self._hud_launcher is not None,
+            ),
             pystray.MenuItem(
                 "Enable Android Pairing (5 min)",
                 lambda _icon, _item: self.enable_android_pairing(),
+            ),
+            pystray.MenuItem(
+                lambda _item: self.update_menu_label(),
+                lambda _icon, _item: self.handle_check_for_updates_click(),
             ),
             pystray.MenuItem(
                 "Trust Local CA in Windows",
@@ -548,6 +909,14 @@ class OmniTrayApplication:
             pystray.MenuItem(
                 lambda _item: "Unmute Mic" if self._snapshot.muted else "Mute Mic",
                 lambda _icon, _item: self.toggle_mute(),
+            ),
+            pystray.MenuItem(
+                lambda _item: (
+                    "Stop Live Vision Share"
+                    if self._snapshot.vision_mode != "off"
+                    else "Start Screen Share (1 FPS)"
+                ),
+                lambda _icon, _item: self.toggle_screen_share(),
             ),
             pystray.MenuItem(
                 lambda _item: (
@@ -643,12 +1012,15 @@ class OmniTrayApplication:
             menu=self.build_menu(),
         )
         self._icon = icon
+        if self._hud_enabled and self._hud_launcher is not None:
+            self.start_hud()
         self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._poll_thread.start()
         try:
             icon.run()
         finally:
             self._stop_event.set()
+            self.stop_hud()
             self._shutdown_child_hub()
             self._client.close()
 
@@ -816,6 +1188,49 @@ def _wait_and_open_console(
     return False
 
 
+def build_hud_spawn_spec(
+    *,
+    repo_root: Path,
+    hub_url: str,
+    port: int,
+    ca_cert_path: Path | None,
+    bearer_token: str,
+    parent_pid: int,
+) -> tuple[list[str], dict[str, str]]:
+    """Build detached pythonw command and sanitized env for scripts/floating_hud.py."""
+    pyw = repo_root / ".venv" / "Scripts" / "pythonw.exe"
+    py = repo_root / ".venv" / "Scripts" / "python.exe"
+    exe = pyw if pyw.is_file() else (py if py.is_file() else Path(sys.executable))
+    cmd = [
+        str(exe),
+        str(repo_root / "scripts" / "floating_hud.py"),
+        "--hub-url",
+        hub_url,
+        "--port",
+        str(port),
+        "--parent-pid",
+        str(parent_pid),
+    ]
+    if ca_cert_path is not None and ca_cert_path.is_file():
+        cmd.extend(["--ca-cert", str(ca_cert_path)])
+    env = os.environ.copy()
+    members = [
+        str(repo_root / p)
+        for p in (
+            "shared-contracts",
+            "security-policy",
+            "audio-pipeline",
+            "core-hub",
+            "workers",
+            "mcp-adapters/windows",
+        )
+    ]
+    env["PYTHONPATH"] = os.pathsep.join(members)
+    if bearer_token:
+        env["OMNI_MCP_BEARER_TOKEN"] = bearer_token
+    return cmd, env
+
+
 def _spawn_hidden_hub(
     *,
     repo_root: Path,
@@ -901,6 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--open-console", action="store_true")
     parser.add_argument("--watchdog", action="store_true")
     parser.add_argument("--no-watchdog", action="store_true")
+    parser.add_argument("--no-hud", action="store_true")
     parser.add_argument("--export-icon", default="")
     args = parser.parse_args(argv)
 
@@ -973,6 +1389,26 @@ def main(argv: list[str] | None = None) -> int:
                 client.close()
                 return 1
 
+    def _spawn_floating_hud() -> subprocess.Popen[bytes]:
+        hud_cmd, hud_env = build_hud_spawn_spec(
+            repo_root=repo_root,
+            hub_url=hub_url,
+            port=args.port,
+            ca_cert_path=ca_path,
+            bearer_token=token,
+            parent_pid=os.getpid(),
+        )
+        return _spawn_detached_process(
+            hud_cmd,
+            cwd=repo_root,
+            env=hud_env,
+            log_path=repo_root / "logs" / "floating_hud.log",
+        )
+
+    hud_script = repo_root / "scripts" / "floating_hud.py"
+    can_run_hud = sys.platform == "win32" and hud_script.is_file()
+    hud_enabled = can_run_hud and not bool(args.no_hud)
+
     app = OmniTrayApplication(
         hub_url=hub_url,
         client=client,
@@ -980,6 +1416,8 @@ def main(argv: list[str] | None = None) -> int:
         watchdog_enabled=watchdog_on,
         hub_launcher=_spawn_managed_hub if args.launch_hub else None,
         ca_cert_path=ca_path,
+        hud_enabled=hud_enabled,
+        hud_launcher=_spawn_floating_hud if can_run_hud else None,
     )
     if args.open_console:
         threading.Thread(

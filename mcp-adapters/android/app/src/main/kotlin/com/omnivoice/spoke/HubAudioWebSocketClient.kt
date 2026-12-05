@@ -16,6 +16,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.net.URI
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -161,6 +162,28 @@ class HubAudioWebSocketClient(
         return ws.send("""{"type":"ping"}""")
     }
 
+    fun sendVisionControl(mode: String): Boolean {
+        val norm = mode.trim().lowercase()
+        require(norm == "camera" || norm == "off") {
+            "Android vision_control mode must be 'camera' or 'off'"
+        }
+        val ws = activeSocket.get() ?: return false
+        if (!connected.get()) return false
+        return ws.send("""{"type":"vision_control","mode":"$norm"}""")
+    }
+
+    fun sendVisionFrame(jpegBytes: ByteArray, facing: String = "back"): Boolean {
+        val ws = activeSocket.get() ?: return false
+        if (!connected.get() || jpegBytes.isEmpty() || jpegBytes.size > MAX_VISION_FRAME_BYTES) {
+            return false
+        }
+        val safeFacing = if (facing.trim().equals("front", ignoreCase = true)) "front" else "back"
+        val b64 = Base64.getEncoder().encodeToString(jpegBytes)
+        return ws.send(
+            """{"type":"video_frame","mimeType":"image/jpeg","dataBase64":"$b64","facing":"$safeFacing"}""",
+        )
+    }
+
     fun close() {
         shouldReconnect.set(false)
         connecting.set(false)
@@ -174,6 +197,8 @@ class HubAudioWebSocketClient(
     }
 
     companion object {
+        const val MAX_VISION_FRAME_BYTES: Int = 524_288
+
         fun deriveWsAudioUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim().trimEnd('/')
             val parsed = URI.create(trimmed)

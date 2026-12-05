@@ -20,7 +20,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OMNI-VOICE Core Hub</title>
+  <title>OMNI-VOICE Live Console</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <style>
     :root {
@@ -795,6 +795,30 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .settings-feedback.visible { display: block; }
     .settings-feedback.ok { border-color: rgba(52, 211, 153, 0.48); color: var(--ok); background: rgba(15, 36, 28, 0.90); }
     .settings-feedback.err { border-color: rgba(248, 113, 113, 0.48); color: var(--err); background: rgba(38, 18, 20, 0.90); }
+    .hotkey-collision-banner {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(251, 191, 36, 0.55);
+      background: rgba(45, 31, 8, 0.90);
+      color: var(--text-primary);
+    }
+    .hotkey-collision-banner.visible { display: flex; }
+    .hotkey-conflict-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .input.hotkey-conflict {
+      border-color: var(--warn);
+      background: rgba(45, 31, 8, 0.55);
+    }
     .chip-cloud {
       display: flex;
       flex-wrap: wrap;
@@ -918,6 +942,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             </svg>
             Voice Console
           </a>
+          <a class="nav-item" href="/hud">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="8" width="16" height="8" rx="4"/>
+              <path d="M9 12h6"/>
+            </svg>
+            Floating HUD
+          </a>
           <a class="nav-item" href="/health">
             <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                  stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -944,25 +976,26 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </nav>
       </div>
       <div class="sidebar-footer">
-        <div><span>MCP Protocol</span> <span class="mono" id="sb-proto">-</span></div>
-        <div><span>Host Spoke</span> <span class="mono" id="sb-spoke">-</span></div>
-        <div><span>MCP Tools</span> <span class="mono" id="sb-tools">21</span></div>
-        <div><span>Hotkeys</span> <span class="mono" id="sb-hotkeys">Ctrl+Shift+M / Space</span></div>
+        <div><span>Protocol</span> <span class="mono" id="sb-proto">-</span></div>
+        <div><span>Active Device</span> <span class="mono" id="sb-spoke">-</span></div>
+        <div><span>Available Tools</span> <span class="mono" id="sb-tools">21</span></div>
+        <div><span>Shortcuts</span> <span class="mono" id="sb-hotkeys">Ctrl+Shift+M / Space</span></div>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div class="title-block">
-          <h1>Live Voice Operator Console</h1>
-          <p>Real-time Gemini Live &amp; Ollama voice loop, Windows MCP dispatch, and Tier-2 sandbox.</p>
+          <h1>Live Voice Console</h1>
+          <p>Control your computer hands-free with Gemini Live or local Ollama, live approvals, and privacy safeguards.</p>
         </div>
         <div class="actions">
           <span class="ws-pill"><span class="dot" id="ws-dot"></span><span id="ws-label">Connecting</span></span>
           <button class="btn" id="onboarding-open-btn" type="button">Setup &amp; Diagnostics</button>
           <button class="btn" id="pair-android-btn" type="button">Pair Android</button>
+          <a class="btn" id="open-hud-btn" href="/hud" target="_blank" rel="noopener">Floating HUD</a>
           <button class="btn" id="refresh-btn" type="button">Refresh</button>
-          <a class="btn btn-primary" href="/docs">API docs</a>
+          <a class="btn btn-primary" href="/docs">API Docs</a>
         </div>
       </header>
 
@@ -976,6 +1009,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             Voice loop controls
           </span>
           <div class="voice-hero-right">
+            <span class="badge mono" id="vision-status-badge" title="Live Vision is off by default">Vision Off</span>
             <div class="voice-orb-wrap" aria-hidden="true">
               <div class="voice-orb-ring" id="voice-orb">
                 <svg class="voice-orb-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
@@ -988,24 +1022,25 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="controls-grid">
           <div class="control-group">
-            <button class="btn btn-active" id="toggle-listen-btn" type="button">Listening Active</button>
+            <button class="btn btn-active" id="toggle-listen-btn" type="button">Pause Listening</button>
             <button class="btn" id="toggle-mute-btn" type="button">Mute Mic</button>
             <button class="btn btn-warn" id="barge-in-btn" type="button">Interrupt</button>
-            <button class="btn" id="local-only-btn" type="button">Cloud Gemini</button>
+            <button class="btn" id="toggle-vision-btn" type="button">Share Screen</button>
+            <button class="btn" id="local-only-btn" type="button">Use Offline Mode</button>
           </div>
           <div class="control-group">
             <span class="field-pair">
-              <label class="field-label" for="listening-mode-select">Trigger</label>
+              <label class="field-label" for="listening-mode-select">Wake Mode</label>
               <select class="select" id="listening-mode-select">
-                <option value="direct_talk">Direct Active Talk</option>
-                <option value="wake_word">Wake-Word Hands-Free</option>
+                <option value="direct_talk">Always Listening</option>
+                <option value="wake_word">Wake Word Only</option>
               </select>
             </span>
             <span class="field-pair">
-              <label class="field-label" for="audio-profile-select">Output Profile</label>
+              <label class="field-label" for="audio-profile-select">Speaker Setup</label>
               <select class="select" id="audio-profile-select">
-                <option value="laptop_echo_safe">Laptop Speakers (Echo-Safe)</option>
-                <option value="headphones_full_duplex">Headphones (Full-Duplex)</option>
+                <option value="laptop_echo_safe">Laptop Speakers (Echo Reduction)</option>
+                <option value="headphones_full_duplex">Headphones (Two-Way Audio)</option>
               </select>
             </span>
           </div>
@@ -1026,13 +1061,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       <section class="tier2-banner" id="tier2-banner" role="alert">
         <div class="tier2-head">
-          <span class="tier2-title" id="tier2-title">Tier-2 Confirmation Required</span>
+          <span class="tier2-title" id="tier2-title">Approval Required</span>
           <span class="badge warn mono" id="tier2-countdown">15.0s remaining</span>
         </div>
-        <div class="tier2-summary" id="tier2-summary">Awaiting action confirmation.</div>
+        <div class="tier2-summary" id="tier2-summary">Review this action before your assistant runs it.</div>
         <div class="actions">
-          <button class="btn btn-primary" id="tier2-confirm-btn" type="button">Confirm Action</button>
-          <button class="btn btn-danger" id="tier2-cancel-btn" type="button">Cancel</button>
+          <button class="btn btn-primary" id="tier2-confirm-btn" type="button">Approve Action</button>
+          <button class="btn btn-danger" id="tier2-cancel-btn" type="button">Cancel Action</button>
         </div>
       </section>
 
@@ -1050,8 +1085,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       <section class="panel">
         <div class="panel-head">
-          <span class="panel-title">Quick command dispatch</span>
-          <span class="panel-sub">Routes through PolicyEngine &amp; active Cloud/Ollama stack</span>
+          <span class="panel-title">Run a voice or text command</span>
+          <span class="panel-sub">Runs with your active safety rules using Gemini Live or local Ollama</span>
         </div>
         <div class="form-row">
           <input class="input" id="quick-command-input" type="text"
@@ -1067,7 +1102,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Type Hello team and press Enter">Dictate &amp; Send</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Scroll down kar">Scroll Down</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Left side snap kar">Snap Left</button>
-          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Screen pe Downloads likha hai click kar">Find &amp; Click Word</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Screen pe Downloads likha hai click kar">Find &amp; Select Text</button>
+          <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Meri screen dekh ke bata kya dikh raha hai">Inspect Screen Live</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Is screen pe search box me Settings search kar">Search Screen</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Control center status check kar">Control Status</button>
           <button class="btn btn-sm demo-chip" type="button" data-quick-cmd="Turn on Airplane Mode">Airplane Mode (Tier-2)</button>
@@ -1077,23 +1113,23 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <section class="split-grid">
         <div class="panel">
           <div class="panel-head">
-            <span class="panel-title">Live transcript &amp; alerts</span>
+            <span class="panel-title">Live conversation &amp; alerts</span>
             <div class="actions">
               <span class="panel-sub mono" id="transcript-count">0 events</span>
-              <button class="btn btn-sm" id="export-transcript-btn" type="button">Export JSON</button>
+              <button class="btn btn-sm" id="export-transcript-btn" type="button">Export Transcript</button>
             </div>
           </div>
           <div class="feed-list" id="transcript-feed">
-            <div class="panel-sub">Waiting for live speech or text events...</div>
+            <div class="panel-sub">Say something or send a command to begin.</div>
           </div>
         </div>
         <div class="panel">
           <div class="panel-head">
-            <span class="panel-title">Tool execution stream</span>
+            <span class="panel-title">Computer actions</span>
             <span class="panel-sub mono" id="tool-count">0 calls</span>
           </div>
           <div class="feed-list" id="tool-feed">
-            <div class="panel-sub">No MCP tools executed yet.</div>
+            <div class="panel-sub">No actions run yet.</div>
           </div>
         </div>
       </section>
@@ -1105,17 +1141,17 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <div class="stat-meta" id="meta-model">-</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">API key pool <span class="dot" id="dot-keys"></span></div>
+          <div class="stat-label">Gemini keys <span class="dot" id="dot-keys"></span></div>
           <div class="stat-value mono" id="val-keys">-</div>
           <div class="stat-meta" id="meta-keys">-</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Offline circuit <span class="dot" id="dot-circuit"></span></div>
+          <div class="stat-label">Connection mode <span class="dot" id="dot-circuit"></span></div>
           <div class="stat-value mono" id="val-circuit">-</div>
           <div class="stat-meta" id="meta-circuit">-</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Host audio <span class="dot" id="dot-audio"></span></div>
+          <div class="stat-label">Audio devices <span class="dot" id="dot-audio"></span></div>
           <div class="stat-value mono" id="val-audio">-</div>
           <div class="stat-meta" id="meta-audio">-</div>
         </div>
@@ -1123,7 +1159,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       <section class="panel">
         <div class="panel-head">
-          <span class="panel-title">Barge-in state machine</span>
+          <span class="panel-title">Voice loop status</span>
           <span class="panel-sub mono" id="fsm-current">-</span>
         </div>
         <div class="fsm-rail" id="fsm-rail">
@@ -1134,7 +1170,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <section class="split-grid">
         <div class="panel">
           <div class="panel-head">
-            <span class="panel-title">API key pool status</span>
+            <span class="panel-title">Gemini API keys</span>
             <span class="panel-sub mono" id="poll-time">-</span>
           </div>
           <div class="table-wrap">
@@ -1142,36 +1178,36 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <thead>
                 <tr>
                   <th>Key mask</th>
-                  <th>State</th>
-                  <th class="num">OCR repaired</th>
-                  <th class="num">Cooldown (s)</th>
+                  <th>Status</th>
+                  <th class="num">Key Auto-Fixed</th>
+                  <th class="num">Wait Time (s)</th>
                 </tr>
               </thead>
               <tbody id="keys-tbody">
-                <tr><td colspan="4" class="panel-sub">Loading key pool telemetry...</td></tr>
+                <tr><td colspan="4" class="panel-sub">Checking saved API keys...</td></tr>
               </tbody>
             </table>
           </div>
           <div class="form-row">
             <input class="input" id="bearer-input" type="password"
-                   aria-label="Optional bearer authentication token"
-                   placeholder="Optional Bearer token (or click Reload Localhost)"
+                   aria-label="Optional access token"
+                   placeholder="Access token (optional)"
                    autocomplete="off">
-            <button class="btn" id="reload-keys-btn" type="button">Reload keys</button>
+            <button class="btn" id="reload-keys-btn" type="button">Reload Keys</button>
           </div>
-          <div class="log-box" id="action-log" aria-live="polite">Connecting live UI WebSocket /ws/ui...</div>
+          <div class="log-box" id="action-log" aria-live="polite">Connecting to Core Hub...</div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <span class="panel-title">Endpoints and devices</span>
-            <span class="panel-sub mono" id="bidi-count">0 bidi models</span>
+            <span class="panel-title">System &amp; connections</span>
+            <span class="panel-sub mono" id="bidi-count">0 live voice models</span>
           </div>
           <div class="kv-list" id="meta-kv">
             <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">Connecting...</span></div>
           </div>
           <div class="panel-head" style="padding-top: 6px;">
-            <span class="panel-title">Discovered Gemini Live candidates</span>
+            <span class="panel-title">Available Gemini Live models</span>
           </div>
           <div class="log-box" id="models-box">Waiting for discovery telemetry...</div>
         </div>
@@ -1179,26 +1215,26 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       <section class="panel" id="memory-panel">
         <div class="panel-head">
-          <span class="panel-title">Persistent user memory</span>
+          <span class="panel-title">Saved assistant memory</span>
           <div class="actions">
             <span class="panel-sub mono" id="memory-count">0 saved</span>
-            <button class="btn btn-danger btn-sm" id="mem-wipe-btn" type="button">Wipe All</button>
+            <button class="btn btn-danger btn-sm" id="mem-wipe-btn" type="button">Delete All</button>
           </div>
         </div>
         <div class="form-row">
           <input class="input" id="mem-key-input" type="text" aria-label="Memory key" placeholder="Key (e.g. city, vip_mom)" style="flex: 1 1 130px;" autocomplete="off">
           <select class="select" id="mem-category-select" aria-label="Memory category">
-            <option value="preference">preference</option>
-            <option value="city">city</option>
-            <option value="app">app</option>
-            <option value="contact">contact</option>
-            <option value="profile">profile</option>
+            <option value="preference">Preference</option>
+            <option value="city">City</option>
+            <option value="app">App</option>
+            <option value="contact">Contact</option>
+            <option value="profile">Profile</option>
           </select>
-          <input class="input" id="mem-val-input" type="text" aria-label="Memory value" placeholder="Value (e.g. Bengaluru, Code)" style="flex: 2 1 200px;" autocomplete="off">
+          <input class="input" id="mem-val-input" type="text" aria-label="Memory value" placeholder="Value (e.g. Mumbai, Notepad)" style="flex: 2 1 200px;" autocomplete="off">
           <button class="btn btn-primary" id="mem-save-btn" type="button">Save Memory</button>
         </div>
         <div class="mem-list" id="memory-list">
-          <div class="panel-sub">Loading saved memories...</div>
+          <div class="panel-sub">Loading saved details...</div>
         </div>
       </section>
 
@@ -1206,7 +1242,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="panel-head">
           <span class="panel-title">Settings &amp; Policies</span>
           <div class="actions">
-            <span class="badge ok mono" id="settings-status-badge">SQLite Hot-Reload Active</span>
+            <span class="badge ok mono" id="settings-status-badge">Changes Apply Live</span>
             <button class="btn btn-sm" id="settings-reload-btn" type="button">Reload Settings</button>
           </div>
         </div>
@@ -1223,7 +1259,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           </button>
           <button class="tab-btn" id="tab-allowlist" type="button" role="tab"
                   aria-selected="false" aria-controls="panel-allowlist" data-tab="allowlist">
-            Tier-1 App Allowlist
+            Safe App Allowlist
           </button>
           <button class="tab-btn" id="tab-privacy" type="button" role="tab"
                   aria-selected="false" aria-controls="panel-privacy" data-tab="privacy">
@@ -1231,7 +1267,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           </button>
           <button class="tab-btn" id="tab-accessibility" type="button" role="tab"
                   aria-selected="false" aria-controls="panel-accessibility" data-tab="accessibility">
-            Accessibility &amp; Hotkeys
+            Accessibility &amp; Shortcuts
+            <span class="badge warn mono" id="a11y-conflict-badge" style="display: none;">0 conflicts</span>
           </button>
         </div>
 
@@ -1245,12 +1282,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <div class="mem-list" id="weather-geocode-results" style="display: none; max-height: 140px;"></div>
           <div class="form-row">
             <span class="field-pair">
-              <label class="field-label" for="weather-lat-input">Lat</label>
+              <label class="field-label" for="weather-lat-input">Latitude</label>
               <input class="input" id="weather-lat-input" type="number" step="0.0001"
                      min="-90" max="90" style="width: 115px; flex: 0 1 120px;">
             </span>
             <span class="field-pair">
-              <label class="field-label" for="weather-lon-input">Lon</label>
+              <label class="field-label" for="weather-lon-input">Longitude</label>
               <input class="input" id="weather-lon-input" type="number" step="0.0001"
                      min="-180" max="180" style="width: 115px; flex: 0 1 120px;">
             </span>
@@ -1262,7 +1299,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               </select>
             </span>
             <button class="btn btn-primary" id="weather-save-btn" type="button">Save Weather</button>
-            <button class="btn btn-sm" id="weather-reset-btn" type="button">Reset Default</button>
+            <button class="btn btn-sm" id="weather-reset-btn" type="button">Restore Default</button>
           </div>
         </div>
 
@@ -1271,7 +1308,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <input class="input" id="rss-name-input" type="text" aria-label="Feed Name"
                    placeholder="Feed name (e.g. Hacker News)" autocomplete="off" style="flex: 1 1 140px;">
             <input class="input" id="rss-url-input" type="url" aria-label="HTTPS Feed URL"
-                   placeholder="https://example.com/rss.xml (HTTPS only)" autocomplete="off" style="flex: 2 1 220px;">
+                   placeholder="https://example.com/rss.xml (secure HTTPS link)" autocomplete="off" style="flex: 2 1 220px;">
             <select class="select" id="rss-category-select" aria-label="Feed category">
               <option value="tech">tech</option>
               <option value="world">world</option>
@@ -1281,24 +1318,24 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <option value="entertainment">entertainment</option>
             </select>
             <button class="btn btn-primary" id="rss-add-btn" type="button">Add Feed</button>
-            <button class="btn btn-sm" id="rss-reset-btn" type="button">Reset Defaults</button>
+            <button class="btn btn-sm" id="rss-reset-btn" type="button">Restore Defaults</button>
           </div>
-          <div class="panel-sub" id="rss-mode-note">Loading RSS configuration...</div>
+          <div class="panel-sub" id="rss-mode-note">Loading news feeds...</div>
           <div class="mem-list" id="rss-feed-list"></div>
         </div>
 
         <div class="tab-panel" id="panel-allowlist" role="tabpanel" aria-labelledby="tab-allowlist">
           <div class="form-row">
             <input class="input" id="allowlist-app-input" type="text" aria-label="Safe App Name"
-                   placeholder="App stem (e.g. krita, obsidian, slack)" autocomplete="off" style="flex: 2 1 200px;">
+                   placeholder="App name (e.g. krita, obsidian, slack)" autocomplete="off" style="flex: 2 1 200px;">
             <button class="btn btn-primary" id="allowlist-add-btn" type="button">Add Safe App</button>
-            <button class="btn btn-sm" id="allowlist-reset-btn" type="button">Reset Custom</button>
+            <button class="btn btn-sm" id="allowlist-reset-btn" type="button">Restore Defaults</button>
           </div>
           <div class="notice-warn" id="allowlist-security-note">
-            Immutable Tier-3 shells &amp; system tools (cmd, powershell, pwsh, regedit, bcdedit, sudo, runas, etc.) remain permanently locked and cannot be added here.
+            System shells and admin tools (cmd, powershell, regedit, bcdedit, sudo) stay permanently blocked for your safety.
           </div>
           <div class="mem-list" id="allowlist-custom-list"></div>
-          <div class="panel-sub">Built-in safe defaults &amp; permanently locked Tier-3 blocks:</div>
+          <div class="panel-sub">Built-in safe apps and blocked system tools:</div>
           <div class="chip-cloud" id="allowlist-locked-chips"></div>
         </div>
 
@@ -1310,12 +1347,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <option value="domain">Website Domain</option>
             </select>
             <input class="input" id="privacy-pattern-input" type="text" aria-label="Privacy block pattern"
-                   placeholder="Keyword, process, or domain (min 3 chars, no *)" autocomplete="off" style="flex: 2 1 200px;">
+                   placeholder="App name, website, or window title (3+ characters)" autocomplete="off" style="flex: 2 1 200px;">
             <button class="btn btn-primary" id="privacy-add-btn" type="button">Add Privacy Rule</button>
-            <button class="btn btn-sm" id="privacy-reset-btn" type="button">Reset Custom</button>
+            <button class="btn btn-sm" id="privacy-reset-btn" type="button">Restore Defaults</button>
           </div>
           <div class="mem-list" id="privacy-custom-list"></div>
-          <div class="panel-sub">Locked core privacy protections (always enforced fail-closed):</div>
+          <div class="panel-sub">Always-on privacy rules (screen capture pauses automatically):</div>
           <div class="chip-cloud" id="privacy-locked-list"></div>
         </div>
 
@@ -1338,6 +1375,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               </select>
             </span>
           </div>
+          <div class="hotkey-collision-banner" id="hotkey-collision-banner" role="alert" aria-live="polite"></div>
           <div class="a11y-grid">
             <span class="field-pair">
               <label class="field-label" for="hk-mute">Mute Toggle</label>
@@ -1348,21 +1386,21 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <input class="input" id="hk-ptt" type="text" value="ctrl+shift+space" autocomplete="off">
             </span>
             <span class="field-pair">
-              <label class="field-label" for="hk-interrupt">Barge-In Interrupt</label>
+              <label class="field-label" for="hk-interrupt">Interrupt Speech</label>
               <input class="input" id="hk-interrupt" type="text" value="ctrl+shift+x" autocomplete="off">
             </span>
             <span class="field-pair">
-              <label class="field-label" for="hk-t2-approve">Tier-2 Approve</label>
+              <label class="field-label" for="hk-t2-approve">Approve Action</label>
               <input class="input" id="hk-t2-approve" type="text" value="ctrl+shift+y" autocomplete="off">
             </span>
             <span class="field-pair">
-              <label class="field-label" for="hk-t2-cancel">Tier-2 Cancel</label>
+              <label class="field-label" for="hk-t2-cancel">Cancel Action</label>
               <input class="input" id="hk-t2-cancel" type="text" value="ctrl+shift+n" autocomplete="off">
             </span>
           </div>
           <div class="form-row">
-            <button class="btn btn-primary" id="a11y-save-btn" type="button">Save Accessibility &amp; Hotkeys</button>
-            <button class="btn btn-sm" id="a11y-reset-btn" type="button">Reset Defaults</button>
+            <button class="btn btn-primary" id="a11y-save-btn" type="button">Save Accessibility</button>
+            <button class="btn btn-sm" id="a11y-reset-btn" type="button">Restore Defaults</button>
           </div>
         </div>
       </section>
@@ -1385,7 +1423,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       <div class="tab-panel active" id="ob-step-1" role="tabpanel" aria-labelledby="ob-step-btn-1">
         <div class="panel-head">
-          <span class="panel-sub">Encrypts keys locally before disk write. Plaintext is never returned.</span>
+          <span class="panel-sub">Saved keys are encrypted on your computer and never shown again in full.</span>
           <span class="badge ok mono" id="ob-vault-backend">DPAPI Vault</span>
         </div>
         <div class="form-row">
@@ -1393,7 +1431,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                  placeholder="Paste Gemini API key (AIza...)" autocomplete="off">
           <input class="input" id="ob-key-label-input" type="text" aria-label="Optional key label"
                  placeholder="Label (e.g. Primary)" autocomplete="off" style="flex: 1 1 120px;">
-          <button class="btn btn-primary" id="ob-key-save-btn" type="button">Validate &amp; Save</button>
+          <button class="btn btn-primary" id="ob-key-save-btn" type="button">Check &amp; Save Key</button>
         </div>
         <div class="mem-list" id="ob-keys-list"></div>
       </div>
@@ -1408,14 +1446,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <select class="select" id="ob-output-select" style="flex: 1 1 220px;"></select>
         </div>
         <div class="form-row">
-          <button class="btn" id="ob-audio-rescan-btn" type="button">Re-scan Devices</button>
-          <button class="btn btn-primary" id="ob-audio-save-btn" type="button">Save Audio Defaults</button>
+          <button class="btn" id="ob-audio-rescan-btn" type="button">Scan Again</button>
+          <button class="btn btn-primary" id="ob-audio-save-btn" type="button">Save Audio Setup</button>
         </div>
-        <div class="log-box" id="ob-audio-status">Probing PortAudio devices...</div>
+        <div class="log-box" id="ob-audio-status">Checking connected microphones and speakers...</div>
       </div>
 
       <div class="tab-panel" id="ob-step-3" role="tabpanel" aria-labelledby="ob-step-btn-3">
-        <div class="log-box" id="ob-local-ai-summary">Checking Ollama daemon, ONNX models, and MCP Host Spoke...</div>
+        <div class="log-box" id="ob-local-ai-summary">Checking local Ollama AI, voice detection, and desktop controls...</div>
         <div class="form-row">
           <button class="btn" id="ob-refresh-diag-btn" type="button">Refresh Diagnostics</button>
         </div>
@@ -1424,7 +1462,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="tab-panel" id="ob-step-4" role="tabpanel" aria-labelledby="ob-step-btn-4">
         <div class="log-box" id="ob-ready-summary">Checking readiness...</div>
         <div class="form-row">
-          <button class="btn btn-primary" id="ob-finish-btn" type="button">Start Using OMNI-VOICE</button>
+          <button class="btn btn-primary" id="ob-finish-btn" type="button">Finish Setup</button>
         </div>
       </div>
     </div>
@@ -1433,27 +1471,27 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
   <div class="modal-backdrop" id="pairing-modal" role="dialog" aria-modal="true" aria-labelledby="pairing-modal-title">
     <div class="modal-card">
       <div class="panel-head">
-        <span class="panel-title" id="pairing-modal-title">Pair Android Device (10-Second QR Setup)</span>
-        <button class="btn btn-sm" id="pairing-close-btn" type="button">Close</button>
+        <span class="panel-title" id="pairing-modal-title">Pair Android Phone</span>
+        <button class="btn btn-sm" id="pairing-close-btn" type="button" aria-label="Close pairing dialog">Close</button>
       </div>
       <div class="notice-warn" id="pairing-warn-box">
-        Pairing mode stays OFF by default. Enabling opens LAN download of certs/ca.crt for 5 minutes. Only use on a trusted network and start Hub with -BindHost 0.0.0.0 -EnableTls for phone TLS connections.
+        Pairing is off by default. Turning it on lets your phone download the security certificate on this Wi-Fi network for 5 minutes. Use a trusted network and start Core Hub with LAN access enabled.
       </div>
       <div class="form-row" style="justify-content: space-between;">
-        <button class="btn btn-primary" id="pairing-toggle-btn" type="button">Enable 5-Min Pairing</button>
-        <span class="badge mono" id="pairing-countdown">Disabled</span>
+        <button class="btn btn-primary" id="pairing-toggle-btn" type="button">Turn On Pairing (5 min)</button>
+        <span class="badge mono" id="pairing-countdown">Off</span>
       </div>
       <div class="form-row">
-        <label class="field-label" for="pairing-ip-select">LAN / Tailscale IPv4</label>
+        <label class="field-label" for="pairing-ip-select">Computer IP Address</label>
         <select class="select" id="pairing-ip-select" style="flex: 1 1 200px;"></select>
       </div>
       <div class="qr-stage">
         <svg id="pairing-qr-svg" viewBox="0 0 29 29" aria-label="Android pairing QR code"></svg>
       </div>
-      <div class="log-box" id="pairing-json-box" style="max-height: 110px;">Click Pair Android to generate pairing payload...</div>
+      <div class="log-box" id="pairing-json-box" style="max-height: 110px;">Open Pair Android to load your setup code.</div>
       <div class="form-row">
-        <button class="btn" id="copy-pairing-btn" type="button">Copy Pairing JSON</button>
-        <a class="btn" id="download-ca-link" href="/pairing/ca.crt" aria-disabled="true" tabindex="-1" target="_blank" rel="noopener">Download ca.crt</a>
+        <button class="btn" id="copy-pairing-btn" type="button">Copy Setup Code</button>
+        <a class="btn" id="download-ca-link" href="/pairing/ca.crt" aria-disabled="true" tabindex="-1" target="_blank" rel="noopener">Download Certificate</a>
       </div>
     </div>
   </div>
@@ -1503,7 +1541,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           return true;
         }
         if (actionLabel) {
-          setActionLog("WebSocket disconnected — cannot " + actionLabel + ".");
+          setActionLog("Not connected to Core Hub, so could not " + actionLabel + ". Wait for reconnect or select Refresh.");
         }
         return false;
       }
@@ -1615,9 +1653,19 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         return row;
       }
 
+      const FSM_LABELS = {
+        IDLE_WAKEWORD: "Wake Standby",
+        LISTENING: "Listening",
+        STREAMING_AUDIO: "Sending Audio",
+        MODEL_SPEAKING: "AI Speaking",
+        BARGE_IN_FLUSH: "Interrupting",
+        ASYNC_TOOL_RUNNING: "Running Action",
+        FOLLOWUP_WINDOW: "Follow-Up"
+      };
+
       function renderFsm(activeState) {
         const rail = document.getElementById("fsm-rail");
-        document.getElementById("fsm-current").textContent = activeState || "UNKNOWN";
+        document.getElementById("fsm-current").textContent = FSM_LABELS[activeState] || activeState || "Unknown";
         rail.replaceChildren();
         for (const state of FSM_STATES) {
           const node = document.createElement("div");
@@ -1625,7 +1673,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const dot = document.createElement("span");
           dot.className = "dot" + (state === activeState ? " ok" : "");
           const label = document.createElement("span");
-          label.textContent = state;
+          label.textContent = FSM_LABELS[state] || state;
           node.appendChild(dot);
           node.appendChild(label);
           rail.appendChild(node);
@@ -1652,11 +1700,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       function renderFeedItems() {
         const tFeed = document.getElementById("transcript-feed");
         tFeed.replaceChildren();
-        document.getElementById("transcript-count").textContent = transcriptItems.length + " events";
+        const tc = transcriptItems.length;
+        document.getElementById("transcript-count").textContent = tc + (tc === 1 ? " message" : " messages");
         if (transcriptItems.length === 0) {
           const empty = document.createElement("div");
           empty.className = "panel-sub";
-          empty.textContent = "No speech or text turns yet.";
+          empty.textContent = "Nothing here yet. Speak or send a command above to start.";
           tFeed.appendChild(empty);
         } else {
           for (const item of transcriptItems.slice(-24)) {
@@ -1667,11 +1716,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
         const toolFeed = document.getElementById("tool-feed");
         toolFeed.replaceChildren();
-        document.getElementById("tool-count").textContent = toolItems.length + " calls";
+        const ac = toolItems.length;
+        document.getElementById("tool-count").textContent = ac + (ac === 1 ? " action" : " actions");
         if (toolItems.length === 0) {
           const emptyTool = document.createElement("div");
           emptyTool.className = "panel-sub";
-          emptyTool.textContent = "No MCP tools executed yet.";
+          emptyTool.textContent = "No actions run yet.";
           toolFeed.appendChild(emptyTool);
         } else {
           for (const item of toolItems.slice(-24)) {
@@ -1685,7 +1735,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             tierBadge.textContent = tier;
             const statusBadge = document.createElement("span");
             statusBadge.className = "badge " + (item.ok ? "ok" : "err");
-            statusBadge.textContent = item.ok ? "OK" : "BLOCKED";
+            statusBadge.textContent = item.ok ? "DONE" : "BLOCKED";
             const lat = document.createElement("span");
             lat.textContent = Number(item.latencyMs || 0).toFixed(1) + " ms";
             meta.appendChild(tierBadge);
@@ -1729,7 +1779,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (memoryItems.length === 0) {
           const empty = document.createElement("div");
           empty.className = "panel-sub";
-          empty.textContent = "No persistent user memories saved yet. Ask OMNI-VOICE to remember your city, favorite apps, or VIP contacts.";
+          empty.textContent = "Nothing saved yet. Tell OMNI-VOICE to remember your city, favorite apps, or contacts.";
           list.appendChild(empty);
           return;
         }
@@ -1760,18 +1810,18 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           delBtn.dataset.memKey = memKey;
           if (armedKey && armedKey === memKey) {
             delBtn.dataset.armed = "1";
-            delBtn.textContent = "Confirm?";
+            delBtn.textContent = "Confirm Delete?";
           } else {
-            delBtn.textContent = "Delete";
+            delBtn.textContent = "Delete Item";
           }
           delBtn.addEventListener("click", () => {
             if (delBtn.dataset.armed !== "1") {
               delBtn.dataset.armed = "1";
-              delBtn.textContent = "Confirm?";
+              delBtn.textContent = "Confirm Delete?";
               setTimeout(() => {
                 if (delBtn.isConnected) {
                   delBtn.dataset.armed = "0";
-                  delBtn.textContent = "Delete";
+                  delBtn.textContent = "Delete Item";
                 }
               }, 3500);
               return;
@@ -1795,11 +1845,11 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const caLink = document.getElementById("download-ca-link");
         const warnBox = document.getElementById("pairing-warn-box");
         if (toggleBtn) {
-          toggleBtn.textContent = active ? "Disable Pairing" : "Enable 5-Min Pairing";
+          toggleBtn.textContent = active ? "Turn Off Pairing" : "Turn On Pairing (5 min)";
           toggleBtn.className = "btn " + (active ? "btn-danger" : "btn-primary");
         }
         if (countEl) {
-          countEl.textContent = active ? (rem.toFixed(0) + "s active") : "Disabled";
+          countEl.textContent = active ? ("On (" + Math.ceil(rem) + "s left)") : "Off";
           countEl.className = "badge mono " + (active ? "warn" : "");
         }
         if (caLink) {
@@ -1815,27 +1865,27 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const warnings = [];
           if (bundle.listenerTlsMismatch) {
             warnings.push(
-              "Hub listener is plain HTTP while pairing expects HTTPS (restart with -BindHost 0.0.0.0 -EnableTls)."
+              "Core Hub is running without HTTPS, which phone pairing requires. Restart Core Hub with LAN and HTTPS enabled."
             );
           } else if (bundle.tlsEnabled === false) {
-            warnings.push("TLS is disabled on the Hub listener.");
+            warnings.push("HTTPS security is turned off on Core Hub.");
           }
           if (bundle.caAvailable === false) {
-            warnings.push("CA certificate (certs/ca.crt) is missing on disk.");
+            warnings.push("The local security certificate file is missing. Restart Core Hub to recreate it.");
           }
           if (bundle.certSanMatchesIp === false && bundle.selectedIp) {
             warnings.push(
-              "TLS server cert SAN excludes selected IP " + bundle.selectedIp + "; regenerate certs cleanly."
+              "The current security certificate does not include IP " + bundle.selectedIp + ". Restart Core Hub on this network to refresh it."
             );
           }
           if (warnings.length > 0) {
             warnBox.textContent = warnings.join(" ");
           } else {
             warnBox.textContent =
-              "Pairing mode stays OFF by default. Enabling opens LAN download of certs/ca.crt for 5 minutes. " +
+              "Pairing is off by default. Turning it on lets your phone download the security certificate on this Wi-Fi network for 5 minutes. " +
               (bundle.listenerTlsActive
-                ? "TLS 1.3 active on Hub listener."
-                : "Only use on a trusted network and start Hub with -BindHost 0.0.0.0 -EnableTls.");
+                ? "Encrypted HTTPS is active."
+                : "Only use on a trusted network and start Core Hub with LAN and HTTPS enabled.");
           }
         }
         const sel = document.getElementById("pairing-ip-select");
@@ -1853,7 +1903,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             if (next.length === 0) {
               const opt = document.createElement("option");
               opt.value = "127.0.0.1";
-              opt.textContent = "127.0.0.1 (No LAN adapter detected)";
+              opt.textContent = "127.0.0.1 (This PC only — no Wi-Fi IP found)";
               sel.appendChild(opt);
             }
           }
@@ -1880,7 +1930,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const tr = document.createElement("tr");
           const td = document.createElement("td");
           td.colSpan = 4;
-          td.textContent = "No API keys configured";
+          td.textContent = "No Gemini keys added yet";
           td.style.color = "var(--text-muted)";
           tr.appendChild(td);
           tbody.appendChild(tr);
@@ -1904,7 +1954,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           cState.appendChild(tag);
           const cOcr = document.createElement("td");
           cOcr.className = "num";
-          cOcr.textContent = item.repairedFromOcr ? "yes" : "no";
+          cOcr.textContent = item.repairedFromOcr ? "Fixed" : "No";
           const cCool = document.createElement("td");
           cCool.className = "num";
           cCool.textContent = Number(item.cooldownRemainingS || 0).toFixed(1);
@@ -1960,7 +2010,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
         tier2DeadlinePerfMs = performance.now() + remainingMs;
         document.getElementById("tier2-title").textContent =
-          "Tier-2 Confirmation Required: " + String(challenge.toolName || "");
+          "Approval Required: " + String(challenge.toolName || "");
         document.getElementById("tier2-summary").textContent = String(challenge.summary || "");
         if (countdownEl) {
           countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
@@ -1995,7 +2045,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const devName = String(req.deviceName || "Headphones");
         const titleEl = document.getElementById("headphone-title");
         const sumEl = document.getElementById("headphone-summary");
-        if (titleEl) titleEl.textContent = "Headphone Connected: " + devName;
+        if (titleEl) titleEl.textContent = "Headphones Connected: " + devName;
         if (sumEl) sumEl.textContent = String(req.prompt || ("Switch audio to " + devName + "?"));
         if (countdownEl) countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
         banner.classList.add("visible");
@@ -2026,34 +2076,38 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (data.accessibility) {
           applyAccessibilityToDom(data.accessibility);
         }
+        if (data.hotkeyStatus) {
+          renderHotkeyDiagnostics(data.hotkeyStatus);
+        }
         document.getElementById("sb-proto").textContent = String(data.mcpProtocolVersion || "2025-03-26");
         const spokes = Array.isArray(data.registeredSpokes) ? data.registeredSpokes : [];
-        document.getElementById("sb-spoke").textContent = spokes.length ? spokes.join(", ") : "none";
+        document.getElementById("sb-spoke").textContent = spokes.length ? spokes.join(", ") : "None connected";
         if (data.toolCount !== undefined) {
           document.getElementById("sb-tools").textContent = String(data.toolCount);
         }
 
         document.getElementById("val-model").textContent = String(data.activeModel || data.primaryModel || "-");
-        document.getElementById("meta-model").textContent = "Primary: " + String(data.primaryModel || "-");
+        document.getElementById("meta-model").textContent = "Default: " + String(data.primaryModel || "-");
         setDot("dot-cloud", data.healthyKeys > 0 ? "ok" : "warn");
 
         const hKeys = Number(data.healthyKeys || 0);
         const tKeys = Number(data.totalKeys || 0);
-        document.getElementById("val-keys").textContent = hKeys + " / " + tKeys + " healthy";
-        document.getElementById("meta-keys").textContent = tKeys > 0 ? "Failover pool ready" : "Offline only";
+        document.getElementById("val-keys").textContent = hKeys + " of " + tKeys + " ready";
+        document.getElementById("meta-keys").textContent = tKeys > 0 ? "Backup keys ready" : "Local offline mode only";
         setDot("dot-keys", hKeys > 0 ? "ok" : (tKeys > 0 ? "warn" : ""));
 
         const cState = String(data.circuitState || "CLOSED");
-        document.getElementById("val-circuit").textContent = cState;
-        document.getElementById("meta-circuit").textContent = "Fallback: " + String(data.ollamaModel || "-");
+        const cLabel = cState === "OPEN" ? "Offline Mode" : (cState === "HALF_OPEN" ? "Testing Cloud" : "Cloud Ready");
+        document.getElementById("val-circuit").textContent = cLabel;
+        document.getElementById("meta-circuit").textContent = "Offline backup: " + String(data.ollamaModel || "-");
         setDot("dot-circuit", cState === "CLOSED" ? "ok" : (cState === "HALF_OPEN" ? "warn" : "err"));
 
         const audio = data.audio || {};
         const inCnt = Number(audio.inputCount || (data.inputDevices || []).length || 0);
         const outCnt = Number(audio.outputCount || (data.outputDevices || []).length || 0);
         const audioOk = Boolean(audio.audioAvailable || inCnt > 0);
-        document.getElementById("val-audio").textContent = audioOk ? (inCnt + " in / " + outCnt + " out") : "No capture";
-        document.getElementById("meta-audio").textContent = data.defaultInput || audio.defaultInput || "PortAudio unconfigured";
+        document.getElementById("val-audio").textContent = audioOk ? (inCnt + " mic / " + outCnt + " speaker") : "No audio devices";
+        document.getElementById("meta-audio").textContent = data.defaultInput || audio.defaultInput || "Select a mic and speaker below";
         setDot("dot-audio", audioOk ? "ok" : "err");
 
         const listenBtn = document.getElementById("toggle-listen-btn");
@@ -2068,13 +2122,52 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
         const localBtn = document.getElementById("local-only-btn");
         const localOnly = Boolean(data.localOnly || cState === "OPEN");
-        localBtn.textContent = localOnly ? "Local Ollama Active" : "Cloud Gemini Active";
+        localBtn.textContent = localOnly ? "Switch to Cloud" : "Use Offline Mode";
         localBtn.className = "btn " + (localOnly ? "btn-warn" : "btn-active");
+
+        const visionBtn = document.getElementById("toggle-vision-btn");
+        const visionBadge = document.getElementById("vision-status-badge");
+        const visionMode = String(data.visionMode || "off");
+        const visionPrivPaused = Boolean(data.visionPrivacyPaused);
+        const visionActive = Boolean(data.visionActive);
+        const visionFrames = Number(data.visionFramesSent || 0);
+        const visionReason = String(data.visionBlockedReason || data.visionPausedReason || "");
+        if (visionBtn) {
+          visionBtn.textContent =
+            visionMode === "screen"
+              ? "Stop Screen Share"
+              : (visionMode === "camera" ? "Stop Camera Share" : "Share Screen");
+          visionBtn.className =
+            "btn " +
+            (visionMode === "off"
+              ? ""
+              : (visionPrivPaused || !visionActive ? "btn-warn" : "btn-active"));
+          visionBtn.title = visionReason || (visionMode === "off" ? "Opt-in 1 FPS screen share with PrivacyFilter" : "Click to stop live vision share");
+        }
+        if (visionBadge) {
+          if (visionMode === "off") {
+            visionBadge.textContent = "Vision Off";
+            visionBadge.className = "badge mono";
+          } else if (visionPrivPaused) {
+            visionBadge.textContent = "Privacy Paused";
+            visionBadge.className = "badge warn mono";
+          } else if (!visionActive) {
+            visionBadge.textContent = "Vision Paused";
+            visionBadge.className = "badge warn mono";
+          } else if (visionMode === "camera") {
+            visionBadge.textContent = "Camera Live · " + visionFrames + "f";
+            visionBadge.className = "badge ok mono";
+          } else {
+            visionBadge.textContent = "Screen Live · 1 FPS";
+            visionBadge.className = "badge ok mono";
+          }
+          visionBadge.title = visionReason || ("Live frames sent: " + visionFrames);
+        }
 
         document.getElementById("audio-loop-status").textContent =
           (data.androidAudioConnected
-            ? "Android Mobile Audio Live"
-            : (data.desktopAudioRunning ? "WASAPI Loop Live" : "Standby Loop")) +
+            ? "Phone Mic Active"
+            : (data.desktopAudioRunning ? "Desktop Audio Active" : "Audio Standby")) +
           (data.desktopAudioError && !data.androidAudioConnected ? " (" + data.desktopAudioError + ")" : "");
 
         if (data.listeningMode) {
@@ -2186,10 +2279,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
 
         const bidi = Array.isArray(data.discoveredBidiModels) ? data.discoveredBidiModels : [];
-        document.getElementById("bidi-count").textContent = bidi.length + " bidi models";
+        document.getElementById("bidi-count").textContent = bidi.length + (bidi.length === 1 ? " live model" : " live models");
         document.getElementById("models-box").textContent = bidi.length
           ? bidi.map((m) => "P" + m.priorityTier + "  " + m.modelId + (m.supportsThinking ? "  [thinking]" : "")).join("\\n")
-          : "No bidi models discovered yet.";
+          : "No live Gemini models found yet. Check your API key or internet connection.";
         document.getElementById("poll-time").textContent = new Date().toLocaleTimeString();
       }
 
@@ -2197,13 +2290,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         try {
           const resp = await fetch("/health", { headers: { "Accept": "application/json" } });
           if (!resp.ok) {
-            setActionLog("Health HTTP " + resp.status + " error.");
+            setActionLog("Could not check Core Hub status (error " + resp.status + "). Try Refresh in a moment.");
             return;
           }
           const data = await resp.json();
           applyStatePayload(Object.assign({}, latestState || {}, data));
         } catch (err) {
-          setActionLog("Health fetch failed: " + String(err));
+          setActionLog("Could not reach Core Hub. Make sure the server is running, then select Refresh.");
         }
       }
 
@@ -2223,8 +2316,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (uiSocket !== ws) return;
           reconnectAttempt = 0;
           setDot("ws-dot", "ok");
-          document.getElementById("ws-label").textContent = "Live WS";
-          setActionLog("Connected to /ws/ui live stream.");
+          document.getElementById("ws-label").textContent = "Connected";
+          setActionLog("Connected to Core Hub. Ready for voice and text commands.");
         };
         ws.onerror = () => {
           if (uiSocket !== ws) return;
@@ -2236,9 +2329,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (manualPageUnload) return;
           if (ev && ev.code === 1008) {
             setDot("ws-dot", "err");
-            document.getElementById("ws-label").textContent = "Auth Blocked";
+            document.getElementById("ws-label").textContent = "Access Blocked";
             setActionLog(
-              "WebSocket closed (1008 auth/Origin rejection). Verify localhost Origin/Host or Bearer token, then click Refresh."
+              "Core Hub blocked this connection. Check your access token below, then select Refresh."
             );
             return;
           }
@@ -2257,7 +2350,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (msg.type === "state_snapshot") {
             applyStatePayload(msg);
           } else if (msg.type === "error") {
-            setActionLog("Error: " + String(msg.message || "Unknown server error"));
+            setActionLog("Something went wrong: " + String(msg.message || "Unexpected server error") + ". Try again or check the status log.");
           } else if (msg.type === "rms") {
             updateRmsMeter(msg.rms);
             if (msg.fsmState) renderFsm(msg.fsmState);
@@ -2402,7 +2495,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const pRem = Math.max(0, (pairingDeadlinePerfMs - nowPerf) / 1000);
           const countEl = document.getElementById("pairing-countdown");
           if (countEl) {
-            countEl.textContent = pRem > 0 ? (Math.ceil(pRem) + "s active") : "Disabled";
+            countEl.textContent = pRem > 0 ? ("On (" + Math.ceil(pRem) + "s left)") : "Off";
             if (pRem <= 0) {
               pairingDeadlinePerfMs = 0;
               countEl.className = "badge mono";
@@ -2418,23 +2511,31 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         refreshHealth();
       });
       document.getElementById("toggle-listen-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "toggle_listen" }, "toggle listening");
+        sendUiCmd({ type: "toggle_listen" }, "pause or resume listening");
       });
       document.getElementById("toggle-mute-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "toggle_mute" }, "toggle mute");
+        sendUiCmd({ type: "toggle_mute" }, "mute or unmute the microphone");
       });
       document.getElementById("barge-in-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "barge_in" }, "trigger interrupt");
+        sendUiCmd({ type: "barge_in" }, "interrupt speech");
+      });
+      document.getElementById("toggle-vision-btn").addEventListener("click", () => {
+        const curMode = String((latestState && latestState.visionMode) || "off");
+        if (curMode === "camera") {
+          sendUiCmd({ type: "set_vision_mode", mode: "off" }, "stop live camera vision");
+        } else {
+          sendUiCmd({ type: "toggle_screen_share" }, "toggle live screen share");
+        }
       });
       document.getElementById("local-only-btn").addEventListener("click", () => {
         const curLocal = Boolean(latestState && (latestState.localOnly || latestState.circuitState === "OPEN"));
-        sendUiCmd({ type: "set_local_only", localOnly: !curLocal }, "switch cloud/local mode");
+        sendUiCmd({ type: "set_local_only", localOnly: !curLocal }, "switch between cloud and offline mode");
       });
       document.getElementById("listening-mode-select").addEventListener("change", (e) => {
-        sendUiCmd({ type: "set_listening_mode", mode: e.target.value }, "update listening mode");
+        sendUiCmd({ type: "set_listening_mode", mode: e.target.value }, "change the wake mode");
       });
       document.getElementById("audio-profile-select").addEventListener("change", (e) => {
-        sendUiCmd({ type: "set_audio_profile", profile: e.target.value }, "update audio profile");
+        sendUiCmd({ type: "set_audio_profile", profile: e.target.value }, "change the speaker setup");
       });
       document.getElementById("apply-devices-btn").addEventListener("click", () => {
         sendUiCmd(
@@ -2443,14 +2544,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             inputDevice: document.getElementById("input-device-select").value,
             outputDevice: document.getElementById("output-device-select").value
           },
-          "apply audio devices"
+          "save your audio devices"
         );
       });
       document.getElementById("tier2-confirm-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "tier2_response", approved: true }, "confirm Tier-2 action");
+        sendUiCmd({ type: "tier2_response", approved: true }, "approve that action");
       });
       document.getElementById("tier2-cancel-btn").addEventListener("click", () => {
-        sendUiCmd({ type: "tier2_response", approved: false }, "cancel Tier-2 action");
+        sendUiCmd({ type: "tier2_response", approved: false }, "cancel that action");
       });
       document.getElementById("headphone-approve-btn").addEventListener("click", () => {
         sendUiCmd(
@@ -2479,7 +2580,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const input = document.getElementById("quick-command-input");
         const val = input.value.trim();
         if (!val) {
-          setActionLog("Enter a command first.");
+          setActionLog("Type a command or choose a sample above before sending.");
           input.focus();
           return;
         }
@@ -2587,7 +2688,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const key = kEl.value.trim();
         const value = vEl.value.trim();
         if (!key || !value) {
-          setActionLog("Enter both a memory key and value before saving.");
+          setActionLog("Enter both a name (like city) and a value (like Mumbai) before saving.");
           return;
         }
         if (!sendUiCmd({ type: "remember_memory", key: key, category: cEl.value, value: value }, "save memory")) {
@@ -2604,17 +2705,17 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const btn = document.getElementById("mem-wipe-btn");
         if (btn.dataset.armed !== "1") {
           btn.dataset.armed = "1";
-          btn.textContent = "Confirm Wipe?";
+          btn.textContent = "Confirm Delete All?";
           clearTimeout(wipeConfirmArmTimer);
           wipeConfirmArmTimer = setTimeout(() => {
             btn.dataset.armed = "0";
-            btn.textContent = "Wipe All";
+            btn.textContent = "Delete All";
           }, 3500);
           return;
         }
         btn.dataset.armed = "0";
-        btn.textContent = "Wipe All";
-        sendUiCmd({ type: "clear_memories" }, "wipe memories");
+        btn.textContent = "Delete All";
+        sendUiCmd({ type: "clear_memories" }, "delete all memories");
       });
 
       const pairingModal = document.getElementById("pairing-modal");
@@ -2656,11 +2757,11 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           });
           renderPairingBundle(bundle);
           if (bundle.ensureResult && bundle.ensureResult.regenerated) {
-            setActionLog("Auto-generated fresh TLS pairing certs (" + String(bundle.ensureResult.reason) + ").");
+            setActionLog("Created new security certificates for phone pairing.");
           }
           return bundle;
         } catch (err) {
-          setActionLog("TLS auto-cert notice: " + (err.message || String(err)));
+          setActionLog("Could not create pairing certificates automatically: " + (err.message || String(err)));
           return null;
         }
       }
@@ -2718,7 +2819,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("download-ca-link").addEventListener("click", (e) => {
         if (e.currentTarget.getAttribute("aria-disabled") === "true") {
           e.preventDefault();
-          setActionLog("Enable 5-Min Pairing first before downloading ca.crt.");
+          setActionLog("Turn on Pairing (5 min) first so your phone certificate link activates.");
         }
       });
       document.getElementById("copy-pairing-btn").addEventListener("click", async () => {
@@ -2727,10 +2828,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(txt);
-            setActionLog("Copied Android pairing JSON to clipboard.");
+            setActionLog("Setup code copied. Paste it into the OMNI-VOICE Android app.");
           }
         } catch (err) {
-          setActionLog("Copy failed: " + String(err));
+          setActionLog("Could not copy automatically. Select the box above and copy the code manually.");
         }
       });
 
@@ -2738,10 +2839,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const token = document.getElementById("bearer-input").value.trim();
         if (!token) {
           if (sendUiCmd({ type: "reload_keys" })) {
-            setActionLog("Triggered localhost key reload via /ws/ui.");
+            setActionLog("Reloading Gemini API keys on Core Hub...");
             return;
           }
-          setActionLog("Enter OMNI_MCP_BEARER_TOKEN when WS is disconnected.");
+          setActionLog("Core Hub is disconnected. Enter your access token above to reload keys.");
           return;
         }
         try {
@@ -2751,14 +2852,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           });
           if (!resp.ok) {
             const errTxt = await resp.text();
-            setActionLog("Reload HTTP " + resp.status + ": " + errTxt);
+            setActionLog("Could not reload keys (error " + resp.status + "). " + errTxt + " Check your access token and try again.");
             return;
           }
           const body = await resp.json();
-          setActionLog("Reload HTTP " + resp.status + ": " + JSON.stringify(body));
+          setActionLog("Gemini API keys reloaded.");
           await refreshHealth();
         } catch (err) {
-          setActionLog("Reload request failed: " + String(err));
+          setActionLog("Could not reach Core Hub to reload keys. Make sure the server is running and try again.");
         }
       });
 
@@ -2831,8 +2932,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const defaultFeeds = Array.isArray(rssObj.defaultFeeds) ? rssObj.defaultFeeds : [];
         if (rssModeNote) {
           rssModeNote.textContent = rssObj.usingDefaults
-            ? "Active Mode: Built-in Default Feeds (" + defaultFeeds.length + " verified HTTPS feeds). Add a custom HTTPS feed below to customize."
-            : "Active Mode: " + customFeeds.length + " Custom HTTPS Feed(s) active.";
+            ? "Using built-in news feeds (" + defaultFeeds.length + " verified sources). Add a feed below to customize."
+            : "Using " + customFeeds.length + (customFeeds.length === 1 ? " custom news feed." : " custom news feeds.");
         }
         if (rssList) {
           rssList.replaceChildren();
@@ -2856,7 +2957,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             if (!isCustom) {
               const dBadge = document.createElement("span");
               dBadge.className = "badge";
-              dBadge.textContent = "Built-in Default";
+              dBadge.textContent = "Built-in";
               meta.appendChild(dBadge);
             } else if (!feed.enabled) {
               const disBadge = document.createElement("span");
@@ -2884,7 +2985,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                     { method: "POST" }
                   );
                   renderOperatorSettings(res);
-                  setSettingsFeedback("Updated feed state cleanly.", "ok");
+                  setSettingsFeedback("Feed preference saved.", "ok");
                 } catch (err) {
                   setSettingsFeedback(err.message || String(err), "err");
                 }
@@ -2892,7 +2993,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               const delBtn = document.createElement("button");
               delBtn.className = "btn btn-danger btn-sm";
               delBtn.type = "button";
-              delBtn.textContent = "Delete";
+              delBtn.textContent = "Delete Feed";
+              delBtn.setAttribute("aria-label", "Delete feed " + String(feed.name || feed.id || "item"));
               delBtn.addEventListener("click", async () => {
                 try {
                   const res = await settingsFetch(
@@ -2900,7 +3002,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                     { method: "DELETE" }
                   );
                   renderOperatorSettings(res);
-                  setSettingsFeedback("Removed custom RSS feed.", "ok");
+                  setSettingsFeedback("Custom news feed removed.", "ok");
                 } catch (err) {
                   setSettingsFeedback(err.message || String(err), "err");
                 }
@@ -2924,7 +3026,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (customApps.length === 0) {
             const emptyEl = document.createElement("div");
             emptyEl.className = "panel-sub";
-            emptyEl.textContent = "No custom Tier-1 apps added yet.";
+            emptyEl.textContent = "No custom apps added yet. Add an app above to let your assistant open it without asking.";
             allowCustom.appendChild(emptyEl);
           } else {
             for (const appName of customApps) {
@@ -2939,7 +3041,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               const delBtn = document.createElement("button");
               delBtn.className = "btn btn-danger btn-sm";
               delBtn.type = "button";
-              delBtn.textContent = "Remove";
+              delBtn.textContent = "Remove App";
               delBtn.addEventListener("click", async () => {
                 try {
                   const res = await settingsFetch(
@@ -2947,7 +3049,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                     { method: "DELETE" }
                   );
                   renderOperatorSettings(res);
-                  setSettingsFeedback("Removed custom allowlist app '" + appName + "'.", "ok");
+                  setSettingsFeedback("Removed '" + appName + "' from safe apps.", "ok");
                 } catch (err) {
                   setSettingsFeedback(err.message || String(err), "err");
                 }
@@ -2969,13 +3071,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           for (const stem of builtIn.slice(0, 24)) {
             const chip = document.createElement("span");
             chip.className = "badge";
-            chip.textContent = "Locked T1: " + String(stem);
+            chip.textContent = "Safe App: " + String(stem);
             allowLocked.appendChild(chip);
           }
           for (const bad of blocked) {
             const chip = document.createElement("span");
             chip.className = "badge err";
-            chip.textContent = "Blocked T3: " + String(bad);
+            chip.textContent = "Blocked: " + String(bad);
             allowLocked.appendChild(chip);
           }
         }
@@ -2990,7 +3092,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (customRules.length === 0) {
             const emptyEl = document.createElement("div");
             emptyEl.className = "panel-sub";
-            emptyEl.textContent = "No custom additive privacy rules configured yet.";
+            emptyEl.textContent = "No custom privacy rules added yet. Add one above to pause screen capture for sensitive apps or sites.";
             privCustom.appendChild(emptyEl);
           } else {
             for (const rule of customRules) {
@@ -3012,7 +3114,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               const delBtn = document.createElement("button");
               delBtn.className = "btn btn-danger btn-sm";
               delBtn.type = "button";
-              delBtn.textContent = "Delete";
+              delBtn.textContent = "Delete Rule";
+              delBtn.setAttribute("aria-label", "Delete privacy rule " + String(rule.pattern || ""));
               delBtn.addEventListener("click", async () => {
                 try {
                   const res = await settingsFetch(
@@ -3020,7 +3123,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                     { method: "DELETE" }
                   );
                   renderOperatorSettings(res);
-                  setSettingsFeedback("Removed custom privacy rule.", "ok");
+                  setSettingsFeedback("Custom privacy rule removed.", "ok");
                 } catch (err) {
                   setSettingsFeedback(err.message || String(err), "err");
                 }
@@ -3039,12 +3142,78 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           for (const label of defs) {
             const chip = document.createElement("span");
             chip.className = "badge err";
-            chip.textContent = "Locked Core: " + String(label);
+            chip.textContent = "Protected: " + String(label);
             privLocked.appendChild(chip);
           }
         }
         if (data.accessibility) {
           applyAccessibilityToDom(data.accessibility);
+        }
+        if (data.hotkeyStatus) {
+          renderHotkeyDiagnostics(data.hotkeyStatus);
+        }
+      }
+
+      const HOTKEY_ACTION_INPUT_MAP = {
+        muteToggle: "hk-mute",
+        pushToTalk: "hk-ptt",
+        pushToInterrupt: "hk-interrupt",
+        tier2Approve: "hk-t2-approve",
+        tier2Cancel: "hk-t2-cancel"
+      };
+
+      function renderHotkeyDiagnostics(hkStatus) {
+        const banner = document.getElementById("hotkey-collision-banner");
+        const tabBadge = document.getElementById("a11y-conflict-badge");
+        for (const inpId of Object.values(HOTKEY_ACTION_INPUT_MAP)) {
+          const inpEl = document.getElementById(inpId);
+          if (inpEl) inpEl.classList.remove("hotkey-conflict");
+        }
+        if (!hkStatus || !Array.isArray(hkStatus.collisions) || hkStatus.collisions.length === 0) {
+          if (banner) {
+            banner.className = "hotkey-collision-banner";
+            banner.replaceChildren();
+          }
+          if (tabBadge) tabBadge.style.display = "none";
+          return;
+        }
+        const cols = hkStatus.collisions;
+        if (tabBadge) {
+          tabBadge.textContent = cols.length === 1 ? "1 conflict" : (String(cols.length) + " conflicts");
+          tabBadge.style.display = "inline-flex";
+        }
+        if (!banner) return;
+        banner.replaceChildren();
+        banner.className = "hotkey-collision-banner visible";
+        for (const col of cols) {
+          const action = String(col.action || "");
+          const inpId = HOTKEY_ACTION_INPUT_MAP[action];
+          const inpEl = inpId ? document.getElementById(inpId) : null;
+          if (inpEl) inpEl.classList.add("hotkey-conflict");
+
+          const row = document.createElement("div");
+          row.className = "hotkey-conflict-row";
+          const msg = document.createElement("span");
+          const labelTxt = String(col.label || action || "Shortcut");
+          const badCombo = String(col.combo || "");
+          const suggested = String(col.suggestedCombo || "");
+          msg.textContent =
+            "Shortcut conflict: " + labelTxt + " (" + badCombo + ") is already claimed by another app or Windows.";
+          row.appendChild(msg);
+
+          if (inpEl && suggested) {
+            const fixBtn = document.createElement("button");
+            fixBtn.type = "button";
+            fixBtn.id = "fix-hotkey-" + action + "-btn";
+            fixBtn.className = "btn btn-sm btn-warn";
+            fixBtn.textContent = "Use " + suggested + " & Save";
+            fixBtn.addEventListener("click", async () => {
+              inpEl.value = suggested;
+              await saveAccessibilitySettings("Applied free shortcut " + suggested + " for " + labelTxt + ".");
+            });
+            row.appendChild(fixBtn);
+          }
+          banner.appendChild(row);
         }
       }
 
@@ -3107,7 +3276,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const data = await settingsFetch("/api/settings");
           renderOperatorSettings(data);
         } catch (err) {
-          setSettingsFeedback("Unable to load settings: " + (err.message || String(err)), "err");
+          setSettingsFeedback("Could not load settings (" + (err.message || String(err)) + "). Select Reload Settings to try again.", "err");
         }
       }
 
@@ -3146,7 +3315,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const query = document.getElementById("weather-city-input").value.trim();
         const box = document.getElementById("weather-geocode-results");
         if (query.length < 2) {
-          setSettingsFeedback("Enter at least 2 characters to search city coordinates.", "err");
+          setSettingsFeedback("Enter at least 2 letters of a city name to search.", "err");
           return;
         }
         try {
@@ -3173,13 +3342,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             const pickBtn = document.createElement("button");
             pickBtn.className = "btn btn-sm";
             pickBtn.type = "button";
-            pickBtn.textContent = "Use";
+            pickBtn.textContent = "Select City";
             pickBtn.addEventListener("click", () => {
               document.getElementById("weather-city-input").value = [m.name, m.country].filter(Boolean).join(", ");
               document.getElementById("weather-lat-input").value = String(m.latitude);
               document.getElementById("weather-lon-input").value = String(m.longitude);
               box.style.display = "none";
-              setSettingsFeedback("Populated coordinates for " + m.name + ". Click Save Weather to apply.", "ok");
+              setSettingsFeedback("Coordinates filled for " + m.name + ". Select Save Weather to apply.", "ok");
             });
             row.appendChild(labelEl);
             row.appendChild(pickBtn);
@@ -3201,7 +3370,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             body: JSON.stringify({ city: city, latitude: lat, longitude: lon, units: units })
           });
           renderOperatorSettings(data);
-          setSettingsFeedback("Saved & hot-reloaded weather for " + city + ".", "ok");
+          setSettingsFeedback("Weather location saved for " + city + ".", "ok");
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
         }
@@ -3214,7 +3383,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             body: JSON.stringify({ section: section })
           });
           renderOperatorSettings(data);
-          setSettingsFeedback("Reset " + label + " to clean defaults.", "ok");
+          setSettingsFeedback("Restored " + label + " to default settings.", "ok");
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
         }
@@ -3225,7 +3394,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("privacy-reset-btn").addEventListener("click", () => resetSettingsSection("privacy", "custom privacy rules"));
       document.getElementById("a11y-reset-btn").addEventListener("click", () => resetSettingsSection("accessibility", "accessibility and hotkeys"));
 
-      document.getElementById("a11y-save-btn").addEventListener("click", async () => {
+      async function saveAccessibilitySettings(customSuccessMessage) {
         try {
           const payload = {
             highContrast: Boolean(document.getElementById("a11y-high-contrast").checked),
@@ -3244,11 +3413,16 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             body: JSON.stringify(payload)
           });
           renderOperatorSettings(data);
-          setSettingsFeedback("Saved & hot-reloaded accessibility and global hotkeys.", "ok");
-          announceA11y("Accessibility settings saved.");
+          const msg = customSuccessMessage || "Accessibility settings and shortcuts saved.";
+          setSettingsFeedback(msg, "ok");
+          announceA11y(msg);
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
         }
+      }
+
+      document.getElementById("a11y-save-btn").addEventListener("click", () => {
+        saveAccessibilitySettings();
       });
 
       const onboardingDrawer = document.getElementById("onboarding-drawer");
@@ -3319,7 +3493,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const keysInfo = data.keys || {};
         const vBadge = document.getElementById("ob-vault-backend");
         if (vBadge) {
-          vBadge.textContent = keysInfo.vaultBackend === "dpapi" ? "Windows DPAPI Vault" : "AES-GCM 0600 Vault";
+          vBadge.textContent = keysInfo.vaultBackend === "dpapi" ? "Encrypted (Windows)" : "Encrypted (Local)";
         }
         const kList = document.getElementById("ob-keys-list");
         if (kList) {
@@ -3329,7 +3503,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (vaultKeys.length === 0 && envKeys.length === 0) {
             const emptyK = document.createElement("div");
             emptyK.className = "panel-sub";
-            emptyK.textContent = "No Gemini keys configured yet. Paste a key above or run local Ollama.";
+            emptyK.textContent = "No Gemini keys saved yet. Paste a key above, or use local Ollama for offline voice.";
             kList.appendChild(emptyK);
           }
           for (const vk of vaultKeys) {
@@ -3344,14 +3518,15 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             const delBtn = document.createElement("button");
             delBtn.className = "btn btn-danger btn-sm";
             delBtn.type = "button";
-            delBtn.textContent = "Delete";
+            delBtn.textContent = "Delete Key";
+            delBtn.setAttribute("aria-label", "Delete key " + String(vk.maskedKey || ""));
             delBtn.addEventListener("click", async () => {
               try {
                 const updated = await settingsFetch("/api/onboarding/keys/" + encodeURIComponent(String(vk.keyId)), {
                   method: "DELETE"
                 });
                 renderOnboardingStatus(updated);
-                setOnboardingFeedback("Removed encrypted key from vault.", "ok");
+                setOnboardingFeedback("API key removed from encrypted storage.", "ok");
                 refreshHealth();
               } catch (err) {
                 setOnboardingFeedback(err.message || String(err), "err");
@@ -3378,8 +3553,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const audBox = document.getElementById("ob-audio-status");
         if (audBox) {
           audBox.textContent = aud.audioAvailable
-            ? ("Inputs: " + (aud.inputCount || 0) + " | Outputs: " + (aud.outputCount || 0) + " | Default Mic: " + String(aud.defaultInput || "-"))
-            : ("Audio probe issue: " + String(aud.error || "No capture device found"));
+            ? ("Microphones: " + (aud.inputCount || 0) + " | Speakers: " + (aud.outputCount || 0) + " | Active Mic: " + String(aud.defaultInput || "-"))
+            : ("No microphone detected (" + String(aud.error || "check audio settings") + ")");
         }
 
         const lai = data.localAi || {};
@@ -3388,9 +3563,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (laiBox) {
           const ollamaModels = Array.isArray(lai.ollamaModels) ? lai.ollamaModels.join(", ") : "";
           const lines = [
-            "Ollama Daemon: " + (lai.ollamaAvailable ? ("Online (" + (ollamaModels || "no models pulled yet") + ")") : "Offline — install Ollama & run: ollama pull qwen2.5:3b"),
-            "ONNX VAD/Wake-Word Ready: " + (lai.modelsReady ? "Yes" : ("Missing assets (" + String(lai.missingModelsCount || 0) + ") — run: uv run --no-sync python scripts/setup_models.py")),
-            "Host MCP Spoke: " + String(spoke.platform || "windows") + " (" + String(spoke.toolCount || 21) + " tools, " + (spoke.registered ? "registered" : "standby") + ")"
+            "Offline AI (Ollama): " + (lai.ollamaAvailable ? ("Ready (" + (ollamaModels || "no models downloaded yet") + ")") : "Not running — start Ollama and run: ollama pull qwen2.5:3b"),
+            "Voice Detection: " + (lai.modelsReady ? "Ready" : ("Missing files (" + String(lai.missingModelsCount || 0) + ") — run: uv run --no-sync python scripts/setup_models.py")),
+            "Computer Control (" + String(spoke.platform || "windows") + "): " + String(spoke.toolCount || 21) + " tools (" + (spoke.registered ? "connected" : "standby") + ")"
           ];
           laiBox.textContent = lines.join("\\n");
         }
@@ -3398,10 +3573,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const readyBox = document.getElementById("ob-ready-summary");
         if (readyBox) {
           const readyLines = [
-            "Gemini Cloud Keys Healthy: " + String(keysInfo.healthyKeys || 0) + " / " + String(keysInfo.totalKeys || 0),
-            "Desktop Audio Capture: " + (aud.audioAvailable ? "Ready" : "Unavailable / Text-Only Mode"),
-            "Offline AI Fallback: " + (lai.ollamaAvailable ? ("Ready (" + String(lai.selectedOllamaModel || "-") + ")") : "Standby"),
-            "Setup Complete: Close this wizard or talk directly when Listening is active."
+            "Gemini API Keys Ready: " + String(keysInfo.healthyKeys || 0) + " of " + String(keysInfo.totalKeys || 0),
+            "Computer Audio: " + (aud.audioAvailable ? "Ready" : "Unavailable (Text Commands Only)"),
+            "Offline AI Backup: " + (lai.ollamaAvailable ? ("Ready (" + String(lai.selectedOllamaModel || "-") + ")") : "Standby"),
+            "You're Ready: Select Finish Setup or start speaking whenever listening is on."
           ];
           readyBox.textContent = readyLines.join("\\n");
         }
@@ -3415,7 +3590,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             openOnboardingDrawer();
           }
         } catch (err) {
-          setOnboardingFeedback("Diagnostics check failed: " + (err.message || String(err)), "err");
+          setOnboardingFeedback("Could not run system check (" + (err.message || String(err)) + "). Select Refresh Diagnostics to try again.", "err");
         }
       }
 
@@ -3433,7 +3608,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           keyInput.value = "";
           labelInput.value = "";
           renderOnboardingStatus(res.status || res);
-          setOnboardingFeedback("Validated key (" + String(res.key ? res.key.maskedKey : "saved") + ") & encrypted in local vault.", "ok");
+          setOnboardingFeedback("Key verified (" + String(res.key ? res.key.maskedKey : "saved") + ") and saved safely on your computer.", "ok");
           refreshHealth();
         } catch (err) {
           setOnboardingFeedback(err.message || String(err), "err");
@@ -3460,7 +3635,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             method: "PUT",
             body: JSON.stringify({ inputDevice: inDev, outputDevice: outDev })
           });
-          setOnboardingFeedback("Saved default audio devices cleanly.", "ok");
+          setOnboardingFeedback("Default microphone and speaker saved.", "ok");
           refreshHealth();
         } catch (err) {
           setOnboardingFeedback(err.message || String(err), "err");
@@ -3486,7 +3661,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           nameEl.value = "";
           urlEl.value = "";
           renderOperatorSettings(data);
-          setSettingsFeedback("Added & hot-reloaded custom HTTPS RSS feed.", "ok");
+          setSettingsFeedback("News feed added and ready to use.", "ok");
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
         }
@@ -3501,7 +3676,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           });
           appEl.value = "";
           renderOperatorSettings(data);
-          setSettingsFeedback("Added safe app to Tier-1 allowlist.", "ok");
+          setSettingsFeedback("App added. Your assistant can now open it without asking.", "ok");
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
         }
@@ -3520,7 +3695,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           });
           patEl.value = "";
           renderOperatorSettings(data);
-          setSettingsFeedback("Added additive fail-closed privacy rule.", "ok");
+          setSettingsFeedback("Privacy rule added. Screen capture will pause when it matches.", "ok");
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
         }

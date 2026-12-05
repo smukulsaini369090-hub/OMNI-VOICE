@@ -8,7 +8,7 @@ import ctypes
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, runtime_checkable
@@ -39,6 +39,90 @@ HOTKEY_ACTION_DEFAULTS: Final[dict[str, str]] = {
     "tier2Approve": "ctrl+shift+y",
     "tier2Cancel": "ctrl+shift+n",
 }
+
+HOTKEY_ACTION_LABELS: Final[dict[str, str]] = {
+    "muteToggle": "Mute Toggle",
+    "pushToTalk": "Push-to-Talk",
+    "pushToInterrupt": "Interrupt Speech",
+    "tier2Approve": "Approve Action",
+    "tier2Cancel": "Cancel Action",
+}
+
+HOTKEY_SUGGESTED_ALTERNATIVES: Final[dict[str, tuple[str, ...]]] = {
+    "muteToggle": ("ctrl+alt+m", "alt+shift+m", "ctrl+shift+f9"),
+    "pushToTalk": ("ctrl+alt+space", "alt+shift+space", "ctrl+shift+f10"),
+    "pushToInterrupt": ("ctrl+alt+x", "alt+shift+x", "ctrl+shift+k"),
+    "tier2Approve": ("ctrl+alt+y", "alt+shift+y", "ctrl+shift+f11"),
+    "tier2Cancel": ("ctrl+alt+n", "alt+shift+n", "ctrl+shift+f12"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class HotkeyCollision:
+    """Details about an OS hotkey that could not be exclusively registered."""
+
+    action: str
+    label: str
+    combo: str
+    suggested_combo: str
+    reason: str
+    win32_error_code: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize collision entry into JSON payload for Operator Console UI."""
+        return {
+            "action": self.action,
+            "label": self.label,
+            "combo": self.combo,
+            "suggestedCombo": self.suggested_combo,
+            "reason": self.reason,
+            "win32ErrorCode": self.win32_error_code,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HotkeyRegistrationStatus:
+    """Runtime registration health across requested global hotkey actions."""
+
+    enabled: bool
+    requested: int
+    registered: int
+    registered_actions: tuple[str, ...] = ()
+    collisions: tuple[HotkeyCollision, ...] = ()
+
+    @property
+    def partial(self) -> bool:
+        """Return True when some but not all requested shortcuts registered cleanly."""
+        return 0 < self.registered < self.requested
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize hotkey diagnostics cleanly for /health, /ws/ui, and /api/settings."""
+        return {
+            "enabled": self.enabled,
+            "requested": self.requested,
+            "registered": self.registered,
+            "partial": self.partial,
+            "registeredActions": list(self.registered_actions),
+            "collisions": [c.to_dict() for c in self.collisions],
+        }
+
+
+def pick_suggested_hotkey_fallback(
+    action_name: str,
+    active_bindings: Mapping[str, str],
+    blocked_combos: Iterable[str] = (),
+) -> str:
+    """Return the first conflict-free alternative hotkey string for an action."""
+    used: set[str] = {v.strip().lower() for v in active_bindings.values() if isinstance(v, str)}
+    used.update(b.strip().lower() for b in blocked_combos if isinstance(b, str))
+    for candidate in HOTKEY_SUGGESTED_ALTERNATIVES.get(action_name, ()):
+        if candidate not in used:
+            return candidate
+    for idx in range(12, 0, -1):
+        cand = f"ctrl+alt+f{idx}"
+        if cand not in used:
+            return cand
+    return "ctrl+alt+k"
 
 OS_RESERVED_HOTKEYS: Final[frozenset[str]] = frozenset(
     {
@@ -207,6 +291,16 @@ class Win32HotkeyBinder:
         self._ready = threading.Event()
         self._registered = False
         self._stop_requested = False
+        self._status = HotkeyRegistrationStatus(
+            enabled=False,
+            requested=0,
+            registered=0,
+        )
+
+    @property
+    def status(self) -> HotkeyRegistrationStatus:
+        """Return latest OS hotkey registration outcome and collision diagnostics."""
+        return self._status
 
     def start(
         self,
@@ -237,7 +331,7 @@ class Win32HotkeyBinder:
             (_HOTKEY_TIER2_CANCEL_ID, "tier2Cancel", on_tier2_cancel),
         ]
         parsed_specs = [
-            (hk_id, parse_hotkey_combo(normalized_map[act_name]), cb)
+            (hk_id, act_name, parse_hotkey_combo(normalized_map[act_name]), cb)
             for hk_id, act_name, cb in action_specs
             if cb is not None
         ]
@@ -299,7 +393,10 @@ class Win32HotkeyBinder:
             user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
             registered_callbacks: dict[int, Callable[[], None]] = {}
-            for hk_id, parsed_hk, cb in parsed_specs:
+            registered_actions: list[str] = []
+            collisions_list: list[HotkeyCollision] = []
+            blocked_combos: list[str] = []
+            for hk_id, act_name, parsed_hk, cb in parsed_specs:
                 ok = bool(
                     user32.RegisterHotKey(
                         None,
@@ -310,11 +407,50 @@ class Win32HotkeyBinder:
                 )
                 if ok:
                     registered_callbacks[hk_id] = cb
-            if len(registered_callbacks) != len(parsed_specs):
+                    registered_actions.append(act_name)
+                else:
+                    win_err: int | None = None
+                    with contextlib.suppress(Exception):
+                        code = int(kernel32.GetLastError())
+                        if code != 0:
+                            win_err = code
+                    blocked_combos.append(parsed_hk.canonical)
+                    suggested = pick_suggested_hotkey_fallback(
+                        act_name,
+                        normalized_map,
+                        blocked_combos,
+                    )
+                    label = HOTKEY_ACTION_LABELS.get(act_name, act_name)
+                    reason = (
+                        f"{label} ({parsed_hk.canonical}) is already claimed by "
+                        "another application or Windows."
+                    )
+                    collisions_list.append(
+                        HotkeyCollision(
+                            action=act_name,
+                            label=label,
+                            combo=parsed_hk.canonical,
+                            suggested_combo=suggested,
+                            reason=reason,
+                            win32_error_code=win_err,
+                        )
+                    )
+
+            self._status = HotkeyRegistrationStatus(
+                enabled=True,
+                requested=len(parsed_specs),
+                registered=len(registered_callbacks),
+                registered_actions=tuple(registered_actions),
+                collisions=tuple(collisions_list),
+            )
+            if collisions_list:
                 _LOGGER.warning(
                     "hotkeys.partial_registration",
                     registered=len(registered_callbacks),
                     requested=len(parsed_specs),
+                    collisions=[
+                        f"{c.action}:{c.combo}->{c.suggested_combo}" for c in collisions_list
+                    ],
                 )
             self._registered = bool(registered_callbacks)
             self._ready.set()
@@ -363,6 +499,7 @@ class Win32HotkeyBinder:
         self._thread = None
         self._thread_id = None
         self._registered = False
+        self._status = HotkeyRegistrationStatus(enabled=False, requested=0, registered=0)
 
 
 class DesktopHotkeyManager:
@@ -399,6 +536,28 @@ class DesktopHotkeyManager:
     def bindings(self) -> dict[str, str]:
         """Return currently validated canonical hotkey bindings."""
         return dict(self._bindings)
+
+    @property
+    def registration_status(self) -> HotkeyRegistrationStatus:
+        """Return registered action counts and detected OS shortcut collisions."""
+        binder_status = getattr(self._binder, "status", None)
+        if isinstance(binder_status, HotkeyRegistrationStatus):
+            return binder_status
+        requested = 2 + sum(
+            1
+            for cb in (self._on_interrupt, self._on_tier2_approve, self._on_tier2_cancel)
+            if cb is not None
+        )
+        registered = requested if self._active else 0
+        return HotkeyRegistrationStatus(
+            enabled=self._active,
+            requested=requested,
+            registered=registered,
+        )
+
+    def get_hotkey_diagnostics(self) -> dict[str, Any]:
+        """Serialize current registration status and suggested collision fixes."""
+        return self.registration_status.to_dict()
 
     def _schedule(self, cb: HotkeyCallback) -> None:
         loop = self._loop

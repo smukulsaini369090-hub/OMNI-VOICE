@@ -114,7 +114,7 @@ def test_dynamic_version_single_source_of_truth_and_console_health_parity(
     """Verify pyproject.toml drives /health, /ws/ui snapshot, FastAPI, and sidebar HTML."""
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     expected_ver = str(pyproject_data["project"]["version"])
-    assert expected_ver == "2.5.0"
+    assert expected_ver == "2.6.0"
     assert get_app_version() == expected_ver
 
     bumped = tmp_path / "pyproject.toml"

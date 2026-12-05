@@ -1,6 +1,6 @@
 # OMNI-VOICE Design System & Spatial Architecture Specification (`v2.5.0`)
 
-**Design Philosophy:** **Spatial Dark Glassmorphism Mission Control** — weightless layered translucent surfaces anchored over an obsidian telemetry canvas (`#080C14`), pairing calm scannability for voice/latency streams with strict offline-first operation and WCAG 2.1/2.2 AA/AAA accessibility parity across **Web Operator Console** ([`console.py`](../core-hub/core_hub/console.py)) and **Android 14+ Companion Spoke** ([`themes.xml`](../mcp-adapters/android/app/src/main/res/values/themes.xml), [`colors.xml`](../mcp-adapters/android/app/src/main/res/values/colors.xml), [`MainActivity.kt`](../mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/MainActivity.kt)).
+**Design Philosophy:** **Spatial Dark Glassmorphism Mission Control** — weightless layered translucent surfaces anchored over an obsidian telemetry canvas (`#080C14`), pairing calm scannability for voice/latency streams with strict offline-first operation and WCAG 2.1/2.2 AA/AAA accessibility parity across **Web Operator Console** ([`console.py`](../core-hub/core_hub/console.py)), **Dynamic Island Floating HUD** ([`hud.py`](../core-hub/core_hub/hud.py), [`floating_hud.py`](../scripts/floating_hud.py)), and **Android 14+ Companion Spoke** ([`themes.xml`](../mcp-adapters/android/app/src/main/res/values/themes.xml), [`colors.xml`](../mcp-adapters/android/app/src/main/res/values/colors.xml), [`MainActivity.kt`](../mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/MainActivity.kt)).
 
 ---
 

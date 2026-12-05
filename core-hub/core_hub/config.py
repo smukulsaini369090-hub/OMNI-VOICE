@@ -214,6 +214,11 @@ class HubSettings(BaseModel):
     enable_hinglish_tier2_voice_confirm: bool = Field(default=True)
     bluetooth_protect_audio_quality: bool = Field(default=True)
     headphone_confirmation_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
+    vision_stream_fps: float = Field(default=1.0, gt=0.1, le=2.0)
+    vision_max_dimension_px: int = Field(default=1024, ge=320, le=1280)
+    vision_jpeg_quality: int = Field(default=75, ge=40, le=90)
+    vision_max_payload_bytes: int = Field(default=524_288, ge=16_384, le=1_048_576)
+    vision_auto_stop_seconds: float = Field(default=900.0, ge=10.0, le=7200.0)
 
     @field_validator("default_browser")
     @classmethod
@@ -336,6 +341,11 @@ class HubSettings(BaseModel):
         hub_port = int(_env_or_default("OMNI_HUB_PORT", "8765"))
         enable_mdns = _parse_bool_env(os.environ.get("OMNI_ENABLE_MDNS"), True)
         mdns_refresh_s = float(_env_or_default("OMNI_MDNS_REFRESH_S", "15.0"))
+        vision_stream_fps = float(_env_or_default("OMNI_VISION_STREAM_FPS", "1.0"))
+        vision_max_dim = int(_env_or_default("OMNI_VISION_MAX_DIMENSION_PX", "1024"))
+        vision_jpeg_quality = int(_env_or_default("OMNI_VISION_JPEG_QUALITY", "75"))
+        vision_max_bytes = int(_env_or_default("OMNI_VISION_MAX_PAYLOAD_BYTES", "524288"))
+        vision_auto_stop_s = float(_env_or_default("OMNI_VISION_AUTO_STOP_S", "900.0"))
 
         return cls(
             primary_model=primary,
@@ -378,4 +388,9 @@ class HubSettings(BaseModel):
             enable_hinglish_tier2_voice_confirm=hinglish_t2,
             bluetooth_protect_audio_quality=bt_protect_quality,
             headphone_confirmation_timeout_s=headphone_timeout_s,
+            vision_stream_fps=vision_stream_fps,
+            vision_max_dimension_px=vision_max_dim,
+            vision_jpeg_quality=vision_jpeg_quality,
+            vision_max_payload_bytes=vision_max_bytes,
+            vision_auto_stop_seconds=vision_auto_stop_s,
         )

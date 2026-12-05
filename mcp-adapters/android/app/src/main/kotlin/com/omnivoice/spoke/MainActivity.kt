@@ -17,6 +17,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -25,6 +26,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.ColorRes
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -81,6 +83,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateSummaryText: TextView
     private lateinit var installUpdateButton: MaterialButton
     private lateinit var checkUpdatesButton: MaterialButton
+    private lateinit var visionStatusChip: Chip
+    private lateinit var visionStatusText: TextView
+    private lateinit var cameraPreviewContainer: FrameLayout
+    private lateinit var cameraPreviewView: PreviewView
+    private lateinit var cameraVisionButton: MaterialButton
+    private lateinit var switchCameraButton: MaterialButton
+
+    @Volatile
+    private var cameraVisionStreamer: LiveVisionCameraStreamer? = null
+
+    @Volatile
+    private var cameraVisionActive: Boolean = false
 
     @Volatile
     private var latestReleaseAvailable: AppReleaseInfo? = null
@@ -107,6 +121,18 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         refreshPermissionLabels(granted)
+    }
+
+    private val cameraVisionPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            startCameraVision()
+        } else {
+            visionStatusText.text =
+                "Camera permission is required for opt-in Live Vision ('Dekh ke bata')."
+            applyStatusChipStyle(visionStatusChip, "Camera Denied", "warn")
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -217,6 +243,79 @@ class MainActivity : AppCompatActivity() {
         }
         statusCard.content.addView(healthStatusText, fullWidthParams(top = 10))
         container.addView(statusCard.card, fullWidthParams(top = 10))
+
+        // Opt-In Live Camera Vision ("Dekh ke bata") Card
+        val visionCard = createSectionCard(
+            title = "Live Camera Vision (\"Dekh ke bata\")",
+            subtitle = "Opt-in ~1 FPS JPEG stream to Gemini Live · Auto-stops in background",
+        )
+        val visionChipRow = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(6)
+        }
+        visionStatusChip = createStatusPillChip("Vision Off", "neutral")
+        val visionGuardChip = createStatusPillChip("Zero Disk Cache", "accent")
+        visionChipRow.addView(visionStatusChip)
+        visionChipRow.addView(visionGuardChip)
+        visionCard.content.addView(visionChipRow, fullWidthParams(top = 8))
+
+        cameraPreviewContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            clipToOutline = true
+            background = GradientDrawable().apply {
+                setColor(colorOf(R.color.omni_bg_obsidian))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), colorOf(R.color.omni_border_strong))
+            }
+        }
+        cameraPreviewView = PreviewView(this).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        cameraPreviewContainer.addView(
+            cameraPreviewView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        visionCard.content.addView(
+            cameraPreviewContainer,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(210),
+            ).apply {
+                topMargin = dp(10)
+            },
+        )
+
+        visionStatusText = TextView(this).apply {
+            text = "Off by default. Tap below when you want Gemini Live to see via your phone camera."
+            textSize = 13f
+            setTextColor(colorOf(R.color.omni_text_secondary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        visionCard.content.addView(visionStatusText, fullWidthParams(top = 8))
+
+        cameraVisionButton = MaterialButton(this).apply {
+            text = "Start Camera Vision"
+            setOnClickListener { toggleCameraVision() }
+        }
+        stylePrimaryButton(cameraVisionButton, destructive = false)
+        visionCard.content.addView(cameraVisionButton, fullWidthParams(top = 12))
+
+        switchCameraButton = MaterialButton(this).apply {
+            text = "Switch Front / Back Camera"
+            visibility = View.GONE
+            setOnClickListener {
+                cameraVisionStreamer?.switchCamera()
+                val facing = cameraVisionStreamer?.currentFacing() ?: "back"
+                visionStatusText.text = "Camera Vision active (~1 FPS · Lens: $facing)."
+            }
+        }
+        styleSecondaryButton(switchCameraButton)
+        visionCard.content.addView(switchCameraButton, fullWidthParams(top = 8))
+        container.addView(visionCard.card, fullWidthParams(top = 14))
 
         // 10-Second Zero-Typing Pairing Card
         val pairingCard = createSectionCard(
@@ -486,7 +585,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootScroll)
 
         applyStaggeredEntrance(
-            listOf(statusCard.card, pairingCard.card, configCard.card, permCard.card, updatesCard.card),
+            listOf(statusCard.card, visionCard.card, pairingCard.card, configCard.card, permCard.card, updatesCard.card),
         )
         refreshPermissionLabels(hasMicPermission())
         refreshReadinessChips()
@@ -501,12 +600,97 @@ class MainActivity : AppCompatActivity() {
         resumePendingApkInstallIfAllowed()
     }
 
+    override fun onStop() {
+        if (cameraVisionActive) {
+            stopCameraVision(notifyHub = true)
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        stopCameraVision(notifyHub = false)
         activeDownloadJob?.cancel()
         runCatching { activeDownloadCall?.cancel() }
         runCatching { activeUpdateDialog?.dismiss() }
         activeUpdateDialog = null
         super.onDestroy()
+    }
+
+    private fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun toggleCameraVision() {
+        cameraVisionButton.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (cameraVisionActive) {
+            stopCameraVision(notifyHub = true)
+            return
+        }
+        if (
+            !VoiceForegroundService.isServiceRunning.value ||
+            VoiceForegroundService.wsConnectionStatus.value != WsConnectionState.CONNECTED
+        ) {
+            applyStatusChipStyle(visionStatusChip, "Spoke Offline", "warn")
+            visionStatusText.text =
+                "Start Voice Spoke first so Camera Vision can stream over the encrypted Hub WebSocket."
+            return
+        }
+        if (!hasCameraPermission()) {
+            cameraVisionPermissionLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        startCameraVision()
+    }
+
+    private fun startCameraVision() {
+        if (cameraVisionActive) return
+        cameraVisionActive = true
+        cameraPreviewContainer.visibility = View.VISIBLE
+        switchCameraButton.visibility = View.VISIBLE
+        cameraVisionButton.text = "Stop Camera Vision"
+        stylePrimaryButton(cameraVisionButton, destructive = true)
+        applyStatusChipStyle(visionStatusChip, "Camera Live · 1 FPS", "ok")
+        visionStatusText.text = "Streaming ~1 FPS JPEG to Gemini Live..."
+
+        VoiceForegroundService.requestCameraVisionMode(true)
+        val streamer = cameraVisionStreamer ?: LiveVisionCameraStreamer(
+            context = this,
+            lifecycleOwner = this,
+            previewView = cameraPreviewView,
+            onJpegFrame = { jpegBytes, facing ->
+                VoiceForegroundService.sendLiveCameraFrame(jpegBytes, facing)
+            },
+            onStateError = { errMsg ->
+                runOnUiThread {
+                    stopCameraVision(notifyHub = true)
+                    applyStatusChipStyle(visionStatusChip, "Camera Error", "err")
+                    visionStatusText.text = errMsg
+                }
+            },
+        ).also { cameraVisionStreamer = it }
+        streamer.start(frontCamera = false)
+    }
+
+    private fun stopCameraVision(notifyHub: Boolean) {
+        val wasActive = cameraVisionActive
+        cameraVisionActive = false
+        cameraVisionStreamer?.stop()
+        if (::cameraPreviewContainer.isInitialized) {
+            cameraPreviewContainer.visibility = View.GONE
+            switchCameraButton.visibility = View.GONE
+            cameraVisionButton.text = "Start Camera Vision"
+            stylePrimaryButton(cameraVisionButton, destructive = false)
+            applyStatusChipStyle(visionStatusChip, "Vision Off", "neutral")
+            if (wasActive) {
+                visionStatusText.text = "Camera Vision stopped cleanly."
+            }
+        }
+        if (notifyHub && wasActive) {
+            VoiceForegroundService.requestCameraVisionMode(false)
+        }
     }
 
     private fun observeServiceState() {
@@ -521,6 +705,9 @@ class MainActivity : AppCompatActivity() {
                 stylePrimaryButton(serviceToggleButton, destructive = running)
                 if (!running) {
                     applyStatusChipStyle(statusChip, "Service Stopped", "neutral")
+                    if (cameraVisionActive) {
+                        stopCameraVision(notifyHub = false)
+                    }
                 } else {
                     val level = when (wsState) {
                         WsConnectionState.CONNECTED -> "ok"
@@ -529,6 +716,22 @@ class MainActivity : AppCompatActivity() {
                         WsConnectionState.DISCONNECTED -> "neutral"
                     }
                     applyStatusChipStyle(statusChip, wsState.label, level)
+                }
+            }
+        }
+        lifecycleScope.launch {
+            combine(
+                VoiceForegroundService.liveVisionMode,
+                VoiceForegroundService.liveVisionFramesSent,
+            ) { mode, framesSent ->
+                mode to framesSent
+            }.collect { (mode, framesSent) ->
+                if (mode == "off" && cameraVisionActive) {
+                    stopCameraVision(notifyHub = false)
+                } else if (cameraVisionActive && mode == "camera") {
+                    val facing = cameraVisionStreamer?.currentFacing() ?: "back"
+                    visionStatusText.text =
+                        "Streaming ~1 FPS JPEG to Gemini Live ($framesSent frames sent · Lens: $facing)."
                 }
             }
         }

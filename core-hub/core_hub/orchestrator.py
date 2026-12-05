@@ -84,6 +84,14 @@ from core_hub.offline_fallback import (
 )
 from core_hub.secret_store import EncryptedSecretVault
 from core_hub.session_manager import SessionResilienceManager, compose_system_instruction
+from core_hub.vision_stream import (
+    DesktopScreenGrabber,
+    ScreenFrameProvider,
+    VisionCaptureResult,
+    VisionMode,
+    parse_vision_voice_command,
+    validate_jpeg_payload,
+)
 
 UiEventCallback = Callable[[dict[str, Any]], Awaitable[Any] | Any]
 NotificationPollFn = Callable[[], list[RawNotification]]
@@ -339,6 +347,7 @@ class OmniOrchestrator:
         circuit_breaker: OfflineCircuitBreaker | None = None,
         notification_triage_worker: NotificationTriageWorker | None = None,
         notification_poll_fn: NotificationPollFn | None = None,
+        screen_frame_provider: ScreenFrameProvider | None = None,
         triage_interval_s: float = 3.0,
         session_id: str = "default",
     ) -> None:
@@ -480,6 +489,22 @@ class OmniOrchestrator:
         self._suppress_interrupted_live_output: bool = False
         self._recovery_interval_s: float = 20.0
         self._output_audio_waiters: set[asyncio.Event] = set()
+        self._vision_mode: VisionMode = "off"
+        self._vision_privacy_paused: bool = False
+        self._vision_blocked_reason: str | None = None
+        self._vision_paused_by_state: bool = False
+        self._vision_pause_reason: str | None = None
+        self._vision_frames_sent: int = 0
+        self._vision_last_frame_mono: float = 0.0
+        self._vision_last_frame_utc: str | None = None
+        self._vision_started_mono: float = 0.0
+        self._vision_source_label: str | None = None
+        self._vision_loop_task: asyncio.Task[None] | None = None
+        self._vision_lock = asyncio.Lock()
+        self._vision_downlink_subscribers: list[Callable[[str], None]] = []
+        self._screen_frame_provider: ScreenFrameProvider = (
+            screen_frame_provider or DesktopScreenGrabber()
+        )
         self._closing: bool = False
         self._started = False
 
@@ -582,6 +607,67 @@ class OmniOrchestrator:
     def paused(self) -> bool:
         """Return True if active listening is paused."""
         return self._paused
+
+    @property
+    def vision_mode(self) -> VisionMode:
+        """Return active live vision streaming mode ('off' | 'screen' | 'camera')."""
+        return self._vision_mode
+
+    @property
+    def vision_privacy_paused(self) -> bool:
+        """Return True when live vision is temporarily paused by PrivacyFilter."""
+        return self._vision_privacy_paused
+
+    @property
+    def vision_blocked_reason(self) -> str | None:
+        """Return sanitized PrivacyFilter reason pausing live vision, if any."""
+        return self._vision_blocked_reason
+
+    @property
+    def vision_frames_sent(self) -> int:
+        """Return count of JPEG frames forwarded to Gemini Live in current session."""
+        return self._vision_frames_sent
+
+    @property
+    def vision_active(self) -> bool:
+        """Return True when live vision frames can actively flow to Gemini Live."""
+        return (
+            self._vision_mode != "off"
+            and not self._vision_privacy_paused
+            and not self._vision_paused_by_state
+            and self._live_client.connected
+            and not (self._settings.local_only_mode or self._circuit_breaker.is_open)
+        )
+
+    def register_vision_downlink(self, callback: Callable[[str], None]) -> None:
+        """Subscribe a transport callback notified of Hub -> Android vision_control JSON."""
+        if callback not in self._vision_downlink_subscribers:
+            self._vision_downlink_subscribers.append(callback)
+
+    def unregister_vision_downlink(self, callback: Callable[[str], None]) -> None:
+        """Remove a previously registered Android vision_control transport callback."""
+        with contextlib.suppress(ValueError):
+            self._vision_downlink_subscribers.remove(callback)
+
+    def _notify_android_vision_control(self, mode: VisionMode) -> None:
+        payload_text = f'{{"type":"vision_control","mode":"{mode}"}}'
+        for cb in list(self._vision_downlink_subscribers):
+            with contextlib.suppress(Exception):
+                cb(payload_text)
+
+    def vision_status_dict(self) -> dict[str, Any]:
+        """Build structured live vision telemetry dictionary for UI/health responses."""
+        return {
+            "visionMode": self._vision_mode,
+            "visionActive": self.vision_active,
+            "visionPrivacyPaused": self._vision_privacy_paused,
+            "visionBlockedReason": self._vision_blocked_reason,
+            "visionPausedReason": self._vision_pause_reason,
+            "visionFramesSent": self._vision_frames_sent,
+            "visionFps": self._settings.vision_stream_fps if self._vision_mode != "off" else 0.0,
+            "visionSource": self._vision_source_label,
+            "visionLastFrameUtc": self._vision_last_frame_utc,
+        }
 
     @property
     def focus_guard(self) -> FocusGuard:
@@ -883,6 +969,7 @@ class OmniOrchestrator:
             "pendingTier2": tier2_payload,
             "pendingHeadphoneSwitch": hp_payload,
             "activeOutputDevice": self._resolve_active_output_device_name(),
+            **self.vision_status_dict(),
             "recentTranscripts": recent_transcripts,
             "recentTools": recent_tools,
             "recentNotifications": list(self._recent_notifications),
@@ -1471,6 +1558,12 @@ class OmniOrchestrator:
                     VoiceState.LISTENING,
                     reason="resume:direct_talk",
                 )
+        if not paused and self._vision_mode != "off" and self._vision_paused_by_state:
+            self._vision_paused_by_state = False
+            self._vision_pause_reason = None
+        elif paused and self._vision_mode != "off":
+            self._vision_paused_by_state = True
+            self._vision_pause_reason = "Listening paused"
         self.emit_state_snapshot()
         self._emit_accessibility_readback(
             "Listening paused." if paused else "Listening active."
@@ -1506,8 +1599,264 @@ class OmniOrchestrator:
                     await self.ensure_live_connected()
                 except Exception as exc:  # noqa: BLE001
                     self._circuit_breaker.record_cloud_failure(type(exc).__name__)
+        if self._vision_mode != "off":
+            if local_only:
+                self._vision_paused_by_state = True
+                self._vision_pause_reason = (
+                    "Offline Ollama mode active (Live Vision requires Cloud Gemini)"
+                )
+            else:
+                self._vision_paused_by_state = False
+                self._vision_pause_reason = None
         self.emit_state_snapshot()
         return local_only
+
+    def _can_stream_vision_now(self) -> tuple[bool, str | None]:
+        if self._vision_mode == "off":
+            return False, None
+        if self._paused:
+            return False, "Listening paused"
+        if self._settings.local_only_mode or self._circuit_breaker.is_open:
+            return False, "Offline Ollama mode active (Live Vision requires Cloud Gemini)"
+        if not self._live_client.connected:
+            return False, "Waiting for Cloud Gemini Live session"
+        return True, None
+
+    async def set_vision_mode(self, mode: str, *, source: str = "ui") -> dict[str, Any]:
+        """Enable or disable opt-in ~1 FPS live screen or phone camera vision streaming."""
+        norm = mode.strip().lower()
+        if norm not in {"off", "screen", "camera"}:
+            raise ValueError(f"Unsupported vision mode {mode!r}; expected off|screen|camera")
+        target_mode: VisionMode = (
+            "screen" if norm == "screen" else ("camera" if norm == "camera" else "off")
+        )
+
+        prev_loop: asyncio.Task[None] | None = None
+        async with self._vision_lock:
+            prev_loop = self._vision_loop_task
+            self._vision_loop_task = None
+            if prev_loop is not None and not prev_loop.done():
+                prev_loop.cancel()
+
+            self._vision_mode = target_mode
+            self._vision_privacy_paused = False
+            self._vision_blocked_reason = None
+            self._vision_paused_by_state = False
+            self._vision_pause_reason = None
+            self._vision_source_label = None
+            if target_mode == "off":
+                self._vision_started_mono = 0.0
+                self._vision_last_frame_mono = 0.0
+            else:
+                self._vision_started_mono = self._now_monotonic()
+                self._vision_last_frame_mono = 0.0
+                can_stream, pause_reason = self._can_stream_vision_now()
+                if not can_stream and pause_reason is not None:
+                    self._vision_paused_by_state = True
+                    self._vision_pause_reason = pause_reason
+                if target_mode == "screen" and not self._closing:
+                    self._vision_loop_task = asyncio.create_task(self._screen_vision_loop())
+
+        if prev_loop is not None and prev_loop is not asyncio.current_task():
+            with contextlib.suppress(asyncio.CancelledError, BaseException):
+                await prev_loop
+
+        if target_mode == "screen":
+            self._notify_android_vision_control("off")
+        elif source not in {"android_ws", "android_disconnect"} and target_mode in {
+            "camera",
+            "off",
+        }:
+            self._notify_android_vision_control(target_mode)
+
+        _LOGGER.info(
+            "orchestrator.vision_mode_changed",
+            mode=target_mode,
+            source=source,
+            live_connected=self._live_client.connected,
+        )
+        self.emit_state_snapshot()
+        self._emit_accessibility_readback(
+            "Live screen vision enabled."
+            if target_mode == "screen"
+            else (
+                "Phone camera vision enabled."
+                if target_mode == "camera"
+                else "Live vision stopped."
+            )
+        )
+        return self.vision_status_dict()
+
+    async def toggle_screen_share(self, *, source: str = "ui") -> dict[str, Any]:
+        """Toggle desktop live screen sharing on or off."""
+        next_mode: VisionMode = "off" if self._vision_mode == "screen" else "screen"
+        return await self.set_vision_mode(next_mode, source=source)
+
+    async def _capture_and_forward_screen_tick(self) -> bool:
+        """Run one fail-closed desktop capture tick and stream JPEG to Gemini Live if allowed."""
+        if self._vision_mode != "screen" or self._closing:
+            return False
+
+        now = self._now_monotonic()
+        if (
+            self._vision_started_mono > 0.0
+            and (now - self._vision_started_mono) >= self._settings.vision_auto_stop_seconds
+        ):
+            _LOGGER.info("orchestrator.vision_auto_stopped_timeout")
+            await self.set_vision_mode("off", source="auto_timeout")
+            return False
+
+        can_stream, pause_reason = self._can_stream_vision_now()
+        if not can_stream:
+            changed = (
+                (not self._vision_paused_by_state)
+                or (self._vision_pause_reason != pause_reason)
+            )
+            self._vision_paused_by_state = True
+            self._vision_pause_reason = pause_reason
+            if changed:
+                self.emit_state_snapshot()
+            return False
+
+        was_state_paused = self._vision_paused_by_state
+        self._vision_paused_by_state = False
+        self._vision_pause_reason = None
+
+        capture: VisionCaptureResult = await self._screen_frame_provider.capture_frame(
+            self._policy_engine.privacy_filter,
+            max_dimension_px=self._settings.vision_max_dimension_px,
+            jpeg_quality=self._settings.vision_jpeg_quality,
+            max_payload_bytes=self._settings.vision_max_payload_bytes,
+        )
+        if not capture.allowed or not capture.jpeg_bytes:
+            reason = capture.blocked_reason or "Sensitive window protected by PrivacyFilter"
+            changed = (not self._vision_privacy_paused) or (self._vision_blocked_reason != reason)
+            self._vision_privacy_paused = True
+            self._vision_blocked_reason = reason
+            self._vision_source_label = capture.window_title or capture.process_name or None
+            if changed or was_state_paused:
+                _LOGGER.info(
+                    "orchestrator.vision_privacy_paused",
+                    matched_rule=capture.matched_rule,
+                    process_name=capture.process_name,
+                )
+                self.emit_state_snapshot()
+            return False
+
+        stream_fn = getattr(self._live_client, "stream_vision_jpeg", None)
+        if not callable(stream_fn):
+            return False
+
+        try:
+            streamed = await stream_fn(capture.jpeg_bytes)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("orchestrator.vision_live_stream_failed", error=type(exc).__name__)
+            return False
+        if streamed is False:
+            return False
+
+        was_priv_paused = self._vision_privacy_paused
+        self._vision_privacy_paused = False
+        self._vision_blocked_reason = None
+        self._vision_frames_sent += 1
+        self._vision_last_frame_mono = now
+        self._vision_source_label = capture.window_title or capture.process_name or "Desktop Screen"
+        _, ts_utc = self._next_event_stamp()
+        self._vision_last_frame_utc = ts_utc
+        if was_priv_paused or was_state_paused or self._vision_frames_sent == 1 or (
+            self._vision_frames_sent % 5 == 0
+        ):
+            self.emit_state_snapshot()
+        return True
+
+    async def _screen_vision_loop(self) -> None:
+        interval_s = 1.0 / max(0.1, float(self._settings.vision_stream_fps))
+        try:
+            while not self._closing and self._vision_mode == "screen":
+                tick_started = self._now_monotonic()
+                await self._capture_and_forward_screen_tick()
+                if self._closing or self._vision_mode != "screen":
+                    break
+                elapsed = max(0.0, self._now_monotonic() - tick_started)
+                sleep_for = max(0.05, interval_s - elapsed)
+                await asyncio.sleep(sleep_for)
+        except asyncio.CancelledError:
+            raise
+
+    async def ingest_live_video_frame(
+        self,
+        jpeg_bytes: bytes,
+        *,
+        source: str = "camera",
+        metadata_label: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate, rate-limit, and forward an opt-in Android camera JPEG frame to Gemini Live."""
+        if self._closing:
+            return {"ok": False, "reason": "Hub shutting down"}
+        if source == "camera" and self._vision_mode != "camera":
+            return {"ok": False, "reason": "Phone camera live sharing is not enabled"}
+
+        now = self._now_monotonic()
+        if (
+            self._vision_started_mono > 0.0
+            and (now - self._vision_started_mono) >= self._settings.vision_auto_stop_seconds
+        ):
+            await self.set_vision_mode("off", source="auto_timeout")
+            return {"ok": False, "reason": "Live vision session reached max continuous duration"}
+
+        can_stream, pause_reason = self._can_stream_vision_now()
+        if not can_stream:
+            changed = (
+                (not self._vision_paused_by_state)
+                or (self._vision_pause_reason != pause_reason)
+            )
+            self._vision_paused_by_state = True
+            self._vision_pause_reason = pause_reason
+            if changed:
+                self.emit_state_snapshot()
+            return {"ok": False, "reason": pause_reason or "Vision paused"}
+
+        min_interval_s = max(0.45, (1.0 / float(self._settings.vision_stream_fps)) * 0.85)
+        if (
+            self._vision_last_frame_mono > 0.0
+            and (now - self._vision_last_frame_mono) < min_interval_s
+        ):
+            return {"ok": False, "throttled": True, "reason": "Rate-limited to <= 1 FPS"}
+
+        try:
+            validated = await asyncio.to_thread(
+                validate_jpeg_payload,
+                jpeg_bytes,
+                max_payload_bytes=self._settings.vision_max_payload_bytes,
+                verify_decode=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": str(exc)}
+
+        stream_fn = getattr(self._live_client, "stream_vision_jpeg", None)
+        if not callable(stream_fn):
+            return {"ok": False, "reason": "Live client does not support vision streaming"}
+
+        try:
+            streamed = await stream_fn(validated)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+        if streamed is False:
+            return {"ok": False, "reason": "Live session rejected frame"}
+
+        was_state_paused = self._vision_paused_by_state
+        self._vision_paused_by_state = False
+        self._vision_pause_reason = None
+        self._vision_privacy_paused = False
+        self._vision_blocked_reason = None
+        self._vision_frames_sent += 1
+        self._vision_last_frame_mono = now
+        self._vision_source_label = (metadata_label or "Phone Camera").strip() or "Phone Camera"
+        _, ts_utc = self._next_event_stamp()
+        self._vision_last_frame_utc = ts_utc
+        if was_state_paused or self._vision_frames_sent == 1 or (self._vision_frames_sent % 5 == 0):
+            self.emit_state_snapshot()
+        return {"ok": True, "framesSent": self._vision_frames_sent}
 
     def push_playback_reference(self, ref_pcm_24khz: bytes) -> None:
         """Record actual 24 kHz output PCM chunks emitted by speaker for real AEC."""
@@ -1993,7 +2342,13 @@ class OmniOrchestrator:
         self._pending_headphone_switch = None
         with contextlib.suppress(Exception):
             await self._flush_pending_live_assistant_turn()
-        for attr in ("_triage_task", "_offline_turn_task", "_recovery_task", "_receive_task"):
+        for attr in (
+            "_triage_task",
+            "_offline_turn_task",
+            "_recovery_task",
+            "_receive_task",
+            "_vision_loop_task",
+        ):
             task = getattr(self, attr, None)
             if task is not None:
                 task.cancel()
@@ -2463,7 +2818,9 @@ class OmniOrchestrator:
                         else:
                             return False
                     else:
-                        return False
+                        vision_cmd = parse_vision_voice_command(transcript)
+                        if vision_cmd is None:
+                            return False
                 else:
                     return False
         if hp_action is not None:
@@ -2477,6 +2834,27 @@ class OmniOrchestrator:
             if hp_timed_out:
                 return False
             return bool(hp_res.get("ok"))
+
+        if self._pending_challenge is None and origin in _TRUSTED_MIC_ORIGINS:
+            vision_cmd = parse_vision_voice_command(transcript)
+            if vision_cmd is not None:
+                await self.set_vision_mode(vision_cmd, source="voice")
+                notice = (
+                    "Screen share chalu kar diya hai. Privacy protected hai, "
+                    "ab puchho kya dekhna hai."
+                    if vision_cmd == "screen"
+                    else (
+                        "Phone camera live share request bhej di hai. "
+                        "Phone me Share Camera on rakho."
+                        if vision_cmd == "camera"
+                        else "Live vision sharing band kar diya hai."
+                    )
+                )
+                await self._speak_routing_notice(
+                    live_prompt=f"System notice (confirm concisely in user language): {notice}",
+                    display_text=notice,
+                )
+                return True
 
         async with self._challenge_lock:
             pending = self._pending_challenge

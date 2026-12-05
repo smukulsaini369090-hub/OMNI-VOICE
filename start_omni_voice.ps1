@@ -10,7 +10,8 @@ param(
     [switch]$Tray,
     [switch]$Background,
     [switch]$Watchdog,
-    [switch]$NoWatchdog
+    [switch]$NoWatchdog,
+    [switch]$NoHud
 )
 
 Set-StrictMode -Version Latest
@@ -271,6 +272,7 @@ if ($Tray) {
         "--port", "$Port"
     )
     if ($NoAudio) { $trayArgs += "--no-audio" }
+    if ($NoHud) { $trayArgs += "--no-hud" }
     if ($useTls) { $trayArgs += "--enable-tls" }
     if ($NoWatchdog) {
         $trayArgs += "--no-watchdog"

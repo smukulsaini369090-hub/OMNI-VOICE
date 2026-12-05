@@ -694,7 +694,7 @@ async def test_orchestrator_vision_streaming_hinglish_enter_send_and_ui(
         assert client.get("/health").json()["toolCount"] == 21
         html = client.get("/", headers={"Accept": "text/html"}).text
         assert 'id="sb-tools">21<' in html
-        assert "Find &amp; Click Word" in html
+        assert "Find &amp; Select Text" in html
         assert "Search Screen" in html
 
 

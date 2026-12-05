@@ -452,6 +452,39 @@ def test_console_ui_has_settings_panel_and_zero_innerhtml() -> None:
     assert "temperature_unit=fahrenheit" in url
 
 
+def test_console_ui_ux_writing_standards() -> None:
+    """Operator Console copy avoids jargon, device-specific 'Click', and vague buttons."""
+    rendered = render_operator_console_html("2.5.0")
+    lower = rendered.lower()
+    # No device-specific pointer instructions in UI copy or JS feedback
+    assert "click pair android" not in lower
+    assert "click save weather" not in lower
+    assert "then click refresh" not in lower
+    # No leaked internal CLI flags or backend-jargon status strings in UI copy
+    assert "-bindhost" not in lower
+    assert "-enabletls" not in lower
+    assert "sqlite hot-reload" not in lower
+    assert "portaudio unconfigured" not in lower
+    assert "wasapi loop live" not in lower
+    assert "0 bidi models" not in lower
+    assert "updated feed state cleanly" not in lower
+    assert "saved default audio devices cleanly" not in lower
+    # Active imperative buttons and plain-language headings preserved
+    assert "Live Voice Console" in rendered
+    assert "Changes Apply Live" in rendered
+    assert "Approve Action" in rendered
+    assert "Cancel Action" in rendered
+    assert "Pair Android Phone" in rendered
+    assert "Delete Item" in rendered
+    assert "Delete Feed" in rendered
+    assert "Delete Rule" in rendered
+    assert "Delete Key" in rendered
+    assert "Select City" in rendered
+    assert "Wake Standby" in rendered
+    assert "Offline Mode" in rendered
+    assert "Cloud Ready" in rendered
+
+
 async def test_spoke_security_sync_reloads_allowlist_and_privacy_from_sqlite(
     tmp_path: Path,
 ) -> None:

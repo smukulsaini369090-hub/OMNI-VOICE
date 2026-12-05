@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -77,6 +78,7 @@ class VoiceForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
         registerNetworkChangeCallback()
         wakeWordBridge = WakeWordBridge()
@@ -336,15 +338,58 @@ class VoiceForegroundService : Service() {
         runCatching {
             val obj = Json.parseToJsonElement(rawMsg).jsonObject
             val msgType = obj["type"]?.jsonPrimitive?.content.orEmpty()
-            if (msgType == "transcript" || msgType == "user_transcript") {
-                val transcript = obj["text"]?.jsonPrimitive?.content.orEmpty()
-                if (wakeWordBridge.evaluateTranscriptControlPhrase(transcript) == WakeTransition.ENTER_IDLE_SLEEP) {
-                    directTalkEnabled.set(false)
-                    audioStreamEngine.flushBargeIn()
-                    audioWsClient?.sendBargeIn()
+            when (msgType) {
+                "transcript", "user_transcript" -> {
+                    val transcript = obj["text"]?.jsonPrimitive?.content.orEmpty()
+                    if (wakeWordBridge.evaluateTranscriptControlPhrase(transcript) == WakeTransition.ENTER_IDLE_SLEEP) {
+                        directTalkEnabled.set(false)
+                        audioStreamEngine.flushBargeIn()
+                        audioWsClient?.sendBargeIn()
+                    }
+                }
+                "vision_control" -> {
+                    val mode = obj["mode"]?.jsonPrimitive?.content.orEmpty().lowercase()
+                    visionModeState.value = if (mode == "camera") "camera" else "off"
+                    if (mode != "camera") {
+                        visionFramesSentState.value = 0
+                    }
+                }
+                "vision_control_ack" -> {
+                    val mode = obj["visionMode"]?.jsonPrimitive?.content.orEmpty().lowercase()
+                    if (mode == "camera" || mode == "off" || mode == "screen") {
+                        visionModeState.value = mode
+                        if (mode != "camera") {
+                            visionFramesSentState.value = 0
+                        }
+                    }
+                }
+                "video_frame_ack" -> {
+                    val sentCount = obj["framesSent"]?.jsonPrimitive?.intOrNull
+                    if (sentCount != null) {
+                        visionFramesSentState.value = sentCount
+                    }
                 }
             }
         }
+    }
+
+    fun setCameraVisionEnabled(enabled: Boolean): Boolean {
+        val targetMode = if (enabled) "camera" else "off"
+        visionModeState.value = targetMode
+        if (!enabled) {
+            visionFramesSentState.value = 0
+        }
+        return audioWsClient?.sendVisionControl(targetMode) == true
+    }
+
+    fun sendCameraVisionFrame(jpegBytes: ByteArray, facing: String = "back"): Boolean {
+        val ws = audioWsClient ?: return false
+        if (!ws.isConnected()) return false
+        val sent = ws.sendVisionFrame(jpegBytes, facing)
+        if (sent) {
+            visionFramesSentState.value = visionFramesSentState.value + 1
+        }
+        return sent
     }
 
     private data class StoredHubConfig(
@@ -382,9 +427,14 @@ class VoiceForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         running.set(false)
         directTalkEnabled.set(false)
         serviceRunningState.value = false
+        visionModeState.value = "off"
+        visionFramesSentState.value = 0
         wsStatusState.value = WsConnectionState.DISCONNECTED
         networkCallback?.let { cb ->
             networkCallback = null
@@ -396,6 +446,7 @@ class VoiceForegroundService : Service() {
         uplinkLoopJob?.cancel()
         uplinkLoopJob = null
         serviceScope.cancel()
+        runCatching { audioWsClient?.sendVisionControl("off") }
         audioWsClient?.close()
         audioWsClient = null
         audioStreamEngine.release()
@@ -497,10 +548,27 @@ class VoiceForegroundService : Service() {
         private val serviceRunningState = MutableStateFlow(false)
         private val wsStatusState = MutableStateFlow(WsConnectionState.DISCONNECTED)
         private val discoveredUrlState = MutableStateFlow<String?>(null)
+        private val visionModeState = MutableStateFlow("off")
+        private val visionFramesSentState = MutableStateFlow(0)
+
+        @Volatile
+        private var activeInstance: VoiceForegroundService? = null
 
         val isServiceRunning: StateFlow<Boolean> = serviceRunningState.asStateFlow()
         val wsConnectionStatus: StateFlow<WsConnectionState> = wsStatusState.asStateFlow()
         val discoveredHubUrl: StateFlow<String?> = discoveredUrlState.asStateFlow()
+        val liveVisionMode: StateFlow<String> = visionModeState.asStateFlow()
+        val liveVisionFramesSent: StateFlow<Int> = visionFramesSentState.asStateFlow()
+
+        fun requestCameraVisionMode(enabled: Boolean): Boolean {
+            val svc = activeInstance ?: return false
+            return svc.setCameraVisionEnabled(enabled)
+        }
+
+        fun sendLiveCameraFrame(jpegBytes: ByteArray, facing: String = "back"): Boolean {
+            val svc = activeInstance ?: return false
+            return svc.sendCameraVisionFrame(jpegBytes, facing)
+        }
 
         fun shouldStreamUplinkFrame(
             wakeActive: Boolean,

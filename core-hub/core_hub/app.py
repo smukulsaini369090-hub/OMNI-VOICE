@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import os
@@ -42,6 +44,7 @@ from workers.news_briefing import (
 from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.desktop_health import probe_interactive_desktop
+from core_hub.hud import render_floating_hud_html
 from core_hub.key_manager import normalize_and_repair_key
 from core_hub.mcp_router import build_host_stdio_spoke_client
 from core_hub.mdns_advertiser import MdnsHubAdvertiser, reload_active_ssl_context
@@ -485,6 +488,32 @@ def create_app(
         )
         return origin_port == target_port
 
+    def _hotkey_status_snapshot() -> dict[str, Any]:
+        hk_inst = hotkey_holder[0]
+        if hk_inst is None:
+            return {
+                "enabled": bool(cfg.enable_hotkeys),
+                "requested": 0,
+                "registered": 0,
+                "partial": False,
+                "registeredActions": [],
+                "collisions": [],
+            }
+        get_diag = getattr(hk_inst, "get_hotkey_diagnostics", None)
+        if callable(get_diag):
+            raw_diag = get_diag()
+            if isinstance(raw_diag, dict):
+                return raw_diag
+        active_flag = bool(getattr(hk_inst, "active", False))
+        return {
+            "enabled": active_flag,
+            "requested": len(HOTKEY_ACTION_DEFAULTS),
+            "registered": len(HOTKEY_ACTION_DEFAULTS) if active_flag else 0,
+            "partial": False,
+            "registeredActions": [],
+            "collisions": [],
+        }
+
     def _build_enriched_ui_snapshot() -> dict[str, Any]:
         snap = active_orchestrator.build_ui_snapshot()
         probe = cached_audio_probe[0]
@@ -519,6 +548,7 @@ def create_app(
         snap["androidAudioClients"] = len(active_android_audio_ids)
         snap["activeAudioRoute"] = _active_audio_route_label()
         snap["mdns"] = _mdns_snapshot()
+        snap["hotkeyStatus"] = _hotkey_status_snapshot()
         snap["version"] = get_app_version()
         return snap
 
@@ -827,6 +857,7 @@ def create_app(
             "status": "running",
             "endpoints": {
                 "health": "/health",
+                "hud": "/hud",
                 "mcp": "/mcp",
                 "audio_ws": "/ws/audio",
                 "ui_ws": "/ws/ui",
@@ -834,6 +865,11 @@ def create_app(
             },
             "docs": "/docs",
         }
+
+    @app.get("/hud", response_class=HTMLResponse)
+    async def floating_hud() -> HTMLResponse:
+        """Serve the compact Spatial Dark Glassmorphism Dynamic-Island HUD."""
+        return HTMLResponse(content=render_floating_hud_html(), status_code=200)
 
     @app.get("/favicon.ico")
     async def favicon() -> Response:
@@ -900,10 +936,12 @@ def create_app(
             "muted": active_orchestrator.muted,
             "paused": active_orchestrator.paused,
             "liveConnected": active_orchestrator.live_client.connected,
+            **active_orchestrator.vision_status_dict(),
             "pairingActive": pairing_manager.is_active(),
             "pairingRemainingS": pairing_manager.remaining_seconds(),
             "tlsEnabled": _is_tls_ready(),
             "mdns": _mdns_snapshot(),
+            "hotkeyStatus": _hotkey_status_snapshot(),
             "audio": {
                 "audioAvailable": audio_probe.audio_available,
                 "inputCount": len(audio_probe.input_devices),
@@ -1055,6 +1093,7 @@ def create_app(
                 "verboseAudioReadback": snap.accessibility.verbose_audio_readback,
                 "hotkeys": dict(snap.accessibility.hotkeys),
             },
+            "hotkeyStatus": _hotkey_status_snapshot(),
             "audioDefaults": {
                 "inputDevice": snap.audio_defaults.input_device,
                 "outputDevice": snap.audio_defaults.output_device,
@@ -1166,6 +1205,7 @@ def create_app(
                 "verboseAudioReadback": snap.accessibility.verbose_audio_readback,
                 "hotkeys": dict(snap.accessibility.hotkeys),
             },
+            "hotkeyStatus": _hotkey_status_snapshot(),
         }
 
     def _emit_settings_updated_event(updated_utc: str) -> None:
@@ -1247,6 +1287,13 @@ def create_app(
             await active_orchestrator.set_local_only(bool(body.value))
         elif act == "barge_in":
             await active_orchestrator.trigger_manual_barge_in()
+        elif act == "set_vision_mode":
+            try:
+                await active_orchestrator.set_vision_mode(str(body.value or "off"), source="admin")
+            except ValueError as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        elif act == "toggle_screen_share":
+            await active_orchestrator.toggle_screen_share(source="admin")
         elif act == "enable_pairing":
             ttl = int(body.value) if isinstance(body.value, (int, float)) else 300
             pairing_manager.enable(ttl_seconds=ttl)
@@ -1270,6 +1317,7 @@ def create_app(
                 "audioProfile": active_orchestrator.audio_profile.value,
                 "listeningMode": active_orchestrator.listening_mode.value,
                 "circuitState": active_orchestrator.circuit_breaker.state.value,
+                **active_orchestrator.vision_status_dict(),
                 **pairing_manager.status(),
             },
         )
@@ -2240,14 +2288,32 @@ def create_app(
         await _acquire_android_audio_route(conn_id)
         audio_remainder = b""
         output_ready_event = asyncio.Event()
+        vision_control_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
+
+        def _enqueue_vision_cmd(cmd_text: str) -> None:
+            if vision_control_queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    vision_control_queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                vision_control_queue.put_nowait(cmd_text)
+            output_ready_event.set()
+
         register_waiter = getattr(active_orchestrator, "register_output_audio_waiter", None)
         unregister_waiter = getattr(active_orchestrator, "unregister_output_audio_waiter", None)
+        register_vision_dl = getattr(active_orchestrator, "register_vision_downlink", None)
+        unregister_vision_dl = getattr(active_orchestrator, "unregister_vision_downlink", None)
         has_output_waiter = False
         if callable(register_waiter):
             register_waiter(output_ready_event)
             has_output_waiter = True
+        if callable(register_vision_dl):
+            register_vision_dl(_enqueue_vision_cmd)
 
         async def _flush_ws_downlink(max_chunks: int | None = None) -> None:
+            while not vision_control_queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    ctrl_text = vision_control_queue.get_nowait()
+                    await websocket.send_text(ctrl_text)
             if latest_android_audio_id[0] not in {None, conn_id}:
                 return
             eng_cur = desktop_audio_holder[0]
@@ -2346,6 +2412,76 @@ def create_app(
                                     await websocket.send_text(
                                         json.dumps({"type": "pong", "ts": time.time()})
                                     )
+                                elif ev_type == "vision_control":
+                                    req_mode = str(event.get("mode") or "off").strip().lower()
+                                    if req_mode not in {"camera", "off"}:
+                                        err_ack = {
+                                            "type": "vision_control_ack",
+                                            "ok": False,
+                                            "reason": (
+                                                "Android /ws/audio only toggles "
+                                                "camera or off"
+                                            ),
+                                        }
+                                        await websocket.send_text(json.dumps(err_ack))
+                                    else:
+                                        status = await active_orchestrator.set_vision_mode(
+                                            req_mode,
+                                            source="android_ws",
+                                        )
+                                        await websocket.send_text(
+                                            json.dumps(
+                                                {
+                                                    "type": "vision_control_ack",
+                                                    "ok": True,
+                                                    **status,
+                                                }
+                                            )
+                                        )
+                                elif ev_type == "video_frame":
+                                    raw_b64 = event.get("dataBase64")
+                                    max_b64_len = (
+                                        (cfg.vision_max_payload_bytes * 4) // 3 + 16
+                                    )
+                                    facing = str(event.get("facing") or "back").strip()[:16]
+                                    label = f"Phone Camera ({facing})"
+                                    if not isinstance(raw_b64, str) or not raw_b64.strip():
+                                        frame_res: dict[str, Any] = {
+                                            "ok": False,
+                                            "reason": "Missing dataBase64 JPEG payload",
+                                        }
+                                    elif len(raw_b64) > max_b64_len:
+                                        frame_res = {
+                                            "ok": False,
+                                            "reason": "Encoded JPEG frame exceeds size ceiling",
+                                        }
+                                    else:
+                                        try:
+                                            jpeg_bytes = base64.b64decode(
+                                                raw_b64.strip(), validate=True
+                                            )
+                                            ingest = active_orchestrator.ingest_live_video_frame
+                                            frame_res = await ingest(
+                                                jpeg_bytes,
+                                                source="camera",
+                                                metadata_label=label,
+                                            )
+                                        except (binascii.Error, ValueError) as exc:
+                                            err_name = type(exc).__name__
+                                            frame_res = {
+                                                "ok": False,
+                                                "reason": (
+                                                    f"Invalid base64 image frame: {err_name}"
+                                                ),
+                                            }
+                                    if (
+                                        not frame_res.get("ok")
+                                        or frame_res.get("framesSent") == 1
+                                        or int(frame_res.get("framesSent") or 0) % 5 == 0
+                                    ):
+                                        await websocket.send_text(
+                                            json.dumps({"type": "video_frame_ack", **frame_res})
+                                        )
                     recv_task = asyncio.create_task(websocket.receive())
 
                 if wake_task is not None and wake_task in done:
@@ -2360,12 +2496,20 @@ def create_app(
         finally:
             if has_output_waiter and callable(unregister_waiter):
                 unregister_waiter(output_ready_event)
+            if callable(unregister_vision_dl):
+                unregister_vision_dl(_enqueue_vision_cmd)
             for pending_task in (recv_task, wake_task):
                 if pending_task is not None and not pending_task.done():
                     pending_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await pending_task
             await _release_android_audio_route(conn_id)
+            if (
+                not active_android_audio_ids
+                and getattr(active_orchestrator, "vision_mode", "off") == "camera"
+            ):
+                with contextlib.suppress(Exception):
+                    await active_orchestrator.set_vision_mode("off", source="android_disconnect")
 
     @app.websocket("/ws/ui")
     async def ws_ui(websocket: WebSocket) -> None:
@@ -2461,6 +2605,18 @@ def create_app(
                         )
                 elif ev_type == "set_local_only":
                     await active_orchestrator.set_local_only(bool(event.get("localOnly", False)))
+                elif ev_type == "set_vision_mode":
+                    try:
+                        await active_orchestrator.set_vision_mode(
+                            str(event.get("mode") or "off"),
+                            source="ws_ui",
+                        )
+                    except ValueError as exc:
+                        await websocket.send_text(
+                            json.dumps({"type": "error", "message": str(exc)})
+                        )
+                elif ev_type == "toggle_screen_share":
+                    await active_orchestrator.toggle_screen_share(source="ws_ui")
                 elif ev_type == "set_devices":
                     in_dev = str(event.get("inputDevice") or "").strip() or None
                     out_dev = str(event.get("outputDevice") or "").strip() or None
