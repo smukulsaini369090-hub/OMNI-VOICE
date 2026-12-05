@@ -5,7 +5,7 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.6.0] - 2026-12-06
+## [2.6.1] - 2026-12-06
 
 ### Added
 - **Always-On-Top Floating Voice HUD & `/hud` Route (`core_hub/hud.py`, `scripts/floating_hud.py`, `scripts/tray_app.py`):**
@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Continuous Live Screen & Phone Camera Vision Streaming (`core_hub/vision_stream.py`, `orchestrator.py`, `LiveVisionCameraStreamer.kt`):**
   - Added opt-in ~1 FPS JPEG streaming over `/ws/audio` & desktop capture while preserving fail-closed `PrivacyFilter` checks before pixels leave the device.
 - **Operator Console UX, Hotkey Collision Diagnostics & Windows Tray Auto-Updater (`console.py`, `audio_pipeline/hotkeys.py`, `tray_app.py`):**
-  - Clarified Operator Console copy and accessibility state labels, surfaced exact conflicting default hotkey diagnostics with 1-click fallback binding replacement, added `"Check for Hub Updates"` in the Windows tray using verified GitHub release metadata + `SHA256SUMS.txt`, and synced workspace version to `2.6.0`.
+  - Clarified Operator Console copy and accessibility state labels, surfaced exact conflicting default hotkey diagnostics with 1-click fallback binding replacement, added `"Check for Hub Updates"` in the Windows tray using verified GitHub release metadata + `SHA256SUMS.txt`, and synced Python & Android defaults (`2.6.1`).
 
 ### Security
 - **Strict SHA-256 CSP, HTTP Hardening Headers & Non-Loopback Lockdown (`core_hub/rate_limit.py`, `core_hub/app.py`, `core_hub/config.py`, `scripts/floating_hud.py`):**
@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Notification Fallback Log Spam (`mcp-adapters/windows/omni_mcp_windows/notifications.py`):**
   - Deduplicated repeated `winrt_notification_fallback_to_uia` info logs and `uia_notification_observer_degraded` warning logs so fallback status logs once per state/reason transition instead of every 3-second poll.
+
+## [2.6.0] - 2026-12-04
+
+### Added
+- **Zero-CLI Android Discovery, Live TLS SAN Reload & Signed OTA Updates:**
+  - Added offline CameraX QR pairing (`QrScannerActivity.kt`), `_omnivoice._tcp` mDNS LAN discovery (`LanHubDiscoveryManager.kt`, `mdns_advertiser.py`), automatic CA/SAN TLS cert renewal, SHA-256 & cert-pinned GitHub APK OTA updater (`AppUpdateManager.kt`), and R8 shrinking + release signing (`build.gradle.kts`).
 
 ## [2.5.0] - 2026-12-03
 

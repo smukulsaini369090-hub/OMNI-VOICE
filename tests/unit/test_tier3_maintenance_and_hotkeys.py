@@ -37,21 +37,21 @@ def _load_tray_module() -> Any:
 
 
 def test_python_and_android_versions_synced_260() -> None:
-    """pyproject.toml, tray resolver, Hub resolver, and Android default align at 2.6.0."""
+    """pyproject.toml, tray resolver, Hub resolver, and Android default align at 2.6.1."""
     tray = _load_tray_module()
     pyproject_ver = str(
         tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
             "version"
         ]
     )
-    assert pyproject_ver == "2.6.0"
-    assert get_app_version() == "2.6.0"
-    assert tray.resolve_local_tray_version(REPO_ROOT / "pyproject.toml") == "2.6.0"
+    assert pyproject_ver == "2.6.1"
+    assert get_app_version() == "2.6.1"
+    assert tray.resolve_local_tray_version(REPO_ROOT / "pyproject.toml") == "2.6.1"
 
     gradle_txt = (
         REPO_ROOT / "mcp-adapters" / "android" / "app" / "build.gradle.kts"
     ).read_text(encoding="utf-8")
-    assert '?: "2.6.0"' in gradle_txt
+    assert '?: "2.6.1"' in gradle_txt
 
 
 def test_pick_suggested_hotkey_fallback_avoids_used_and_blocked() -> None:
