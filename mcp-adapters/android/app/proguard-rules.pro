@@ -22,3 +22,9 @@
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn androidx.camera.**
 -dontwarn com.google.mlkit.**
+-dontwarn org.tensorflow.lite.**
+-dontwarn com.google.ai.edge.litert.**
+
+# Keep LiteRT / TFLite JNI interpreter & delegates under R8
+-keep class org.tensorflow.lite.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }

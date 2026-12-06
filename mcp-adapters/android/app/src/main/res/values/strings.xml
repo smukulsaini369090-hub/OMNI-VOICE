@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="accessibility_service_description">OMNI-VOICE hands-free UI inspection and click control with password masking and privacy redaction.</string>
+    <string name="quick_tile_label">OMNI Voice</string>
+    <string name="widget_description">Quick hands-free Start/Stop, Direct Talk, and Mute controls for OMNI-VOICE Android Spoke.</string>
 </resources>

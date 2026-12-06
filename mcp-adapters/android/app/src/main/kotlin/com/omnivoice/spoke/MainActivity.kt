@@ -1,12 +1,18 @@
 package com.omnivoice.spoke
 
 import android.Manifest
+import android.app.PendingIntent
+import android.app.StatusBarManager
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -43,9 +49,11 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -89,6 +97,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraPreviewView: PreviewView
     private lateinit var cameraVisionButton: MaterialButton
     private lateinit var switchCameraButton: MaterialButton
+    private lateinit var wakeModelChip: Chip
+    private lateinit var wakeStateChip: Chip
+    private lateinit var wakeStatusText: TextView
+    private lateinit var directTalkSwitch: MaterialSwitch
+    private lateinit var resetWakeModelButton: MaterialButton
+    private var suppressDirectTalkCallback: Boolean = false
 
     @Volatile
     private var cameraVisionStreamer: LiveVisionCameraStreamer? = null
@@ -144,6 +158,32 @@ class MainActivity : AppCompatActivity() {
             "Notification permission denied; foreground status may be hidden."
         }
         refreshReadinessChips()
+    }
+
+    private val wakeModelPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        wakeStatusText.text = "Validating .tflite wake-word tensor contract..."
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = TfliteOpenWakeWordBackend.importAndValidateCustomModel(
+                applicationContext,
+                uri,
+            )
+            withContext(Dispatchers.Main) {
+                result.onSuccess { desc ->
+                    prefs.edit()
+                        .putString(TfliteOpenWakeWordBackend.CUSTOM_NAME_PREF_KEY, desc.displayName)
+                        .apply()
+                    VoiceForegroundService.reloadWakeModelFromControl(applicationContext)
+                    wakeStatusText.text =
+                        "Custom TFLite model active: ${desc.displayName} (Phrase: ${desc.wakePhraseLabel})."
+                    refreshWakeCardControls()
+                }.onFailure { err ->
+                    wakeStatusText.text = "Invalid .tflite wake model: ${err.message}"
+                }
+            }
+        }
     }
 
     private val qrScanLauncher = registerForActivityResult(
@@ -243,6 +283,81 @@ class MainActivity : AppCompatActivity() {
         }
         statusCard.content.addView(healthStatusText, fullWidthParams(top = 10))
         container.addView(statusCard.card, fullWidthParams(top = 10))
+
+        // On-Device Neural TFLite Wake-Word, Quick Tile & Home Widget Card
+        val wakeCard = createSectionCard(
+            title = "Neural Wake-Word & Quick Controls",
+            subtitle = "On-device LiteRT TFLite pipeline · Zero idle audio upload",
+        )
+        val wakeChipsRow = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(6)
+        }
+        wakeModelChip = createStatusPillChip("TFLite: Hey Jarvis", "accent")
+        wakeStateChip = createStatusPillChip("Standby", "neutral")
+        wakeChipsRow.addView(wakeModelChip)
+        wakeChipsRow.addView(wakeStateChip)
+        wakeCard.content.addView(wakeChipsRow, fullWidthParams(top = 8))
+
+        wakeStatusText = TextView(this).apply {
+            text = "3-stage TFLite spotting active (melspectrogram + speech embedding + classifier). Built-in wake phrase: Hey Jarvis; import hey_omni.tflite below or toggle Direct Talk."
+            textSize = 13f
+            setTextColor(colorOf(R.color.omni_text_secondary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        wakeCard.content.addView(wakeStatusText, fullWidthParams(top = 8))
+
+        val initialDirectTalk = prefs.getBoolean(VoiceForegroundService.KEY_DIRECT_TALK_DEFAULT, false)
+        directTalkSwitch = MaterialSwitch(this).apply {
+            text = "Direct Talk Mode (Skip Wake Word)"
+            isChecked = initialDirectTalk
+            minHeight = dp(48)
+            setTextColor(colorOf(R.color.omni_text_primary))
+            setOnCheckedChangeListener { _, checked ->
+                if (suppressDirectTalkCallback) return@setOnCheckedChangeListener
+                VoiceForegroundService.setDirectTalkFromControl(applicationContext, checked)
+                refreshWakeCardControls()
+            }
+        }
+        wakeCard.content.addView(directTalkSwitch, fullWidthParams(top = 10))
+
+        val importWakeBtn = MaterialButton(this).apply {
+            text = "Import Custom .tflite Wake Model"
+            setOnClickListener {
+                wakeModelPickerLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+            }
+        }
+        styleSecondaryButton(importWakeBtn)
+        wakeCard.content.addView(importWakeBtn, fullWidthParams(top = 8))
+
+        resetWakeModelButton = MaterialButton(this).apply {
+            text = "Reset to Built-in Hey Jarvis Model"
+            visibility = View.GONE
+            setOnClickListener {
+                TfliteOpenWakeWordBackend.clearCustomModel(applicationContext)
+                prefs.edit().remove(TfliteOpenWakeWordBackend.CUSTOM_NAME_PREF_KEY).apply()
+                VoiceForegroundService.reloadWakeModelFromControl(applicationContext)
+                wakeStatusText.text = "Restored built-in Hey Jarvis TFLite keyword model."
+                refreshWakeCardControls()
+            }
+        }
+        styleSecondaryButton(resetWakeModelButton)
+        wakeCard.content.addView(resetWakeModelButton, fullWidthParams(top = 8))
+
+        val addQuickTileBtn = MaterialButton(this).apply {
+            text = "Add Notification Panel Quick Tile"
+            setOnClickListener { requestAddQuickSettingsTile() }
+        }
+        styleSecondaryButton(addQuickTileBtn)
+        wakeCard.content.addView(addQuickTileBtn, fullWidthParams(top = 8))
+
+        val pinWidgetBtn = MaterialButton(this).apply {
+            text = "Pin Home Screen Widget"
+            setOnClickListener { requestPinHomeWidget() }
+        }
+        styleSecondaryButton(pinWidgetBtn)
+        wakeCard.content.addView(pinWidgetBtn, fullWidthParams(top = 8))
+        container.addView(wakeCard.card, fullWidthParams(top = 14))
 
         // Opt-In Live Camera Vision ("Dekh ke bata") Card
         val visionCard = createSectionCard(
@@ -585,8 +700,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootScroll)
 
         applyStaggeredEntrance(
-            listOf(statusCard.card, visionCard.card, pairingCard.card, configCard.card, permCard.card, updatesCard.card),
+            listOf(statusCard.card, wakeCard.card, visionCard.card, pairingCard.card, configCard.card, permCard.card, updatesCard.card),
         )
+        VoiceForegroundService.refreshInitialWakeDescriptor(applicationContext)
+        refreshWakeCardControls()
         refreshPermissionLabels(hasMicPermission())
         refreshReadinessChips()
         observeServiceState()
@@ -721,19 +838,115 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             combine(
-                VoiceForegroundService.liveVisionMode,
-                VoiceForegroundService.liveVisionFramesSent,
-            ) { mode, framesSent ->
-                mode to framesSent
-            }.collect { (mode, framesSent) ->
-                if (mode == "off" && cameraVisionActive) {
-                    stopCameraVision(notifyHub = false)
-                } else if (cameraVisionActive && mode == "camera") {
-                    val facing = cameraVisionStreamer?.currentFacing() ?: "back"
-                    visionStatusText.text =
-                        "Streaming ~1 FPS JPEG to Gemini Live ($framesSent frames sent · Lens: $facing)."
-                }
+                VoiceForegroundService.wakeWordStatus,
+                VoiceForegroundService.isMicMuted,
+                VoiceForegroundService.isDirectTalkActive,
+                VoiceForegroundService.isServiceRunning,
+            ) { wakeUi, muted, directTalk, running ->
+                listOf(wakeUi, muted, directTalk, running)
+            }.collect { parts ->
+                val wakeUi = parts[0] as WakeWordUiState
+                val muted = parts[1] as Boolean
+                val directTalk = parts[2] as Boolean
+                val running = parts[3] as Boolean
+                renderWakeStatus(wakeUi, muted, directTalk, running)
             }
+        }
+    }
+
+    private fun refreshWakeCardControls() {
+        val customName = prefs.getString(TfliteOpenWakeWordBackend.CUSTOM_NAME_PREF_KEY, null)
+        val desc = TfliteOpenWakeWordBackend.resolveActiveDescriptor(applicationContext, customName)
+        resetWakeModelButton.visibility = if (desc.isCustom) View.VISIBLE else View.GONE
+        applyStatusChipStyle(
+            wakeModelChip,
+            if (desc.isCustom) "Custom: ${desc.wakePhraseLabel}" else "TFLite: ${desc.wakePhraseLabel}",
+            "accent",
+        )
+    }
+
+    private fun renderWakeStatus(
+        wakeUi: WakeWordUiState,
+        muted: Boolean,
+        directTalk: Boolean,
+        running: Boolean,
+    ) {
+        suppressDirectTalkCallback = true
+        directTalkSwitch.isChecked = directTalk
+        suppressDirectTalkCallback = false
+        resetWakeModelButton.visibility = if (wakeUi.isCustomModel) View.VISIBLE else View.GONE
+
+        applyStatusChipStyle(
+            wakeModelChip,
+            wakeUi.backendLabel,
+            if (wakeUi.usingTflite || !running) "accent" else "warn",
+        )
+
+        val (label, level) = when {
+            !running -> "Standby" to "neutral"
+            muted -> "Muted" to "warn"
+            directTalk -> "Direct Talk" to "ok"
+            wakeUi.wakeTriggeredActive -> "Wake Active" to "ok"
+            else -> "Waiting (${wakeUi.wakePhraseLabel})" to "neutral"
+        }
+        applyStatusChipStyle(wakeStateChip, label, level)
+
+        if (!wakeUi.initDiagnostic.isNullOrBlank()) {
+            wakeStatusText.text = wakeUi.initDiagnostic
+        } else if (running) {
+            val pct = (wakeUi.lastScore * 100f).toInt().coerceIn(0, 100)
+            wakeStatusText.text =
+                "${wakeUi.backendLabel} · Confidence: ${pct}% · Triggers: ${wakeUi.wakeCount}. Say '${wakeUi.wakePhraseLabel}' or enable Direct Talk."
+        }
+    }
+
+    private fun requestAddQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val sbm = getSystemService(StatusBarManager::class.java)
+            if (sbm != null) {
+                sbm.requestAddTileService(
+                    ComponentName(this, OmniQuickTileService::class.java),
+                    getString(R.string.quick_tile_label),
+                    Icon.createWithResource(this, R.drawable.ic_stat_omni_voice),
+                    ContextCompat.getMainExecutor(this),
+                ) { resultCode ->
+                    wakeStatusText.text = when (resultCode) {
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                            "OMNI Voice Quick Tile added to your Notification Panel."
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                            "OMNI Voice Quick Tile is already in your Quick Settings."
+                        else ->
+                            "Quick Tile add canceled; you can still drag 'OMNI Voice' from Quick Settings Edit."
+                    }
+                }
+                return
+            }
+        }
+        wakeStatusText.text =
+            "Swipe down twice -> Edit Quick Settings -> drag 'OMNI Voice' into active tiles."
+    }
+
+    private fun requestPinHomeWidget() {
+        val manager = AppWidgetManager.getInstance(this)
+        val provider = ComponentName(this, OmniVoiceWidgetProvider::class.java)
+        if (!manager.isRequestPinAppWidgetSupported) {
+            wakeStatusText.text =
+                "Launcher does not support auto-pinning; long-press Home Screen -> Widgets -> OMNI-VOICE."
+            return
+        }
+        val callbackIntent = PendingIntent.getBroadcast(
+            this,
+            501,
+            Intent(this, OmniVoiceWidgetProvider::class.java).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val requested = manager.requestPinAppWidget(provider, null, callbackIntent)
+        wakeStatusText.text = if (requested) {
+            "Confirm the launcher prompt to place the OMNI-VOICE Home Widget."
+        } else {
+            "Unable to request Home Widget pin; add OMNI-VOICE from launcher Widgets."
         }
     }
 
@@ -874,6 +1087,10 @@ class MainActivity : AppCompatActivity() {
         val (url, _) = persistConfig()
         val startIntent = Intent(this, VoiceForegroundService::class.java).apply {
             putExtra(VoiceForegroundService.EXTRA_HUB_MCP_URL, url)
+            putExtra(
+                VoiceForegroundService.EXTRA_DIRECT_TALK_MODE,
+                prefs.getBoolean(VoiceForegroundService.KEY_DIRECT_TALK_DEFAULT, false),
+            )
         }
         ContextCompat.startForegroundService(this, startIntent)
     }

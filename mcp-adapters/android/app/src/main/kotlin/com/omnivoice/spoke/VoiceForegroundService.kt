@@ -39,6 +39,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+data class WakeWordUiState(
+    val backendLabel: String = "TFLite Initializing...",
+    val wakePhraseLabel: String = "Hey Jarvis",
+    val isCustomModel: Boolean = false,
+    val usingTflite: Boolean = false,
+    val wakeTriggeredActive: Boolean = false,
+    val lastScore: Float = 0f,
+    val wakeCount: Int = 0,
+    val initDiagnostic: String? = null,
+)
+
 class VoiceForegroundService : Service() {
 
     inner class LocalBinder : Binder() {
@@ -70,6 +81,7 @@ class VoiceForegroundService : Service() {
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val lastDiscoveryAttemptMs = AtomicLong(0L)
+    private val lastWakeUiPushMs = AtomicLong(0L)
     private val discoveryInProgress = AtomicBoolean(false)
     private val activeBaseUrl = AtomicReference<String?>(null)
     private val activeBearerToken = AtomicReference<String?>(null)
@@ -82,13 +94,41 @@ class VoiceForegroundService : Service() {
         createNotificationChannel()
         registerNetworkChangeCallback()
         wakeWordBridge = WakeWordBridge()
+        initializeWakeBackendAsync()
         audioStreamEngine = AudioStreamEngine { pcmFrame640 ->
             val transition = wakeWordBridge.processPcmFrame(pcmFrame640)
+            val nowMs = SystemClock.elapsedRealtime()
+            val curScore = wakeWordBridge.lastWakeScore()
+            val prevState = wakeWordStatusState.value
             if (transition == WakeTransition.ENTER_IDLE_SLEEP) {
                 directTalkEnabled.set(false)
+                directTalkState.value = false
                 audioStreamEngine.flushBargeIn()
                 audioWsClient?.sendBargeIn()
+                wakeWordStatusState.value = prevState.copy(
+                    wakeTriggeredActive = false,
+                    lastScore = curScore,
+                )
+                refreshForegroundNotification()
+                notifySystemSurfaces(applicationContext)
+            } else if (transition == WakeTransition.WAKE_TRIGGERED) {
+                wakeWordStatusState.value = prevState.copy(
+                    wakeTriggeredActive = true,
+                    lastScore = curScore,
+                    wakeCount = prevState.wakeCount + 1,
+                )
+                refreshForegroundNotification()
+                notifySystemSurfaces(applicationContext)
             } else if (
+                kotlin.math.abs(curScore - prevState.lastScore) >= 0.08f ||
+                (nowMs - lastWakeUiPushMs.get() >= 450L && curScore != prevState.lastScore)
+            ) {
+                lastWakeUiPushMs.set(nowMs)
+                wakeWordStatusState.value = prevState.copy(lastScore = curScore)
+            }
+
+            if (
+                transition != WakeTransition.ENTER_IDLE_SLEEP &&
                 shouldStreamUplinkFrame(
                     wakeActive = wakeWordBridge.isListeningActive(),
                     wsConnected = audioWsClient?.isConnected() == true,
@@ -106,7 +146,23 @@ class VoiceForegroundService : Service() {
             ACTION_TOGGLE_MUTE -> {
                 val nextMuted = !audioStreamEngine.isMuted()
                 audioStreamEngine.setMuted(nextMuted)
+                micMutedState.value = nextMuted
                 refreshForegroundNotification()
+                notifySystemSurfaces(applicationContext)
+                return START_STICKY
+            }
+            ACTION_TOGGLE_DIRECT_TALK -> {
+                val nextDirect = !directTalkEnabled.get()
+                applyDirectTalkMode(nextDirect)
+                return START_STICKY
+            }
+            ACTION_SET_DIRECT_TALK -> {
+                val nextDirect = intent.getBooleanExtra(EXTRA_DIRECT_TALK_MODE, false)
+                applyDirectTalkMode(nextDirect)
+                return START_STICKY
+            }
+            ACTION_RELOAD_WAKE_MODEL -> {
+                initializeWakeBackendAsync()
                 return START_STICKY
             }
             ACTION_STOP_SPOKE -> {
@@ -150,7 +206,14 @@ class VoiceForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        directTalkEnabled.set(intent?.getBooleanExtra(EXTRA_DIRECT_TALK_MODE, false) ?: false)
+        val savedDirectDefault = readDirectTalkDefault(applicationContext)
+        val initialDirect = intent?.hasExtra(EXTRA_DIRECT_TALK_MODE)?.let { hasExtra ->
+            if (hasExtra) intent.getBooleanExtra(EXTRA_DIRECT_TALK_MODE, savedDirectDefault) else savedDirectDefault
+        } ?: savedDirectDefault
+        directTalkEnabled.set(initialDirect)
+        directTalkState.value = initialDirect
+        wakeWordBridge.setListeningActive(initialDirect)
+        micMutedState.value = audioStreamEngine.isMuted()
         val storedCreds = readEncryptedHubConfig()
         val hubEndpoint = intent?.getStringExtra(EXTRA_HUB_MCP_URL)?.takeIf { it.isNotBlank() }
             ?: storedCreds.hubUrl
@@ -174,6 +237,7 @@ class VoiceForegroundService : Service() {
             uplinkLoopJob = serviceScope.launch {
                 audioStreamEngine.startCaptureLoop(this)
             }
+            notifySystemSurfaces(applicationContext)
         }
 
         return START_STICKY
@@ -244,6 +308,7 @@ class VoiceForegroundService : Service() {
                 onStateChanged = { state, reason ->
                     wsStatusState.value = state
                     refreshForegroundNotification()
+                    notifySystemSurfaces(applicationContext)
                     if (
                         LanHubDiscoveryManager.shouldAutoRecoverDiscovery(
                             wsState = state,
@@ -343,8 +408,12 @@ class VoiceForegroundService : Service() {
                     val transcript = obj["text"]?.jsonPrimitive?.content.orEmpty()
                     if (wakeWordBridge.evaluateTranscriptControlPhrase(transcript) == WakeTransition.ENTER_IDLE_SLEEP) {
                         directTalkEnabled.set(false)
+                        directTalkState.value = false
+                        wakeWordStatusState.value = wakeWordStatusState.value.copy(wakeTriggeredActive = false)
                         audioStreamEngine.flushBargeIn()
                         audioWsClient?.sendBargeIn()
+                        refreshForegroundNotification()
+                        notifySystemSurfaces(applicationContext)
                     }
                 }
                 "vision_control" -> {
@@ -399,25 +468,50 @@ class VoiceForegroundService : Service() {
         val caSha256: String? = null,
     )
 
+    private fun initializeWakeBackendAsync() {
+        serviceScope.launch(Dispatchers.IO) {
+            val prefs = runCatching { openSecurePrefs(applicationContext) }.getOrNull()
+            val customName = prefs?.getString(TfliteOpenWakeWordBackend.CUSTOM_NAME_PREF_KEY, null)
+            val descriptor = TfliteOpenWakeWordBackend.resolveActiveDescriptor(applicationContext, customName)
+            val result = TfliteOpenWakeWordBackend.createFromApp(applicationContext, customName)
+            result.onSuccess { tfliteBackend ->
+                wakeWordBridge.swapBackend(tfliteBackend)
+                wakeWordStatusState.value = wakeWordStatusState.value.copy(
+                    backendLabel = tfliteBackend.backendLabel,
+                    wakePhraseLabel = descriptor.wakePhraseLabel,
+                    isCustomModel = descriptor.isCustom,
+                    usingTflite = true,
+                    initDiagnostic = null,
+                )
+            }.onFailure { err ->
+                val fallback = LocalAcousticWakeBackend()
+                wakeWordBridge.swapBackend(fallback)
+                wakeWordStatusState.value = wakeWordStatusState.value.copy(
+                    backendLabel = fallback.backendLabel,
+                    wakePhraseLabel = "RMS Onset",
+                    isCustomModel = false,
+                    usingTflite = false,
+                    initDiagnostic = "TFLite load fallback: ${err.message}",
+                )
+            }
+            if (running.get()) {
+                refreshForegroundNotification()
+            }
+            notifySystemSurfaces(applicationContext)
+        }
+    }
+
+    private fun applyDirectTalkMode(enabled: Boolean) {
+        directTalkEnabled.set(enabled)
+        directTalkState.value = enabled
+        wakeWordBridge.setListeningActive(enabled)
+        wakeWordStatusState.value = wakeWordStatusState.value.copy(wakeTriggeredActive = enabled)
+        refreshForegroundNotification()
+        notifySystemSurfaces(applicationContext)
+    }
+
     private fun readEncryptedHubConfig(): StoredHubConfig {
-        return runCatching {
-            val masterKey = MasterKey.Builder(applicationContext)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            val prefs = EncryptedSharedPreferences.create(
-                applicationContext,
-                PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-            )
-            StoredHubConfig(
-                hubUrl = prefs.getString(KEY_HUB_URL, null),
-                bearerToken = prefs.getString(KEY_BEARER_TOKEN, null),
-                caPem = prefs.getString(KEY_PAIRED_CA_PEM, null),
-                caSha256 = prefs.getString(KEY_CA_SHA256, null),
-            )
-        }.getOrDefault(StoredHubConfig())
+        return readStoredHubConfig(applicationContext)
     }
 
     fun getToolRegistry(): ToolRegistry = toolRegistry
@@ -432,10 +526,14 @@ class VoiceForegroundService : Service() {
         }
         running.set(false)
         directTalkEnabled.set(false)
+        directTalkState.value = false
+        micMutedState.value = false
         serviceRunningState.value = false
+        wakeWordStatusState.value = wakeWordStatusState.value.copy(wakeTriggeredActive = false, lastScore = 0f)
         visionModeState.value = "off"
         visionFramesSentState.value = 0
         wsStatusState.value = WsConnectionState.DISCONNECTED
+        notifySystemSurfaces(applicationContext)
         networkCallback?.let { cb ->
             networkCallback = null
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -505,10 +603,12 @@ class VoiceForegroundService : Service() {
         )
 
         val wsLabel = wsStatusState.value.label
-        val statusLabel = if (muted) {
-            "Mic muted ($wsLabel)"
-        } else {
-            "16 kHz PCM active ($wsLabel)"
+        val wakeUi = wakeWordStatusState.value
+        val statusLabel = when {
+            muted -> "Mic muted ($wsLabel)"
+            directTalkEnabled.get() -> "Direct Talk active ($wsLabel)"
+            wakeUi.wakeTriggeredActive -> "Wake active · Streaming ($wsLabel)"
+            else -> "${wakeUi.backendLabel} ($wsLabel)"
         }
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle("OMNI-VOICE Android Spoke")
@@ -534,12 +634,16 @@ class VoiceForegroundService : Service() {
         const val ACTION_TOGGLE_MUTE: String = "com.omnivoice.spoke.ACTION_TOGGLE_MUTE"
         const val ACTION_STOP_SPOKE: String = "com.omnivoice.spoke.ACTION_STOP_SPOKE"
         const val ACTION_RECONNECT_HUB: String = "com.omnivoice.spoke.ACTION_RECONNECT_HUB"
+        const val ACTION_TOGGLE_DIRECT_TALK: String = "com.omnivoice.spoke.ACTION_TOGGLE_DIRECT_TALK"
+        const val ACTION_SET_DIRECT_TALK: String = "com.omnivoice.spoke.ACTION_SET_DIRECT_TALK"
+        const val ACTION_RELOAD_WAKE_MODEL: String = "com.omnivoice.spoke.ACTION_RELOAD_WAKE_MODEL"
         const val EXTRA_HUB_MCP_URL: String = "extra_hub_mcp_url"
         const val EXTRA_BEARER_TOKEN: String = "extra_bearer_token"
         const val EXTRA_PAIRED_CA_PEM: String = "extra_paired_ca_pem"
         const val EXTRA_CA_SHA256: String = "extra_ca_sha256"
         const val EXTRA_DIRECT_TALK_MODE: String = "extra_direct_talk_mode"
-        private const val PREFS_NAME = "omni_voice_secure_prefs"
+        const val PREFS_NAME: String = "omni_voice_secure_prefs"
+        const val KEY_DIRECT_TALK_DEFAULT: String = "direct_talk_default_mode"
         private const val KEY_HUB_URL = "hub_https_url"
         private const val KEY_BEARER_TOKEN = "bearer_token"
         private const val KEY_PAIRED_CA_PEM = "paired_ca_pem"
@@ -550,6 +654,9 @@ class VoiceForegroundService : Service() {
         private val discoveredUrlState = MutableStateFlow<String?>(null)
         private val visionModeState = MutableStateFlow("off")
         private val visionFramesSentState = MutableStateFlow(0)
+        private val micMutedState = MutableStateFlow(false)
+        private val directTalkState = MutableStateFlow(false)
+        private val wakeWordStatusState = MutableStateFlow(WakeWordUiState())
 
         @Volatile
         private var activeInstance: VoiceForegroundService? = null
@@ -559,6 +666,145 @@ class VoiceForegroundService : Service() {
         val discoveredHubUrl: StateFlow<String?> = discoveredUrlState.asStateFlow()
         val liveVisionMode: StateFlow<String> = visionModeState.asStateFlow()
         val liveVisionFramesSent: StateFlow<Int> = visionFramesSentState.asStateFlow()
+        val isMicMuted: StateFlow<Boolean> = micMutedState.asStateFlow()
+        val isDirectTalkActive: StateFlow<Boolean> = directTalkState.asStateFlow()
+        val wakeWordStatus: StateFlow<WakeWordUiState> = wakeWordStatusState.asStateFlow()
+
+        fun openSecurePrefs(context: Context): android.content.SharedPreferences {
+            val appCtx = context.applicationContext
+            val masterKey = MasterKey.Builder(appCtx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                appCtx,
+                PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }
+
+        private fun readStoredHubConfig(context: Context): StoredHubConfig {
+            return runCatching {
+                val prefs = openSecurePrefs(context)
+                StoredHubConfig(
+                    hubUrl = prefs.getString(KEY_HUB_URL, null),
+                    bearerToken = prefs.getString(KEY_BEARER_TOKEN, null),
+                    caPem = prefs.getString(KEY_PAIRED_CA_PEM, null),
+                    caSha256 = prefs.getString(KEY_CA_SHA256, null),
+                )
+            }.getOrDefault(StoredHubConfig())
+        }
+
+        fun readDirectTalkDefault(context: Context): Boolean {
+            return runCatching {
+                openSecurePrefs(context).getBoolean(KEY_DIRECT_TALK_DEFAULT, false)
+            }.getOrDefault(false)
+        }
+
+        fun refreshInitialWakeDescriptor(context: Context) {
+            val appCtx = context.applicationContext
+            val customName = runCatching {
+                openSecurePrefs(appCtx).getString(TfliteOpenWakeWordBackend.CUSTOM_NAME_PREF_KEY, null)
+            }.getOrNull()
+            val desc = TfliteOpenWakeWordBackend.resolveActiveDescriptor(appCtx, customName)
+            wakeWordStatusState.value = wakeWordStatusState.value.copy(
+                backendLabel = if (desc.isCustom) {
+                    "TFLite Custom (${desc.displayName})"
+                } else {
+                    "TFLite Neural (${desc.wakePhraseLabel})"
+                },
+                wakePhraseLabel = desc.wakePhraseLabel,
+                isCustomModel = desc.isCustom,
+            )
+        }
+
+        fun notifySystemSurfaces(context: Context) {
+            val appCtx = context.applicationContext
+            OmniQuickTileService.requestTileRefresh(appCtx)
+            OmniVoiceWidgetProvider.updateAllWidgets(appCtx)
+        }
+
+        fun startSpokeFromSystemControl(
+            context: Context,
+            forceDirectTalk: Boolean? = null,
+        ): Boolean {
+            val appCtx = context.applicationContext
+            val hasMic = ContextCompat.checkSelfPermission(
+                appCtx,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) return false
+            val stored = readStoredHubConfig(appCtx)
+            if (stored.hubUrl.isNullOrBlank() || stored.bearerToken.isNullOrBlank()) {
+                return false
+            }
+            val startIntent = Intent(appCtx, VoiceForegroundService::class.java).apply {
+                putExtra(EXTRA_HUB_MCP_URL, stored.hubUrl)
+                if (forceDirectTalk != null) {
+                    putExtra(EXTRA_DIRECT_TALK_MODE, forceDirectTalk)
+                }
+            }
+            return runCatching {
+                ContextCompat.startForegroundService(appCtx, startIntent)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun toggleMuteFromSystemControl(context: Context) {
+            val appCtx = context.applicationContext
+            val svc = activeInstance
+            if (svc != null && svc.running.get()) {
+                val nextMuted = !svc.audioStreamEngine.isMuted()
+                svc.audioStreamEngine.setMuted(nextMuted)
+                micMutedState.value = nextMuted
+                svc.refreshForegroundNotification()
+                notifySystemSurfaces(appCtx)
+                return
+            }
+            val toggleIntent = Intent(appCtx, VoiceForegroundService::class.java).apply {
+                action = ACTION_TOGGLE_MUTE
+            }
+            runCatching { ContextCompat.startForegroundService(appCtx, toggleIntent) }
+        }
+
+        fun stopSpokeFromSystemControl(context: Context) {
+            val appCtx = context.applicationContext
+            val svc = activeInstance
+            if (svc != null) {
+                svc.stopSelf()
+                return
+            }
+            val stopIntent = Intent(appCtx, VoiceForegroundService::class.java).apply {
+                action = ACTION_STOP_SPOKE
+            }
+            runCatching { appCtx.startService(stopIntent) }
+        }
+
+        fun setDirectTalkFromControl(context: Context, enabled: Boolean) {
+            val appCtx = context.applicationContext
+            runCatching {
+                openSecurePrefs(appCtx).edit().putBoolean(KEY_DIRECT_TALK_DEFAULT, enabled).apply()
+            }
+            val svc = activeInstance
+            if (svc != null && svc.running.get()) {
+                svc.applyDirectTalkMode(enabled)
+                return
+            }
+            directTalkState.value = enabled
+            notifySystemSurfaces(appCtx)
+        }
+
+        fun reloadWakeModelFromControl(context: Context) {
+            val appCtx = context.applicationContext
+            val svc = activeInstance
+            if (svc != null) {
+                svc.initializeWakeBackendAsync()
+                return
+            }
+            refreshInitialWakeDescriptor(appCtx)
+            notifySystemSurfaces(appCtx)
+        }
 
         fun requestCameraVisionMode(enabled: Boolean): Boolean {
             val svc = activeInstance ?: return false
