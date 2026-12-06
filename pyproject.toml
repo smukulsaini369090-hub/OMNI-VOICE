@@ -1,6 +1,6 @@
 [project]
 name = "omni-voice"
-version = "2.6.1"
+version = "2.6.2"
 description = "Sub-800ms cross-platform hands-free voice OS controller powered by Gemini Live, MCP 2025-03-26 spokes, and a 3-tier security sandbox"
 readme = "README.md"
 license = { text = "MIT" }

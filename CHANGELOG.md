@@ -5,6 +5,16 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.2] - 2026-12-07
+
+### Added
+- **On-Device Android LiteRT TFLite Neural Wake-Word (`TfliteOpenWakeWordBackend.kt`, `WakeWordBridge.kt`, `build.gradle.kts`):**
+  - Replaced primary acoustic RMS onset waking on Android with the full 3-stage LiteRT (`com.google.ai.edge.litert:litert:1.4.1`) streaming pipeline (`melspectrogram.tflite` -> `embedding_model.tflite` -> keyword classifier `.tflite`), bundled uncompressed inside `assets/openwakeword/` (`hey_jarvis_v0.1.tflite` default with warm-up gating, speech-RMS floor, consecutive-hit patience, and active speech hold).
+  - Added validated custom `.tflite` wake-word model import (`TFL3` header + `[1, frames, 96]` tensor shape check) and Direct-Talk toggle inside `MainActivity`, allowing custom `hey_omni.tflite` keyword models without recompiling the APK.
+- **Notification Panel Quick Settings Tile & Home Screen Widget (`OmniQuickTileService.kt`, `OmniVoiceWidgetProvider.kt`, `VoiceForegroundService.kt`, `AndroidManifest.xml`):**
+  - Added Android `TileService` (`OMNI Voice` Quick Settings tile with API 34+ `PendingIntent` collapse handling and `StatusBarManager.requestAddTileService` 1-tap pinning) and a Spatial Dark Glassmorphism `AppWidgetProvider` (`Start / Stop`, `Direct Talk / Mute / Unmute`, `Open` + `AppWidgetManager.requestPinAppWidget`).
+  - Synced live service/mute/Direct-Talk/TFLite states across the foreground notification, Quick Tile, Home Widget, and app UI, backed by unit tests in `TfliteOpenWakeWordPipelineTest.kt`.
+
 ## [2.6.1] - 2026-12-06
 
 ### Added

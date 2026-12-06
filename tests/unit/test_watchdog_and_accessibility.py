@@ -294,6 +294,6 @@ def test_release_and_ci_workflows_valid_yaml_and_version_sync() -> None:
     assert "publish-release" in rel_doc["jobs"]
 
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert str(pyproject_data["project"]["version"]) == "2.6.1"
-    assert resolve_app_version(REPO_ROOT / "pyproject.toml") == "2.6.1"
-    assert "v2.6.1" in render_operator_console_html("2.6.1")
+    assert str(pyproject_data["project"]["version"]) == "2.6.2"
+    assert resolve_app_version(REPO_ROOT / "pyproject.toml") == "2.6.2"
+    assert "v2.6.2" in render_operator_console_html("2.6.2")

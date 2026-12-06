@@ -5,7 +5,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 
 <p align="center">
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.6.1-0A7EA4" alt="Version v2.6.1" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.6.2-0A7EA4" alt="Version v2.6.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
@@ -31,6 +31,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 - **SQLite WAL Memory, Self-Service Settings & Accessibility Mode:** `SessionResumptionConfig` handles, `memory.remember`/`memory.recall`, Operator Console **Settings & Policies** (Weather City/Coordinates, Custom HTTPS RSS Feeds, Tier-1 App Allowlist, Additive Privacy Blocklist, plus **Accessibility & Hotkeys** with High Contrast, `100%`/`115%`/`130%` scaling, Verbose Audio Readback, and live-rebound hotkeys) persist in SQLite WAL (`data/omni_voice.db`) and hot-reload without restarting the Hub.
 - **Zero-Friction Setup Wizard, Encrypted Key Vault, Tray Watchdog & QR Auto-Certs:** First-run **Setup & Diagnostics** drawer encrypts pasted Gemini keys at rest in Windows DPAPI / POSIX `0600` AES-GCM (`data/vault.bin`, `core_hub/secret_store.py`), 1-click **Pair Android** auto-mints SAN-matched ECDSA P-256 TLS certs (`core_hub/pairing.py`), and `scripts/tray_app.py` + `start_omni_voice.ps1` supervise the Hub with bounded crash recovery (`OMNI-VOICE.exe`), GitHub Release Hub auto-update checks, and hotkey collision diagnostics, backed by automated GitHub Release APK & Windows Portable ZIP workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - **Always-On-Top Floating Voice HUD & Live Vision Streaming (`hud.py`, `scripts/floating_hud.py`, `vision_stream.py`, `LiveVisionCameraStreamer.kt`):** Native desktop Dynamic Island glass overlay plus `/hud` web route render live audio reactivity, captions, 1-click Mute / Vision Share / Pause / Stop, and inline Tier-2 / Headphone approvals, alongside opt-in ~1 FPS privacy-filtered active-window screen and Android CameraX vision streaming.
+- **Android Neural TFLite Wake-Word, Quick Tile & Home Widget (`TfliteOpenWakeWordBackend.kt`, `OmniQuickTileService.kt`, `OmniVoiceWidgetProvider.kt`):** Runs on-device 3-stage LiteRT TFLite keyword spotting (`melspectrogram.tflite -> embedding_model.tflite -> hey_jarvis_v0.1.tflite` plus validated custom `.tflite` imports such as `hey_omni.tflite`) synchronized across the Notification Panel Quick Settings Tile, Dark Glassmorphism Home Widget, and persistent foreground notification.
 - **Hardened HTTP, CSP & Non-Loopback Lockdown (`core_hub/rate_limit.py`, `core_hub/app.py`):** Enforces strict SHA-256 `Content-Security-Policy` (`script-src 'self' 'sha256-...'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, non-loopback recon gating on `/`, `/hud`, `/docs`, `/openapi.json`, minimal unauthenticated LAN `/health`, sliding-window rate limits + `429 Retry-After` brute-force lockout, and header-only WebSocket Bearer authentication.
 
 ---
@@ -266,5 +267,5 @@ uv run pytest -v
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
-- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.6.1`
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.6.2`
 - [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini
