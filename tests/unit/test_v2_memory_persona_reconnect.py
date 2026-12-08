@@ -40,7 +40,13 @@ def test_hinglish_system_instruction_and_hub_declarations_preserve_14_os_parity(
     assert default_tools[1].google_search is not None  # type: ignore[union-attr]
 
     hub_decls = compile_hub_live_declarations()
-    expected_hub_tools = {"memory.remember", "memory.recall", "routine.run", "routine.manage"}
+    expected_hub_tools = {
+        "memory.remember",
+        "memory.recall",
+        "routine.run",
+        "routine.manage",
+        "device.list_spokes",
+    }
     assert {d["name"] for d in hub_decls} == expected_hub_tools
     ollama_tools = build_hub_ollama_tools()
     assert {t["function"]["name"] for t in ollama_tools} == expected_hub_tools

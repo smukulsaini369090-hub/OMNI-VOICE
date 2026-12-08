@@ -243,6 +243,7 @@ def test_routine_schemas_live_declarations_parity_and_tier3_rejection() -> None:
         "memory.recall",
         "routine.run",
         "routine.manage",
+        "device.list_spokes",
     }
 
     def _assert_no_bare_object(node: Any) -> None:
@@ -267,7 +268,13 @@ def test_routine_schemas_live_declarations_parity_and_tier3_rejection() -> None:
         _assert_no_bare_object(compiled.parameters.model_dump(exclude_none=True))
 
     ollama_names = {t["function"]["name"] for t in build_hub_ollama_tools()}
-    assert ollama_names == {"memory.remember", "memory.recall", "routine.run", "routine.manage"}
+    assert ollama_names == {
+        "memory.remember",
+        "memory.recall",
+        "routine.run",
+        "routine.manage",
+        "device.list_spokes",
+    }
 
     # 3. Catalog defaults & starters pass strict PolicyEngine validation.
     pe = PolicyEngine()

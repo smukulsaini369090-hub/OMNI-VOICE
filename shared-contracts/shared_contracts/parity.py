@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -128,11 +129,51 @@ def export_json_schemas() -> dict[str, Any]:
     }
 
 
-def compile_live_function_declarations() -> list[dict[str, Any]]:
+def resolve_target_platform_and_clean_args(
+    args: Mapping[str, Any] | None,
+    *,
+    default_platform: OsPlatform,
+    explicit_platform: OsPlatform | None = None,
+) -> tuple[OsPlatform, dict[str, Any]]:
+    """Extract optional Hub-level targetPlatform routing hint and strip it from spoke args."""
+    clean_args = dict(args) if args is not None else {}
+    raw_camel = clean_args.pop("targetPlatform", None)
+    raw_snake = clean_args.pop("target_platform", None)
+    raw_val = raw_camel if raw_camel is not None else raw_snake
+
+    fallback = explicit_platform if explicit_platform is not None else default_platform
+    if raw_val is None:
+        return fallback, clean_args
+    if not isinstance(raw_val, str):
+        raise ValueError(f"Unsupported targetPlatform: {raw_val!r}")
+    normalized = raw_val.strip().lower()
+    if not normalized or normalized == "host":
+        return fallback, clean_args
+    try:
+        return OsPlatform(normalized), clean_args
+    except ValueError as exc:
+        raise ValueError(f"Unsupported targetPlatform: {raw_val!r}") from exc
+
+
+def compile_live_function_declarations(
+    *,
+    include_target_platform: bool = False,
+) -> list[dict[str, Any]]:
     """Compile Gemini Live NON_BLOCKING function declaration payloads for all 21 tools."""
     declarations: list[dict[str, Any]] = []
     for spec in TOOL_REGISTRY.values():
         params = _dereference_schema(spec.input_model.model_json_schema(by_alias=True))
+        if include_target_platform:
+            props = dict(params.get("properties") or {})
+            props["targetPlatform"] = {
+                "type": "string",
+                "enum": ["host", "windows", "android", "macos", "linux"],
+                "description": (
+                    "Optional target OS device ('android' for paired phone actions such as "
+                    "flashlight or mobile notifications; omit or 'host' for the current computer)."
+                ),
+            }
+            params["properties"] = props
         declarations.append(
             {
                 "name": spec.name,

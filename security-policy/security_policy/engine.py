@@ -1304,7 +1304,9 @@ class PolicyEngine:
     def evaluate(self, request: PolicyEvaluationRequest) -> PolicyDecision:
         """Synchronously evaluate Tier 1/2/3 policy, privacy filter, path guard, and nonces."""
         start_perf = time.perf_counter()
-        args_hash = canonical_action_digest(request.tool_name, request.args)
+        args_hash = canonical_action_digest(
+            request.tool_name, request.args, platform=request.platform
+        )
 
         tier_3_reason = self._check_tier_3_blocks(request)
         if tier_3_reason is not None:
@@ -1380,14 +1382,24 @@ class PolicyEngine:
 
         is_tier_2, summary = self._classify_tier_2(request, parsed_input)
         if is_tier_2:
+            challenge_reason = (
+                f"[Target: {request.platform.value}] {summary}"
+                if request.platform == OsPlatform.ANDROID
+                else summary
+            )
             supplied_nonce, nonce_conflict = self._resolve_supplied_nonce(request)
             if supplied_nonce is None:
-                challenge = self._nonce_manager.issue(request.tool_name, request.args, summary)
+                challenge = self._nonce_manager.issue(
+                    request.tool_name,
+                    request.args,
+                    challenge_reason,
+                    platform=request.platform,
+                )
                 decision = PolicyDecision(
                     kind=PolicyDecisionKind.REQUIRE_NONCE,
                     tier=SecurityTier.TIER_2,
                     allowed=False,
-                    reason=summary,
+                    reason=challenge_reason,
                     challenge=challenge,
                     error_code=ToolErrorCode.POLICY_TIER_2_REQUIRED.value,
                 )
@@ -1407,11 +1419,19 @@ class PolicyEngine:
                 )
                 if req_nonce:
                     self._nonce_manager.consume(
-                        req_nonce, request.tool_name, request.args, ConfirmationOrigin.SYSTEM
+                        req_nonce,
+                        request.tool_name,
+                        request.args,
+                        ConfirmationOrigin.SYSTEM,
+                        platform=request.platform,
                     )
                 if arg_nonce:
                     self._nonce_manager.consume(
-                        arg_nonce, request.tool_name, request.args, ConfirmationOrigin.SYSTEM
+                        arg_nonce,
+                        request.tool_name,
+                        request.args,
+                        ConfirmationOrigin.SYSTEM,
+                        platform=request.platform,
                     )
 
             if nonce_conflict or not self._nonce_manager.consume(
@@ -1419,6 +1439,7 @@ class PolicyEngine:
                 request.tool_name,
                 request.args,
                 request.confirmation_origin,
+                platform=request.platform,
             ):
                 suspected_injection = (
                     request.confirmation_origin == ConfirmationOrigin.UNTRUSTED_TEXT

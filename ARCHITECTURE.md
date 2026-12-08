@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — OMNI-VOICE System Blueprint
 
-**Status:** Active Architecture (v2.5.0 — 21 Universal MCP Tools)  
+**Status:** Active Architecture (v2.6.2 + Cross-Device Reverse MCP Mesh — 21 Universal MCP Tools)  
 **Target Latency:** `< 800 ms` End-to-End Voice Turn (`< 100 ms` Barge-In Halt, `< 150 ms` Local MCP Tool Dispatch)  
 **Target Platforms:** Windows 11, Android 14+ (API 34/35), macOS 14+, Linux (Wayland & X11)
 
@@ -294,7 +294,7 @@ flowchart TD
 
 ### 6.1 MCP Transport Architecture
 - **Local Spokes (Windows, macOS, Linux):** Spawned and supervised by `core-hub` over JSON-RPC 2.0 `stdio` (`stdin`/`stdout` newline-delimited JSON; logs isolated to `stderr`).
-- **Remote Spokes (Android <-> Core Hub, or secondary LAN workstation):** MCP **Streamable HTTP** (`2025-03-26` spec) over TLS 1.3 (LAN/Tailscale) with mandatory `Authorization: Bearer <ephemeral-or-paired-token>` (plus optional client mTLS certificate) and stateful `Mcp-Session-Id` header on `/mcp`. Legacy HTTP+SSE (`/sse`) is explicitly banned and returns HTTP `410 Gone`.
+- **Remote Spokes (Android <-> Core Hub, or secondary LAN workstation):** Bidirectional MCP **Streamable HTTP** (`2025-03-26` spec) over TLS 1.3 (LAN/Tailscale) with mandatory `Authorization: Bearer <ephemeral-or-paired-token>` (plus optional client mTLS certificate) and stateful `Mcp-Session-Id` header on `/mcp`. Paired Android spokes initiate `POST /mcp` (`initialize` with `clientInfo.name="omni-voice-android-spoke"` or `X-Omni-Spoke-Platform`) + `GET /mcp` (`Accept: text/event-stream`), attaching `ReverseMcpSessionTransport` cleanly to `McpRouter` (`outbound_queue` push + `POST /mcp` HTTP `202` JSON-RPC response correlation), while voice/routine target routing strips optional `targetPlatform` before spoke dispatch to preserve 100% `SCHEMAS.json` parity (`extra="forbid"`) and binds Tier-2 nonces cryptographically to resolved `OsPlatform`. Legacy HTTP+SSE (`/sse`) is explicitly banned and returns HTTP `410 Gone`.
 - **Android 5-Minute QR TLS Pairing (`core_hub/pairing.py`):** Off by default (`GET /pairing/ca.crt` returns `403 Forbidden`). When explicitly activated in the Operator Console (`POST /admin/pairing/enable`, 300s TTL), the Hub detects physical/Tailscale IPv4 candidates, computes the SHA-256 CA fingerprint, renders a CSP-safe SVG QR payload (`segno`), and allows Android to verify and pin the Hub CA.
 - **Audio Ingress from Android:** Dedicated authenticated binary WebSocket (`/ws/audio`) streaming 16 kHz PCM frames uplink and 24 kHz PCM frames downlink, decoupled from the `/mcp` JSON-RPC control endpoint.
 

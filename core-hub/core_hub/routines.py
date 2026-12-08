@@ -49,6 +49,10 @@ class RoutineStepInput(BaseModel):
     delay_ms: int = Field(default=0, alias="delayMs", ge=0, le=10_000)
     on_error: Literal["stop", "continue"] = Field(default="continue", alias="onError")
     label: str | None = Field(default=None, max_length=120)
+    target_platform: Literal["host", "windows", "android", "macos", "linux"] = Field(
+        default="host",
+        alias="targetPlatform",
+    )
 
 
 class RoutineUpsertPayload(BaseModel):
@@ -280,11 +284,16 @@ def validate_routine_steps(
         canonical_args.pop("confirmation_nonce", None)
 
         if policy_engine is not None:
+            step_eval_plat = (
+                platform
+                if step_model.target_platform == "host"
+                else OsPlatform(step_model.target_platform)
+            )
             decision = policy_engine.evaluate(
                 PolicyEvaluationRequest(
                     tool_name=tname,
                     args=canonical_args,
-                    platform=platform,
+                    platform=step_eval_plat,
                     session_id="routine_validation",
                     actor="routine_builder",
                     # Validate dangerous Tier-3 blocks while keeping Tier-2 storable until runtime.
@@ -309,6 +318,7 @@ def validate_routine_steps(
                 delay_ms=step_model.delay_ms,
                 on_error=step_model.on_error,
                 label=clean_label,
+                target_platform=step_model.target_platform,
             )
         )
     return tuple(validated_steps)
@@ -329,6 +339,7 @@ def serialize_routine_record(
             "arguments": dict(st.arguments),
             "delayMs": st.delay_ms,
             "onError": st.on_error,
+            "targetPlatform": st.target_platform,
             **({"label": st.label} if st.label else {}),
         }
         for st in rec.steps
@@ -709,12 +720,16 @@ class RoutineExecutor:
                     "totalSteps": total_steps,
                     "toolName": step.tool_name,
                     "label": step.label or step.tool_name,
+                    "targetPlatform": step.target_platform,
                     "status": "running",
                 }
             )
 
             step_call_id = f"{call_id}_step_{idx}"
-            env = await dispatch_step(step_call_id, step.tool_name, dict(step.arguments))
+            step_call_args = dict(step.arguments)
+            if step.target_platform != "host":
+                step_call_args["targetPlatform"] = step.target_platform
+            env = await dispatch_step(step_call_id, step.tool_name, step_call_args)
             if (
                 not env.ok
                 and env.error is not None
@@ -750,6 +765,7 @@ class RoutineExecutor:
                         "totalSteps": total_steps,
                         "toolName": step.tool_name,
                         "label": step.label or step.tool_name,
+                        "targetPlatform": step.target_platform,
                         "status": "paused_tier2",
                     }
                 )
@@ -775,6 +791,7 @@ class RoutineExecutor:
                     "totalSteps": total_steps,
                     "toolName": step.tool_name,
                     "label": step.label or step.tool_name,
+                    "targetPlatform": step.target_platform,
                     "status": "ok" if env.ok else "failed",
                     "error": step_rec.error_message,
                 }

@@ -11,13 +11,13 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from security_policy import PolicyEngine, quarantine_untrusted_text
+from security_policy import PolicyEngine, quarantine_untrusted_text, sanitize_plain_text
 from security_policy.audit_log import HashChainedAuditLogger
 from shared_contracts import (
     AuditRecordInput,
@@ -115,6 +115,11 @@ class RoutineManageStepInput(BaseModel):
         max_length=120,
         description="Optional concise human-readable label for this step.",
     )
+    target_platform: Literal["host", "windows", "android", "macos", "linux"] = Field(
+        default="host",
+        alias="targetPlatform",
+        description="Optional target device OS ('android' for paired phone; default 'host').",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -188,6 +193,20 @@ class ManageRoutineInput(BaseModel):
     )
 
 
+class ListSpokesInput(BaseModel):
+    """Strict schema for listing connected OMNI-VOICE device spokes."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    include_offline: bool = Field(
+        default=False,
+        alias="includeOffline",
+        description=(
+            "When true, include supported offline OS platforms in addition to connected spokes."
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HubToolSpec:
     """Specification for a Core Hub built-in memory or routine tool."""
@@ -232,6 +251,14 @@ HUB_TOOL_SPECS: dict[str, HubToolSpec] = {
             "voice routines stored in SQLite."
         ),
         input_model=ManageRoutineInput,
+    ),
+    "device.list_spokes": HubToolSpec(
+        name="device.list_spokes",
+        description=(
+            "Inspect live connected OMNI-VOICE OS spokes (such as Windows host and paired "
+            "Android companion) and whether each device is ready for cross-device commands."
+        ),
+        input_model=ListSpokesInput,
     ),
 }
 
@@ -396,6 +423,7 @@ def _append_audit(
 
 
 RoutineRunnerFn = Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]]
+SpokesProviderFn = Callable[[], Sequence[Mapping[str, Any]]]
 
 
 def _hub_error_envelope(
@@ -435,6 +463,7 @@ async def execute_hub_tool(
     session_id: str = "default",
     policy_engine: PolicyEngine | None = None,
     routine_runner: RoutineRunnerFn | None = None,
+    spokes_provider: SpokesProviderFn | None = None,
 ) -> ToolResultEnvelope:
     """Validate, audit, and execute a Hub-built-in memory or voice routine tool cleanly."""
     t0 = time.perf_counter()
@@ -485,6 +514,83 @@ async def execute_hub_tool(
                 message=f"Invalid parameters for {tool_name}: {exc}",
                 retryable=False,
             ),
+        )
+
+    if isinstance(validated, ListSpokesInput):
+        raw_spokes = (
+            list(spokes_provider())
+            if spokes_provider is not None
+            else [
+                {
+                    "platform": platform.value,
+                    "connected": True,
+                    "ready": True,
+                    "transportType": "host",
+                    "deviceId": None,
+                    "deviceLabel": None,
+                }
+            ]
+        )
+        spokes_out: list[dict[str, Any]] = []
+        connected_plats: set[str] = set()
+        for entry in raw_spokes:
+            plat_str = str(entry.get("platform") or "").strip().lower()
+            if not plat_str:
+                continue
+            connected_plats.add(plat_str)
+            item: dict[str, Any] = {
+                "platform": plat_str,
+                "connected": bool(entry.get("connected", True)),
+                "ready": bool(entry.get("ready", True)),
+                "transportType": sanitize_plain_text(
+                    str(entry.get("transportType") or "unknown"), max_chars=48
+                ),
+            }
+            dev_label = entry.get("deviceLabel")
+            if isinstance(dev_label, str) and dev_label.strip():
+                item["deviceLabel"] = quarantine_untrusted_text(
+                    f"spoke:{plat_str}",
+                    sanitize_plain_text(dev_label, max_chars=80),
+                )
+            spokes_out.append(item)
+        if validated.include_offline:
+            for plat_enum in OsPlatform:
+                if plat_enum.value not in connected_plats:
+                    spokes_out.append(
+                        {
+                            "platform": plat_enum.value,
+                            "connected": False,
+                            "ready": False,
+                            "transportType": None,
+                        }
+                    )
+        connected_count = sum(1 for s in spokes_out if s.get("connected") is True)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        _append_audit(
+            audit_logger,
+            tool_name=tool_name,
+            args=arguments,
+            platform=platform,
+            actor=actor,
+            session_id=session_id,
+            outcome="EXECUTED_ALLOWED",
+            decision_kind="ALLOW",
+            latency_ms=latency_ms,
+        )
+        return ToolResultEnvelope(
+            ok=True,
+            tool_name=tool_name,
+            platform=platform,
+            security_tier=SecurityTier.TIER_1,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latency_ms=latency_ms,
+            quarantined=True,
+            data={
+                "hostPlatform": platform.value,
+                "connectedCount": connected_count,
+                "spokes": spokes_out,
+            },
+            error=None,
         )
 
     if memory_store is None or not memory_store.is_initialized:
@@ -653,6 +759,7 @@ async def execute_hub_tool(
                             "delayMs": st.delay_ms,
                             "onError": st.on_error,
                             "label": st.label,
+                            "targetPlatform": st.target_platform,
                         }
                     )
                 validated_steps = validate_routine_steps(

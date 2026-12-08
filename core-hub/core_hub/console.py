@@ -4011,7 +4011,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           arguments: defaultArgsForCatalogTool(firstTool),
           delayMs: 0,
           onError: "continue",
-          label: ""
+          label: "",
+          targetPlatform: "host"
         };
       }
 
@@ -4214,6 +4215,32 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           errPair.appendChild(errSel);
           argsRow.appendChild(errPair);
 
+          const devPair = document.createElement("span");
+          devPair.className = "field-pair";
+          const devLbl = document.createElement("label");
+          devLbl.className = "field-label";
+          devLbl.textContent = "Target device";
+          const devSel = document.createElement("select");
+          devSel.className = "select";
+          devSel.setAttribute("aria-label", "Step " + String(idx + 1) + " target device");
+          for (const optSpec of [
+            { val: "host", lbl: "Host (Auto)" },
+            { val: "windows", lbl: "Windows" },
+            { val: "android", lbl: "Android" },
+            { val: "macos", lbl: "macOS" },
+            { val: "linux", lbl: "Linux" }
+          ]) {
+            const o = document.createElement("option");
+            o.value = optSpec.val;
+            o.textContent = optSpec.lbl;
+            devSel.appendChild(o);
+          }
+          devSel.value = step.targetPlatform || "host";
+          devSel.addEventListener("change", () => { step.targetPlatform = devSel.value; });
+          devPair.appendChild(devLbl);
+          devPair.appendChild(devSel);
+          argsRow.appendChild(devPair);
+
           row.appendChild(argsRow);
           container.appendChild(row);
         });
@@ -4238,7 +4265,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                 arguments: Object.assign({}, s.arguments || {}),
                 delayMs: Number(s.delayMs || 0),
                 onError: String(s.onError || "continue"),
-                label: String(s.label || "")
+                label: String(s.label || ""),
+                targetPlatform: String(s.targetPlatform || "host")
               }))
             : [createDefaultBuilderStep()];
         } else {
@@ -4429,7 +4457,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           stepsArr.forEach((st, idx) => {
             const stChip = document.createElement("span");
             stChip.className = "badge mono";
-            stChip.textContent = String(idx + 1) + ". " + String(st.label || st.toolName || "");
+            const platSuffix = (st.targetPlatform && st.targetPlatform !== "host")
+              ? " [" + String(st.targetPlatform) + "]"
+              : "";
+            stChip.textContent = String(idx + 1) + ". " + String(st.label || st.toolName || "") + platSuffix;
             stepRow.appendChild(stChip);
           });
           card.appendChild(stepRow);
@@ -4480,7 +4511,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               toolName: s.toolName,
               arguments: Object.assign({}, s.arguments || {}),
               delayMs: Number(s.delayMs || 0),
-              onError: s.onError === "stop" ? "stop" : "continue"
+              onError: s.onError === "stop" ? "stop" : "continue",
+              targetPlatform: String(s.targetPlatform || "host")
             };
             const cleanLbl = String(s.label || "").trim();
             if (cleanLbl) out.label = cleanLbl;

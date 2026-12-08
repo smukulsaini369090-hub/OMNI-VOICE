@@ -17,6 +17,7 @@ from shared_contracts.parity import (
     export_json_schemas,
     inline_schema_defs,
     load_canonical_schemas_json,
+    resolve_target_platform_and_clean_args,
     verify_registry_against_canonical_json,
 )
 from shared_contracts.security_types import (
@@ -221,5 +222,6 @@ __all__ = [
     "export_json_schemas",
     "inline_schema_defs",
     "load_canonical_schemas_json",
+    "resolve_target_platform_and_clean_args",
     "verify_registry_against_canonical_json",
 ]

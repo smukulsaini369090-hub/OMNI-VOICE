@@ -166,6 +166,12 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "about language rules. "
     "Use memory.remember when the user asks you to save a preference, favorite app, city, VIP "
     "contact, or setting, and memory.recall when stored user preferences help answer accurately. "
+    "Cross-Device Control & Target Routing: Check Connected OS Spokes (or call "
+    "device.list_spokes) to see if Android or other spokes are paired alongside the host OS. "
+    "When the user asks to control their phone/mobile/Android ('mere phone ki flashlight jalao', "
+    "'phone pe DND on kar', 'Android notifications padho'), pass targetPlatform='android' cleanly. "
+    "For normal host commands omit targetPlatform or pass 'host'. NEVER claim a phone action "
+    "succeeded unless the tool payload returned ok=true with platform='android'. "
     "Multi-Step Voice Routines Rule: When the user triggers a named routine or mode (for example "
     "'Coding Mode', 'Coding mode chalu kar', 'Morning Briefing', 'Focus Mode', or any saved "
     "routine listed under Saved Multi-Step Voice Routines), call routine.run(routine=...) right "
@@ -258,7 +264,7 @@ class SessionResilienceManager:
         extra_tools: list[types.Tool] | None = None,
     ) -> list[types.Tool | Callable[..., Any] | mcp_types.Tool | mcp.ClientSession]:
         """Compile all 21 NON_BLOCKING FunctionDeclarations plus optional GoogleSearch."""
-        raw_decls = compile_live_function_declarations()
+        raw_decls = compile_live_function_declarations(include_target_platform=True)
         declarations = [
             build_live_function_declaration(
                 str(decl["name"]),

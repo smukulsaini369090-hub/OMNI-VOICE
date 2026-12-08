@@ -12,7 +12,7 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -34,10 +34,12 @@ from shared_contracts import (
     OsPlatform,
     PolicyEvaluationRequest,
     SchedulingPolicy,
+    SecurityTier,
     ToolError,
     ToolErrorCode,
     ToolResultEnvelope,
     inline_schema_defs,
+    resolve_target_platform_and_clean_args,
 )
 
 from core_hub.config import HubSettings
@@ -594,18 +596,28 @@ class OllamaLlmBackend:
             self._model = cleaned
 
     @staticmethod
-    def _build_ollama_tools() -> list[dict[str, Any]]:
+    def _build_ollama_tools(*, include_target_platform: bool = True) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
         for spec in TOOL_REGISTRY.values():
+            params = inline_schema_defs(spec.input_model.model_json_schema(by_alias=True))
+            if include_target_platform:
+                props = dict(params.get("properties") or {})
+                props["targetPlatform"] = {
+                    "type": "string",
+                    "enum": ["host", "windows", "android", "macos", "linux"],
+                    "description": (
+                        "Optional target OS device ('android' for paired phone actions; "
+                        "omit or 'host' for the current computer)."
+                    ),
+                }
+                params["properties"] = props
             tools.append(
                 {
                     "type": "function",
                     "function": {
                         "name": spec.name,
                         "description": spec.description,
-                        "parameters": inline_schema_defs(
-                            spec.input_model.model_json_schema(by_alias=True)
-                        ),
+                        "parameters": params,
                     },
                 }
             )
@@ -1007,6 +1019,7 @@ class OfflineCircuitBreaker:
         system_prompt: str | None = None,
         memory_store: AsyncSQLiteMemoryStore | None = None,
         routine_runner: Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]] | None = None,
+        spokes_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
     ) -> OfflineTurnResult:
         """Run offline STT -> Ollama -> PolicyEngine -> McpRouter -> Piper TTS turn."""
         if transcript_override is not None:
@@ -1078,143 +1091,186 @@ class OfflineCircuitBreaker:
         reply_text = decision.spoken_reply
 
         if decision.tool_name is not None:
-            if is_hub_tool(decision.tool_name):
-                effective_routine_runner = routine_runner
-                if effective_routine_runner is None and memory_store is not None:
-                    standalone_executor = RoutineExecutor(memory_store)
-
-                    async def _standalone_runner(rec: VoiceRoutineRecord) -> ToolResultEnvelope:
-                        async def _dispatch_standalone(
-                            step_call_id: str,
-                            s_tool: str,
-                            s_args: dict[str, Any],
-                        ) -> ToolResultEnvelope:
-                            p_req = PolicyEvaluationRequest(
-                                tool_name=s_tool,
-                                args=s_args,
-                                platform=platform,
-                                session_id=session_id,
-                                actor=f"ollama:{model_actor}",
-                                confirmation_nonce=confirmation_nonce,
-                                confirmation_origin=confirmation_origin,
-                                foreground_process=foreground_process,
-                                foreground_window_title=foreground_window_title,
-                            )
-                            p_dec = policy_engine.evaluate(p_req)
-                            if not p_dec.allowed:
-                                err_code = ToolErrorCode(
-                                    p_dec.error_code or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
-                                )
-                                return ToolResultEnvelope(
-                                    ok=False,
-                                    tool_name=s_tool,
-                                    platform=platform,
-                                    security_tier=p_dec.tier,
-                                    scheduling=SchedulingPolicy.INTERRUPT,
-                                    latency_ms=0.0,
-                                    quarantined=False,
-                                    data=None,
-                                    error=ToolError(
-                                        code=err_code,
-                                        message=p_dec.reason,
-                                        retryable=p_dec.challenge is not None,
-                                    ),
-                                    confirmation_challenge=p_dec.challenge,
-                                )
-                            spec = TOOL_REGISTRY.get(s_tool)
-                            return await mcp_router.dispatch(
-                                call_id=step_call_id,
-                                platform=platform,
-                                tool_name=s_tool,
-                                arguments=s_args,
-                                scheduling=(
-                                    spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
-                                ),
-                            )
-
-                        env, _paused = await standalone_executor.execute_routine(
-                            rec,
-                            call_id=f"offline_rtn_{int(time.time() * 1000)}",
-                            source_mode="offline",
-                            dispatch_step=_dispatch_standalone,
-                            emit_ui=lambda _ev: None,
-                            platform=platform,
-                        )
-                        return env
-
-                    effective_routine_runner = _standalone_runner
-
-                tool_result = await execute_hub_tool(
-                    decision.tool_name,
+            active_tool = decision.tool_name
+            try:
+                target_platform, clean_args = resolve_target_platform_and_clean_args(
                     decision.arguments,
+                    default_platform=platform,
+                )
+            except ValueError as exc:
+                tool_result = ToolResultEnvelope(
+                    ok=False,
+                    tool_name=active_tool,
                     platform=platform,
-                    memory_store=memory_store,
-                    audit_logger=policy_engine.audit_logger,
-                    actor=f"ollama:{model_actor}",
-                    session_id=session_id,
-                    policy_engine=policy_engine,
-                    routine_runner=effective_routine_runner,
+                    security_tier=SecurityTier.TIER_1,
+                    scheduling=SchedulingPolicy.INTERRUPT,
+                    latency_ms=0.0,
+                    quarantined=False,
+                    data=None,
+                    error=ToolError(
+                        code=ToolErrorCode.VALIDATION_ERROR,
+                        message=str(exc),
+                        retryable=False,
+                    ),
+                )
+                reply_text = format_tool_error_for_speech(
+                    active_tool,
+                    str(exc),
+                    ToolErrorCode.VALIDATION_ERROR,
                 )
             else:
-                policy_req = PolicyEvaluationRequest(
-                    tool_name=decision.tool_name,
-                    args=decision.arguments,
-                    platform=platform,
-                    session_id=session_id,
-                    actor=f"ollama:{model_actor}",
-                    confirmation_nonce=confirmation_nonce,
-                    confirmation_origin=confirmation_origin,
-                    foreground_process=foreground_process,
-                    foreground_window_title=foreground_window_title,
+                decision = OfflineLlmDecision(
+                    tool_name=active_tool,
+                    arguments=clean_args,
+                    spoken_reply=decision.spoken_reply,
+                    raw_response=decision.raw_response,
                 )
-                policy_decision = policy_engine.evaluate(policy_req)
-                if not policy_decision.allowed:
-                    err_code = ToolErrorCode(
-                        policy_decision.error_code or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
+                if is_hub_tool(active_tool):
+                    effective_routine_runner = routine_runner
+                    if effective_routine_runner is None and memory_store is not None:
+                        standalone_executor = RoutineExecutor(memory_store)
+
+                        async def _standalone_runner(rec: VoiceRoutineRecord) -> ToolResultEnvelope:
+                            async def _dispatch_standalone(
+                                step_call_id: str,
+                                s_tool: str,
+                                s_args: dict[str, Any],
+                            ) -> ToolResultEnvelope:
+                                step_plat, clean_step_args = resolve_target_platform_and_clean_args(
+                                    s_args,
+                                    default_platform=platform,
+                                )
+                                p_req = PolicyEvaluationRequest(
+                                    tool_name=s_tool,
+                                    args=clean_step_args,
+                                    platform=step_plat,
+                                    session_id=session_id,
+                                    actor=f"ollama:{model_actor}",
+                                    confirmation_nonce=confirmation_nonce,
+                                    confirmation_origin=confirmation_origin,
+                                    foreground_process=foreground_process,
+                                    foreground_window_title=foreground_window_title,
+                                )
+                                p_dec = policy_engine.evaluate(p_req)
+                                if not p_dec.allowed:
+                                    err_code = ToolErrorCode(
+                                        p_dec.error_code
+                                        or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
+                                    )
+                                    return ToolResultEnvelope(
+                                        ok=False,
+                                        tool_name=s_tool,
+                                        platform=step_plat,
+                                        security_tier=p_dec.tier,
+                                        scheduling=SchedulingPolicy.INTERRUPT,
+                                        latency_ms=0.0,
+                                        quarantined=False,
+                                        data=None,
+                                        error=ToolError(
+                                            code=err_code,
+                                            message=p_dec.reason,
+                                            retryable=p_dec.challenge is not None,
+                                        ),
+                                        confirmation_challenge=p_dec.challenge,
+                                    )
+                                spec = TOOL_REGISTRY.get(s_tool)
+                                return await mcp_router.dispatch(
+                                    call_id=step_call_id,
+                                    platform=step_plat,
+                                    tool_name=s_tool,
+                                    arguments=clean_step_args,
+                                    scheduling=(
+                                        spec.default_scheduling
+                                        if spec
+                                        else SchedulingPolicy.WHEN_IDLE
+                                    ),
+                                )
+
+                            env, _paused = await standalone_executor.execute_routine(
+                                rec,
+                                call_id=f"offline_rtn_{int(time.time() * 1000)}",
+                                source_mode="offline",
+                                dispatch_step=_dispatch_standalone,
+                                emit_ui=lambda _ev: None,
+                                platform=platform,
+                            )
+                            return env
+
+                        effective_routine_runner = _standalone_runner
+
+                    tool_result = await execute_hub_tool(
+                        active_tool,
+                        clean_args,
+                        platform=target_platform,
+                        memory_store=memory_store,
+                        audit_logger=policy_engine.audit_logger,
+                        actor=f"ollama:{model_actor}",
+                        session_id=session_id,
+                        policy_engine=policy_engine,
+                        routine_runner=effective_routine_runner,
+                        spokes_provider=spokes_provider,
                     )
-                    tool_result = ToolResultEnvelope(
-                        ok=False,
-                        tool_name=decision.tool_name,
-                        platform=platform,
-                        security_tier=policy_decision.tier,
-                        scheduling=SchedulingPolicy.INTERRUPT,
-                        latency_ms=0.0,
-                        quarantined=False,
-                        data=None,
-                        error=ToolError(
-                            code=err_code,
-                            message=policy_decision.reason,
-                            retryable=policy_decision.challenge is not None,
-                        ),
-                        confirmation_challenge=policy_decision.challenge,
+                else:
+                    policy_req = PolicyEvaluationRequest(
+                        tool_name=active_tool,
+                        args=clean_args,
+                        platform=target_platform,
+                        session_id=session_id,
+                        actor=f"ollama:{model_actor}",
+                        confirmation_nonce=confirmation_nonce,
+                        confirmation_origin=confirmation_origin,
+                        foreground_process=foreground_process,
+                        foreground_window_title=foreground_window_title,
                     )
-                    if policy_decision.challenge is not None:
-                        reply_text = reply_text or sanitize_speech_first_reply(
-                            policy_decision.reason
+                    policy_decision = policy_engine.evaluate(policy_req)
+                    if not policy_decision.allowed:
+                        err_code = ToolErrorCode(
+                            policy_decision.error_code
+                            or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
                         )
+                        tool_result = ToolResultEnvelope(
+                            ok=False,
+                            tool_name=active_tool,
+                            platform=target_platform,
+                            security_tier=policy_decision.tier,
+                            scheduling=SchedulingPolicy.INTERRUPT,
+                            latency_ms=0.0,
+                            quarantined=False,
+                            data=None,
+                            error=ToolError(
+                                code=err_code,
+                                message=policy_decision.reason,
+                                retryable=policy_decision.challenge is not None,
+                            ),
+                            confirmation_challenge=policy_decision.challenge,
+                        )
+                        if policy_decision.challenge is not None:
+                            reply_text = reply_text or sanitize_speech_first_reply(
+                                policy_decision.reason
+                            )
+                        else:
+                            reply_text = reply_text or format_tool_error_for_speech(
+                                active_tool,
+                                policy_decision.reason,
+                                err_code,
+                            )
                     else:
-                        reply_text = reply_text or format_tool_error_for_speech(
-                            decision.tool_name,
-                            policy_decision.reason,
-                            err_code,
+                        spec = TOOL_REGISTRY.get(active_tool)
+                        call_id = f"offline_{int(time.time() * 1000)}"
+                        tool_result = await mcp_router.dispatch(
+                            call_id=call_id,
+                            platform=target_platform,
+                            tool_name=active_tool,
+                            arguments=clean_args,
+                            scheduling=(
+                                spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
+                            ),
                         )
-                else:
-                    spec = TOOL_REGISTRY.get(decision.tool_name)
-                    call_id = f"offline_{int(time.time() * 1000)}"
-                    tool_result = await mcp_router.dispatch(
-                        call_id=call_id,
-                        platform=platform,
-                        tool_name=decision.tool_name,
-                        arguments=decision.arguments,
-                        scheduling=(
-                            spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
-                        ),
-                    )
-            if tool_result is not None:
-                if reply_text:
-                    reply_text = sanitize_speech_first_reply(reply_text)
-                else:
-                    reply_text = format_tool_result_for_speech(decision.tool_name, tool_result)
+                if tool_result is not None:
+                    if reply_text:
+                        reply_text = sanitize_speech_first_reply(reply_text)
+                    else:
+                        reply_text = format_tool_result_for_speech(active_tool, tool_result)
         if reply_text:
             reply_text = sanitize_speech_first_reply(reply_text)
 

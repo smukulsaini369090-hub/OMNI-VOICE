@@ -60,6 +60,7 @@ from shared_contracts import (
     ToolError,
     ToolErrorCode,
     ToolResultEnvelope,
+    resolve_target_platform_and_clean_args,
 )
 from workers.focus_guard import FocusGuard
 from workers.notification_triage import NotificationTriageWorker, RawNotification
@@ -1970,7 +1971,21 @@ class OmniOrchestrator:
                 "Saved Multi-Step Voice Routines (call routine.run):\n" + "\n".join(r_lines)
             )
 
+        spokes_list = [p.value for p in self._mcp_router.registered_platforms()]
+        sections.append(
+            "Connected OS Spokes (targetPlatform values): "
+            + (", ".join(spokes_list) if spokes_list else self._settings.host_platform.value)
+            + f" (host={self._settings.host_platform.value})"
+        )
+
         return "\n\n".join(sections)
+
+    def on_spoke_topology_changed(self) -> None:
+        """Emit updated spoke state to UI subscribers and refresh active Live context."""
+        self.emit_state_snapshot()
+        if self._live_client.connected and not self._circuit_breaker.is_open:
+            with contextlib.suppress(RuntimeError):
+                self._track_aux_awaitable(self.refresh_system_context())
 
     async def refresh_system_context(self) -> None:
         """Push refreshed user memories and turn history into active Live session."""
@@ -2575,7 +2590,7 @@ class OmniOrchestrator:
             return await self.evaluate_and_dispatch(
                 tool_name=tool_name,
                 args=step_args,
-                platform=self._settings.host_platform,
+                platform=None,
                 actor=actor,
                 session_id=self._session_id,
                 call_id=step_call_id,
@@ -3308,7 +3323,6 @@ class OmniOrchestrator:
         source_mode: Literal["live", "offline", "ui"] | None = None,
     ) -> ToolResultEnvelope:
         """Synchronously enforce PolicyEngine BEFORE dispatching any tool via McpRouter."""
-        target_platform = platform or self._settings.host_platform
         effective_session = session_id or self._session_id
         effective_actor = actor or self._live_client.active_model
         effective_call_id = call_id or f"call_{uuid.uuid4().hex[:12]}"
@@ -3317,6 +3331,40 @@ class OmniOrchestrator:
             if effective_actor.startswith("ollama:")
             else ("ui" if effective_actor.startswith("routine:") else "live")
         )
+        try:
+            target_platform, clean_args = resolve_target_platform_and_clean_args(
+                args,
+                default_platform=self._settings.host_platform,
+                explicit_platform=platform,
+            )
+        except ValueError as exc:
+            err_env = ToolResultEnvelope(
+                ok=False,
+                tool_name=tool_name,
+                platform=platform or self._settings.host_platform,
+                security_tier=SecurityTier.TIER_1,
+                scheduling=SchedulingPolicy.INTERRUPT,
+                latency_ms=0.0,
+                quarantined=False,
+                data=None,
+                error=ToolError(
+                    code=ToolErrorCode.VALIDATION_ERROR,
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+            self._emit_ui_event(
+                {
+                    "type": "tool_event",
+                    "toolName": tool_name,
+                    "securityTier": SecurityTier.TIER_1.value,
+                    "latencyMs": 0.0,
+                    "ok": False,
+                    "error": str(exc),
+                }
+            )
+            return err_env
+
         fg_proc = (
             foreground_process if foreground_process is not None else self._foreground_process
         )
@@ -3334,7 +3382,7 @@ class OmniOrchestrator:
         if is_hub_tool(tool_name):
             hub_env = await execute_hub_tool(
                 tool_name,
-                args,
+                clean_args,
                 platform=target_platform,
                 memory_store=self._memory_store,
                 audit_logger=self._policy_engine.audit_logger,
@@ -3346,6 +3394,7 @@ class OmniOrchestrator:
                     call_id=effective_call_id,
                     source_mode=effective_source_mode,
                 ),
+                spokes_provider=self._mcp_router.spoke_metadata,
             )
             self._emit_ui_event(
                 {
@@ -3364,14 +3413,16 @@ class OmniOrchestrator:
             elif (
                 hub_env.ok
                 and tool_name == "routine.manage"
-                and str(args.get("action") or "").strip().lower() != "list"
+                and str(clean_args.get("action") or "").strip().lower() != "list"
             ):
                 self._emit_ui_event({"type": "routines_updated"})
                 with contextlib.suppress(RuntimeError):
                     self._track_aux_awaitable(self.refresh_system_context())
             return hub_env
 
-        raw_arg_nonce = args.get("confirmationNonce") or args.get("confirmation_nonce")
+        raw_arg_nonce = clean_args.get("confirmationNonce") or clean_args.get(
+            "confirmation_nonce"
+        )
         raw_effective_nonce = confirmation_nonce or raw_arg_nonce
         effective_nonce: str | None = (
             str(raw_effective_nonce).strip()
@@ -3380,7 +3431,7 @@ class OmniOrchestrator:
             and str(raw_effective_nonce).strip() != "[USER_VOICE_OR_UI_ONLY]"
             else None
         )
-        policy_args = dict(args)
+        policy_args = dict(clean_args)
         if effective_nonce is None:
             policy_args.pop("confirmationNonce", None)
             policy_args.pop("confirmation_nonce", None)
@@ -3388,7 +3439,9 @@ class OmniOrchestrator:
         existing = self._pending_challenge
         if effective_nonce is None and existing is not None:
             now_ms = self._wall_clock_ms()
-            incoming_digest = canonical_action_digest(tool_name, policy_args)
+            incoming_digest = canonical_action_digest(
+                tool_name, policy_args, platform=target_platform
+            )
             if (
                 now_ms <= existing.challenge.expires_at_epoch_ms
                 and existing.call_id not in self._cancelled_call_ids
@@ -3497,7 +3550,7 @@ class OmniOrchestrator:
             call_id=effective_call_id,
             platform=target_platform,
             tool_name=tool_name,
-            arguments=args,
+            arguments=clean_args,
             scheduling=spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE,
         )
         if (
@@ -3510,7 +3563,10 @@ class OmniOrchestrator:
             challenge = envelope.confirmation_challenge
             if challenge is None:
                 challenge = self._policy_engine.nonce_manager.issue(
-                    tool_name, args, err_summary
+                    tool_name,
+                    clean_args,
+                    err_summary,
+                    platform=target_platform,
                 )
                 envelope = envelope.model_copy(
                     update={
@@ -3521,7 +3577,7 @@ class OmniOrchestrator:
             self._pending_challenge = PendingTier2Challenge(
                 challenge=challenge,
                 tool_name=tool_name,
-                args=dict(args),
+                args=dict(clean_args),
                 platform=target_platform,
                 call_id=effective_call_id,
                 actor=effective_actor,
@@ -3641,7 +3697,7 @@ class OmniOrchestrator:
                     envelope = await self.evaluate_and_dispatch(
                         tool_name=tool_name,
                         args=args,
-                        platform=self._settings.host_platform,
+                        platform=None,
                         actor=self._live_client.active_model,
                         session_id=self._session_id,
                         call_id=call_id,
@@ -4004,6 +4060,8 @@ class OmniOrchestrator:
                     rec,
                     source_mode="offline",
                 )
+            if "spokes_provider" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["spokes_provider"] = self._mcp_router.spoke_metadata
             result = await self._circuit_breaker.execute_offline_turn(**off_kwargs)
         except (ValueError, TypeError):
             result = await self._circuit_breaker.execute_offline_turn(

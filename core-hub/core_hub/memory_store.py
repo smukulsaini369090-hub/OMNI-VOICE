@@ -71,6 +71,21 @@ class UserMemoryRecord:
     updated_utc: str
 
 
+def _normalize_step_target_platform(
+    raw: Any,
+) -> Literal["host", "windows", "android", "macos", "linux"]:
+    cleaned = str(raw or "host").strip().lower()
+    if cleaned == "windows":
+        return "windows"
+    if cleaned == "android":
+        return "android"
+    if cleaned == "macos":
+        return "macos"
+    if cleaned == "linux":
+        return "linux"
+    return "host"
+
+
 @dataclass(frozen=True, slots=True)
 class VoiceRoutineStepData:
     """Persisted step inside a multi-step voice routine."""
@@ -80,6 +95,7 @@ class VoiceRoutineStepData:
     delay_ms: int = 0
     on_error: Literal["stop", "continue"] = "continue"
     label: str | None = None
+    target_platform: Literal["host", "windows", "android", "macos", "linux"] = "host"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,6 +1128,9 @@ class AsyncSQLiteMemoryStore:
                     if isinstance(raw_label, str) and raw_label.strip()
                     else None
                 )
+                target_plat = _normalize_step_target_platform(
+                    st.get("targetPlatform") or st.get("target_platform")
+                )
                 steps.append(
                     VoiceRoutineStepData(
                         tool_name=str(st.get("toolName") or st.get("tool_name") or ""),
@@ -1121,6 +1140,7 @@ class AsyncSQLiteMemoryStore:
                         ),
                         on_error=on_err,
                         label=clean_label,
+                        target_platform=target_plat,
                     )
                 )
         return VoiceRoutineRecord(
@@ -1221,6 +1241,11 @@ class AsyncSQLiteMemoryStore:
                 "delayMs": int(st.delay_ms),
                 "onError": st.on_error,
                 **({"label": sanitize_plain_text(st.label, max_chars=120)} if st.label else {}),
+                **(
+                    {"targetPlatform": _normalize_step_target_platform(st.target_platform)}
+                    if _normalize_step_target_platform(st.target_platform) != "host"
+                    else {}
+                ),
             }
             for st in steps
         ]

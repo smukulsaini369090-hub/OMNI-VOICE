@@ -7,10 +7,11 @@ import contextlib
 import inspect
 import json
 import os
+import secrets
 import ssl
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -22,6 +23,7 @@ import structlog
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
+from security_policy.sanitizer import quarantine_untrusted_text
 from shared_contracts import (
     MCP_PROTOCOL_VERSION,
     TOOL_REGISTRY,
@@ -90,6 +92,74 @@ _QUARANTINED_TOOLS: frozenset[str] = frozenset(
         "shell.safe_run",
     }
 )
+
+_QUARANTINED_TEXT_FIELDS: frozenset[str] = frozenset(
+    {
+        "title",
+        "body",
+        "sender",
+        "text",
+        "label",
+        "snippet",
+        "summary",
+        "content",
+        "stdout",
+        "stderr",
+        "clipboardText",
+        "windowTitle",
+        "processName",
+        "url",
+    }
+)
+
+
+def _quarantine_remote_node(
+    node: Any,
+    *,
+    source: str,
+    depth: int = 0,
+    key_name: str | None = None,
+) -> Any:
+    if depth > 6:
+        return node
+    if isinstance(node, str):
+        if key_name in _QUARANTINED_TEXT_FIELDS and node.strip():
+            if node.startswith("<untrusted_os_data ") and node.endswith("</untrusted_os_data>"):
+                return node
+            return quarantine_untrusted_text(source, node)
+        return node
+    if isinstance(node, Mapping):
+        return {
+            str(k): _quarantine_remote_node(
+                v, source=source, depth=depth + 1, key_name=str(k)
+            )
+            for k, v in node.items()
+        }
+    if isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
+        return [
+            _quarantine_remote_node(item, source=source, depth=depth + 1, key_name=key_name)
+            for item in node
+        ]
+    return node
+
+
+def _quarantine_remote_envelope_if_needed(
+    envelope: ToolResultEnvelope,
+    *,
+    tool_name: str,
+    platform: OsPlatform,
+) -> ToolResultEnvelope:
+    if tool_name not in _QUARANTINED_TOOLS:
+        return envelope
+    source = f"{tool_name}@{platform.value}"
+    updated_data = (
+        _quarantine_remote_node(envelope.data, source=source)
+        if isinstance(envelope.data, dict)
+        else envelope.data
+    )
+    if envelope.quarantined and updated_data == envelope.data:
+        return envelope
+    return envelope.model_copy(update={"data": updated_data, "quarantined": True})
 
 
 def _extract_envelope_from_mcp_result(
@@ -466,6 +536,216 @@ _HOST_SPOKE_MODULES: dict[OsPlatform, tuple[str, str]] = {
 }
 
 
+class ReverseMcpSessionTransport:
+    """Server-to-spoke reverse Streamable HTTP MCP transport bound to an active GET /mcp SSE."""
+
+    def __init__(
+        self,
+        *,
+        platform: OsPlatform,
+        session_id: str,
+        outbound_queue: asyncio.Queue[str],
+        pending_outbound: dict[str, asyncio.Future[dict[str, Any]]],
+        sse_ready_event: asyncio.Event,
+        closed_event: asyncio.Event,
+        device_id: str | None = None,
+        device_label: str | None = None,
+        handshake_grace_seconds: float = 0.3,
+    ) -> None:
+        self._platform = platform
+        self._session_id = session_id
+        self._outbound_queue = outbound_queue
+        self._pending_outbound = pending_outbound
+        self._sse_ready_event = sse_ready_event
+        self._closed_event = closed_event
+        self._device_id = device_id
+        self._device_label = device_label
+        self._handshake_grace_seconds = max(0.01, float(handshake_grace_seconds))
+
+    @property
+    def platform(self) -> OsPlatform:
+        """Target OS platform served by this connected remote spoke."""
+        return self._platform
+
+    @property
+    def session_id(self) -> str:
+        """Active Mcp-Session-Id bound to this reverse transport."""
+        return self._session_id
+
+    @property
+    def device_id(self) -> str | None:
+        """Optional client device identifier supplied on session init."""
+        return self._device_id
+
+    @property
+    def device_label(self) -> str | None:
+        """Human-readable device label supplied on session init."""
+        return self._device_label
+
+    @property
+    def is_ready(self) -> bool:
+        """Return True iff the reverse SSE channel is connected and session is open."""
+        return not self._closed_event.is_set() and self._sse_ready_event.is_set()
+
+    def fail_pending(self, reason: str) -> None:
+        """Fail all in-flight outbound requests immediately when the SSE stream drops."""
+        for req_id in list(self._pending_outbound.keys()):
+            fut = self._pending_outbound.pop(req_id, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(ConnectionError(reason))
+
+    async def _send_reverse_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._closed_event.is_set():
+            raise ConnectionError(f"Target spoke '{self._platform.value}' session is closed.")
+        if not self._sse_ready_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._sse_ready_event.wait(),
+                    timeout=self._handshake_grace_seconds,
+                )
+            except TimeoutError as exc:
+                raise ConnectionError(
+                    f"Target spoke '{self._platform.value}' SSE stream is offline."
+                ) from exc
+        if self._closed_event.is_set():
+            raise ConnectionError(f"Target spoke '{self._platform.value}' session closed.")
+
+        req_id = f"rev_{secrets.token_urlsafe(12)}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_outbound[req_id] = fut
+        payload = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params,
+            },
+            separators=(",", ":"),
+        )
+        try:
+            await self._outbound_queue.put(payload)
+            return await fut
+        finally:
+            self._pending_outbound.pop(req_id, None)
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        """Query tools/list over the active reverse SSE stream with registry fallback."""
+        try:
+            reply = await asyncio.wait_for(self._send_reverse_rpc("tools/list", {}), timeout=3.0)
+            result_obj = reply.get("result")
+            if isinstance(result_obj, dict) and isinstance(result_obj.get("tools"), list):
+                return [dict(item) for item in result_obj["tools"] if isinstance(item, dict)]
+        except Exception as exc:
+            _LOGGER.debug(
+                "mcp_router.reverse_list_tools_fallback",
+                platform=self._platform.value,
+                error=str(exc),
+            )
+        return [
+            {"name": spec.name, "description": spec.description}
+            for spec in TOOL_REGISTRY.values()
+        ]
+
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> ToolResultEnvelope:
+        """Dispatch tools/call down GET /mcp SSE and await matching POST /mcp response."""
+        t0 = time.perf_counter()
+        try:
+            reply = await self._send_reverse_rpc(
+                "tools/call",
+                {"name": tool_name, "arguments": dict(arguments)},
+            )
+        except asyncio.CancelledError:
+            raise
+        except ConnectionError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return _error_envelope(
+                tool_name=tool_name,
+                platform=self._platform,
+                code=ToolErrorCode.TARGET_NOT_FOUND,
+                message=str(exc),
+                retryable=True,
+                latency_ms=elapsed_ms,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return _error_envelope(
+                tool_name=tool_name,
+                platform=self._platform,
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message=f"Reverse MCP spoke error: {exc}",
+                retryable=True,
+                latency_ms=elapsed_ms,
+            )
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        err_obj = reply.get("error")
+        if isinstance(err_obj, dict):
+            return _error_envelope(
+                tool_name=tool_name,
+                platform=self._platform,
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message=str(err_obj.get("message") or "Remote spoke JSON-RPC error"),
+                retryable=False,
+                latency_ms=elapsed_ms,
+            )
+
+        res_obj = reply.get("result")
+        if not isinstance(res_obj, dict):
+            return _error_envelope(
+                tool_name=tool_name,
+                platform=self._platform,
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message="Remote spoke returned malformed JSON-RPC result",
+                retryable=False,
+                latency_ms=elapsed_ms,
+            )
+
+        try:
+            call_res = mcp_types.CallToolResult.model_validate(res_obj)
+        except ValidationError:
+            raw_content = res_obj.get("content")
+            content_blocks: list[
+                mcp_types.TextContent
+                | mcp_types.ImageContent
+                | mcp_types.AudioContent
+                | mcp_types.ResourceLink
+                | mcp_types.EmbeddedResource
+            ] = []
+            if isinstance(raw_content, list):
+                for item in raw_content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        content_blocks.append(
+                            mcp_types.TextContent(type="text", text=str(item.get("text") or ""))
+                        )
+            raw_sc = res_obj.get("structuredContent")
+            call_res = mcp_types.CallToolResult(
+                content=content_blocks,
+                structured_content=raw_sc if isinstance(raw_sc, dict) else None,
+                is_error=bool(res_obj.get("isError", False)),
+            )
+
+        envelope = _extract_envelope_from_mcp_result(
+            call_res,
+            tool_name=tool_name,
+            platform=self._platform,
+            latency_ms=elapsed_ms,
+        )
+        return _quarantine_remote_envelope_if_needed(
+            envelope,
+            tool_name=tool_name,
+            platform=self._platform,
+        )
+
+    async def close(self) -> None:
+        """Close the reverse spoke session and fail awaiting callers immediately."""
+        self.fail_pending(f"Reverse spoke '{self._platform.value}' closed.")
+
+
 def build_host_stdio_spoke_client(
     platform: OsPlatform,
     *,
@@ -533,6 +813,22 @@ class McpRouter:
     def registered_platforms(self) -> tuple[OsPlatform, ...]:
         """Return currently registered OS platform keys."""
         return tuple(self._spokes.keys())
+
+    def spoke_metadata(self) -> list[dict[str, Any]]:
+        """Return diagnostic metadata for all currently registered OS spokes."""
+        entries: list[dict[str, Any]] = []
+        for plat, spoke in self._spokes.items():
+            entries.append(
+                {
+                    "platform": plat.value,
+                    "connected": True,
+                    "ready": bool(getattr(spoke, "is_ready", True)),
+                    "transportType": type(spoke).__name__,
+                    "deviceId": getattr(spoke, "device_id", None),
+                    "deviceLabel": getattr(spoke, "device_label", None),
+                }
+            )
+        return entries
 
     @property
     def active_call_ids(self) -> tuple[str, ...]:

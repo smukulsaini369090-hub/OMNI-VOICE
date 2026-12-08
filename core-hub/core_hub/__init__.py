@@ -22,6 +22,7 @@ from core_hub.mcp_router import (
     LocalInProcessTransport,
     McpRouter,
     McpSpokeTransport,
+    ReverseMcpSessionTransport,
     StdioMcpSpokeClient,
     StreamableHttpMcpClient,
 )
@@ -81,6 +82,7 @@ __all__ = [
     "OmniOrchestrator",
     "PendingTier2Challenge",
     "PiperTtsBackend",
+    "ReverseMcpSessionTransport",
     "RttHealthSnapshot",
     "SessionResilienceManager",
     "SessionResumptionRecord",

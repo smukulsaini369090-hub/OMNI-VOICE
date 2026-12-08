@@ -49,7 +49,7 @@ from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.desktop_health import probe_interactive_desktop
 from core_hub.hud import render_floating_hud_html
 from core_hub.key_manager import normalize_and_repair_key
-from core_hub.mcp_router import build_host_stdio_spoke_client
+from core_hub.mcp_router import ReverseMcpSessionTransport, build_host_stdio_spoke_client
 from core_hub.mdns_advertiser import MdnsHubAdvertiser, reload_active_ssl_context
 from core_hub.memory_store import (
     CustomPrivacyRuleRecord,
@@ -284,17 +284,63 @@ class _McpSessionState:
     last_seen: float
     closed_event: asyncio.Event = field(default_factory=asyncio.Event)
     outbound_queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
+    pending_outbound: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    sse_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    active_sse_streams: int = 0
+    spoke_platform: OsPlatform | None = None
+    device_id: str | None = None
+    device_label: str | None = None
+    reverse_transport: ReverseMcpSessionTransport | None = None
+
+
+def _detect_spoke_identity(
+    request: Request,
+    params: Mapping[str, Any],
+) -> tuple[OsPlatform | None, str | None, str | None]:
+    raw_hdr_platform = request.headers.get("x-omni-spoke-platform", "").strip().lower()
+    raw_device_id = request.headers.get("x-omni-device-id", "").strip()[:64] or None
+    raw_device_label = request.headers.get("x-omni-device-name", "").strip()[:80] or None
+
+    if raw_hdr_platform:
+        plat = OsPlatform(raw_hdr_platform)
+        return plat, raw_device_id, raw_device_label or f"{plat.value.capitalize()} Spoke"
+
+    client_info = params.get("clientInfo")
+    if isinstance(client_info, Mapping):
+        c_name = str(client_info.get("name") or "").strip().lower()
+        if c_name == "omni-voice-android-spoke":
+            return OsPlatform.ANDROID, raw_device_id, raw_device_label or "Android Companion"
+    return None, raw_device_id, raw_device_label
 
 
 class _McpSessionStore:
-    def __init__(self, ttl_seconds: float = 3600.0) -> None:
+    def __init__(
+        self,
+        ttl_seconds: float = 3600.0,
+        *,
+        on_session_closed: Callable[[_McpSessionState], None] | None = None,
+    ) -> None:
         self._ttl_seconds = ttl_seconds
         self._sessions: dict[str, _McpSessionState] = {}
+        self._on_session_closed = on_session_closed
 
     @property
     def active_count(self) -> int:
         self._prune_expired()
         return len(self._sessions)
+
+    def _finalize_session(self, sess: _McpSessionState) -> None:
+        sess.closed_event.set()
+        sess.sse_ready_event.clear()
+        if sess.reverse_transport is not None:
+            sess.reverse_transport.fail_pending("MCP session terminated")
+        else:
+            for req_id in list(sess.pending_outbound.keys()):
+                fut = sess.pending_outbound.pop(req_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_exception(ConnectionError("MCP session terminated"))
+        if self._on_session_closed is not None:
+            self._on_session_closed(sess)
 
     def _prune_expired(self) -> None:
         now = time.monotonic()
@@ -305,13 +351,26 @@ class _McpSessionStore:
         ]
         for sid in expired:
             sess = self._sessions.pop(sid)
-            sess.closed_event.set()
+            self._finalize_session(sess)
 
-    def mint(self) -> _McpSessionState:
+    def mint(
+        self,
+        *,
+        spoke_platform: OsPlatform | None = None,
+        device_id: str | None = None,
+        device_label: str | None = None,
+    ) -> _McpSessionState:
         self._prune_expired()
         sid = f"mcp_{secrets.token_urlsafe(16)}"
         now = time.monotonic()
-        sess = _McpSessionState(session_id=sid, created_at=now, last_seen=now)
+        sess = _McpSessionState(
+            session_id=sid,
+            created_at=now,
+            last_seen=now,
+            spoke_platform=spoke_platform,
+            device_id=device_id,
+            device_label=device_label,
+        )
         self._sessions[sid] = sess
         return sess
 
@@ -327,12 +386,13 @@ class _McpSessionStore:
         sess = self._sessions.pop(session_id, None)
         if sess is None:
             return False
-        sess.closed_event.set()
+        self._finalize_session(sess)
         return True
 
     def close_all(self) -> None:
-        for sess in self._sessions.values():
-            sess.closed_event.set()
+        for sid in list(self._sessions.keys()):
+            sess = self._sessions.pop(sid)
+            self._finalize_session(sess)
         self._sessions.clear()
 
 
@@ -400,7 +460,17 @@ def create_app(
         if enable_mdns_on_start is None
         else enable_mdns_on_start
     )
-    mcp_sessions = _McpSessionStore(ttl_seconds=float(max(300, cfg.ephemeral_token_ttl_seconds)))
+    def _cleanup_closed_spoke_session(sess: _McpSessionState) -> None:
+        if sess.spoke_platform is None or sess.reverse_transport is None:
+            return
+        if active_orchestrator.mcp_router.get_spoke(sess.spoke_platform) is sess.reverse_transport:
+            active_orchestrator.mcp_router.unregister_spoke(sess.spoke_platform)
+            active_orchestrator.on_spoke_topology_changed()
+
+    mcp_sessions = _McpSessionStore(
+        ttl_seconds=float(max(300, cfg.ephemeral_token_ttl_seconds)),
+        on_session_closed=_cleanup_closed_spoke_session,
+    )
     cached_audio_probe: list[DeviceProbeResult | None] = [None]
     desktop_audio_holder: list[DesktopAudioEngine | None] = [None]
     hotkey_holder: list[DesktopHotkeyManager | None] = [None]
@@ -2572,6 +2642,58 @@ def create_app(
                 message="Invalid JSON-RPC 2.0 request object",
             )
 
+        if (
+            "method" not in payload
+            and "id" in payload
+            and ("result" in payload or "error" in payload)
+        ):
+            session_id = request.headers.get("mcp-session-id")
+            if not session_id:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Missing required Mcp-Session-Id header"},
+                )
+            session_state = mcp_sessions.get(session_id)
+            req_id = payload.get("id")
+            if session_state is None:
+                return _jsonrpc_error_response(
+                    status_code=404,
+                    req_id=req_id,
+                    code=-32001,
+                    message="Unknown or expired Mcp-Session-Id",
+                )
+            resp_headers = {
+                "Mcp-Session-Id": session_id,
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+            }
+            if ("result" in payload) == ("error" in payload):
+                return _jsonrpc_error_response(
+                    status_code=400,
+                    req_id=req_id,
+                    code=-32600,
+                    message="JsonRpcResponse must contain exclusive result or error",
+                    headers=resp_headers,
+                )
+            if not isinstance(req_id, str) or not req_id:
+                return _jsonrpc_error_response(
+                    status_code=404,
+                    req_id=req_id,
+                    code=-32001,
+                    message="Unknown or expired outbound request id",
+                    headers=resp_headers,
+                )
+            fut = session_state.pending_outbound.pop(req_id, None)
+            if fut is None or fut.done():
+                return _jsonrpc_error_response(
+                    status_code=404,
+                    req_id=req_id,
+                    code=-32001,
+                    message="Unknown or expired outbound request id",
+                    headers=resp_headers,
+                )
+            fut.set_result(dict(payload))
+            return Response(status_code=202, headers=resp_headers)
+
         method = payload.get("method")
         if not isinstance(method, str) or not method.strip():
             return _jsonrpc_error_response(
@@ -2592,7 +2714,20 @@ def create_app(
             )
 
         if method == "initialize":
-            session = mcp_sessions.mint()
+            try:
+                spoke_platform, device_id, device_label = _detect_spoke_identity(request, params)
+            except ValueError as exc:
+                return _jsonrpc_error_response(
+                    status_code=400,
+                    req_id=req_id,
+                    code=-32602,
+                    message=f"Unsupported X-Omni-Spoke-Platform: {exc}",
+                )
+            session = mcp_sessions.mint(
+                spoke_platform=spoke_platform,
+                device_id=device_id,
+                device_label=device_label,
+            )
             resp_headers = {
                 "Mcp-Session-Id": session.session_id,
                 "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
@@ -2764,33 +2899,91 @@ def create_app(
                 content={"detail": "Unknown or expired Mcp-Session-Id"},
             )
 
+        session_state.active_sse_streams += 1
+        session_state.sse_ready_event.set()
+        attached_transport: ReverseMcpSessionTransport | None = None
+        if session_state.spoke_platform is not None:
+            if session_state.reverse_transport is None:
+                session_state.reverse_transport = ReverseMcpSessionTransport(
+                    platform=session_state.spoke_platform,
+                    session_id=session_id,
+                    outbound_queue=session_state.outbound_queue,
+                    pending_outbound=session_state.pending_outbound,
+                    sse_ready_event=session_state.sse_ready_event,
+                    closed_event=session_state.closed_event,
+                    device_id=session_state.device_id,
+                    device_label=session_state.device_label,
+                )
+            attached_transport = session_state.reverse_transport
+            prev_spoke = active_orchestrator.mcp_router.get_spoke(session_state.spoke_platform)
+            if prev_spoke is not None and prev_spoke is not attached_transport:
+                fail_fn = getattr(prev_spoke, "fail_pending", None)
+                if callable(fail_fn):
+                    fail_fn("Superseded by newer spoke SSE connection")
+            active_orchestrator.mcp_router.register_spoke(
+                session_state.spoke_platform,
+                attached_transport,
+            )
+            active_orchestrator.on_spoke_topology_changed()
+
+        async def _wait_http_disconnect() -> None:
+            try:
+                while not session_state.closed_event.is_set():
+                    msg = await request.receive()
+                    if msg.get("type") == "http.disconnect":
+                        return
+            except BaseException:
+                return
+
         async def _event_stream() -> AsyncIterator[str]:
-            yield ": connected\n\n"
-            while not session_state.closed_event.is_set():
-                if await request.is_disconnected():
-                    break
-                queue_task = asyncio.create_task(session_state.outbound_queue.get())
-                closed_task = asyncio.create_task(session_state.closed_event.wait())
-                pending: set[asyncio.Task[Any]] = {queue_task, closed_task}
-                try:
-                    done, pending = await asyncio.wait(
-                        {queue_task, closed_task},
-                        timeout=15.0,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    for p in pending:
-                        p.cancel()
+            disconnect_task = asyncio.create_task(_wait_http_disconnect())
+            closed_task = asyncio.create_task(session_state.closed_event.wait())
+            try:
+                yield ": connected\n\n"
+                while not session_state.closed_event.is_set() and not disconnect_task.done():
+                    if await request.is_disconnected():
+                        break
+                    queue_task = asyncio.create_task(session_state.outbound_queue.get())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {queue_task, closed_task, disconnect_task},
+                            timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not queue_task.done():
+                            queue_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await queue_task
+                    if closed_task in done or disconnect_task in done:
+                        break
+                    if not done:
+                        yield ": keepalive\n\n"
+                        continue
+                    if queue_task in done:
+                        payload = queue_task.result()
+                        yield f"event: message\ndata: {payload}\n\n"
+            finally:
+                for bg_task in (disconnect_task, closed_task):
+                    if not bg_task.done():
+                        bg_task.cancel()
                         with contextlib.suppress(BaseException):
-                            await p
-                if not done:
-                    yield ": keepalive\n\n"
-                    continue
-                if closed_task in done:
-                    break
-                if queue_task in done:
-                    payload = queue_task.result()
-                    yield f"event: message\ndata: {payload}\n\n"
+                            await bg_task
+                session_state.active_sse_streams = max(0, session_state.active_sse_streams - 1)
+                if session_state.active_sse_streams == 0:
+                    session_state.sse_ready_event.clear()
+                    if attached_transport is not None and session_state.spoke_platform is not None:
+                        attached_transport.fail_pending("Spoke SSE stream disconnected")
+                        if (
+                            active_orchestrator.mcp_router.get_spoke(
+                                session_state.spoke_platform
+                            )
+                            is attached_transport
+                        ):
+                            active_orchestrator.mcp_router.unregister_spoke(
+                                session_state.spoke_platform
+                            )
+                            active_orchestrator.on_spoke_topology_changed()
 
         return StreamingResponse(
             _event_stream(),

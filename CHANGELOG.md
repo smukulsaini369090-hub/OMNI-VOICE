@@ -5,6 +5,15 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Cross-Device Reverse MCP Mesh & Target Routing (`core_hub/mcp_router.py`, `app.py`, `orchestrator.py`, `hub_tools.py`, `offline_fallback.py`, `shared_contracts/parity.py`, `security_policy/nonce_manager.py`, `routines.py`, `console.py`):**
+  - Added `ReverseMcpSessionTransport` and `POST /mcp` JSON-RPC response correlation (`HTTP 202 Accepted` on active `pending_outbound` futures) paired with `GET /mcp` SSE disconnect detection (`http.disconnect`) and stale-spoke eviction so paired Android companions register cleanly on `McpRouter` and execute all 21 universal tools over TLS 1.3 Streamable HTTP without modifying `SCHEMAS.json`.
+  - Added `resolve_target_platform_and_clean_args()`, optional `include_target_platform` support in `compile_live_function_declarations()` and Ollama tool schemas, and the Tier-1 `device.list_spokes` Hub tool with sanitized spoke metadata and automatic `BidiGenerateContentContextUpdate` spoke refreshes.
+  - Bound `canonical_action_digest`, `NonceManager`, and `PolicyEngine` Tier-2 nonces cryptographically to resolved `OsPlatform` (with `[Target: android]` prompt tagging) and quarantined remote Android payloads (`<untrusted_os_data source="tool@android">`).
+  - Added per-step `targetPlatform` (`host`, `windows`, `android`, `macos`, `linux`) support across `RoutineStepInput`, `RoutineManageStepInput`, SQLite routine persistence, cross-device `routine.run` pause/resume, and Operator Console Visual Routine Builder (`Target device` selector).
+
 ## [2.6.2] - 2026-12-07
 
 ### Added
