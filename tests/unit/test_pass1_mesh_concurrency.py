@@ -678,7 +678,10 @@ async def test_a4_offline_standalone_routine_pause_surfaces_paused_state_and_cha
 
         tts = _DummyTts()
         settings = HubSettings(
-            sqlite_db_path=db_path, audit_log_path=audit_path, local_only_mode=True
+            host_platform=OsPlatform.WINDOWS,
+            sqlite_db_path=db_path,
+            audit_log_path=audit_path,
+            local_only_mode=True,
         )
         breaker = OfflineCircuitBreaker(
             settings=settings,
@@ -782,6 +785,7 @@ async def test_a4_orchestrator_tier2_fifo_deque_concurrency_cancel_overflow_and_
     router.register_spoke(OsPlatform.WINDOWS, win)
 
     settings = HubSettings(
+        host_platform=OsPlatform.WINDOWS,
         sqlite_db_path=db_path,
         audit_log_path=audit_path,
         local_only_mode=True,
