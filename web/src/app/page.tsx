@@ -66,7 +66,7 @@ export default function HomePage() {
             {[
               { metric: "0.0285 ms", label: "Max Barge-In Halt", sub: "Flush + DAC cutoff (< 100 ms budget)" },
               { metric: "22.03 ms", label: "Windows stdio p50", sub: "JSON-RPC 2.0 direct local execution" },
-              { metric: "21 + 4", label: "MCP + Hub Tools", sub: "Strict Pydantic v2 + Saved Routines" },
+              { metric: "21 + 5", label: "MCP + Hub Tools", sub: "Cross-Device Reverse MCP Mesh & Routines" },
               { metric: "₹0 Offline", label: "Circuit Breaker", sub: "Faster-Whisper + Ollama + Piper TTS" },
             ].map((card) => (
               <div key={card.label} className="rounded-2xl p-5 apple-glass-card">
