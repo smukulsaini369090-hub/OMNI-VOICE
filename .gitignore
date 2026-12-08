@@ -10,6 +10,14 @@ __pycache__/
 dist/
 build/
 
+# Next.js 3D showcase website (web/)
+web/node_modules/
+web/.next/
+web/out/
+web/.vercel/
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts
+
 # Compiled Windows launcher binary (source & icon remain tracked)
 OMNI-VOICE.exe
 
@@ -19,7 +27,7 @@ certs/
 models/
 logs/
 logs/*.jsonl
-data/
+/data/
 *.db
 *.db-*
 

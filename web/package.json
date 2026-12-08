@@ -1,0 +1,27 @@
+{
+  "name": "omni-voice-web",
+  "version": "2.6.2",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --turbopack",
+    "build": "next build",
+    "start": "next start",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "^0.577.0",
+    "next": "^16.1.6",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "three": "^0.183.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.18",
+    "@types/node": "^22.15.30",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.14",
+    "@types/three": "^0.183.1",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.8.3"
+  }
+}
