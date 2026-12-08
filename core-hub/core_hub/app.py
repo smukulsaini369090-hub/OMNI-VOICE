@@ -8,6 +8,7 @@ import binascii
 import contextlib
 import json
 import os
+import re
 import secrets
 import signal
 import time
@@ -171,16 +172,62 @@ def _inspect_local_models_status() -> dict[str, Any]:
     }
 
 
+_GEO_PARENS_RE = re.compile(r"\([^)]*\)")
+_COUNTRY_ALIAS_MAP: dict[str, tuple[str, ...]] = {
+    "uk": ("united kingdom", "uk", "gb", "great britain"),
+    "us": ("united states", "usa", "us"),
+    "usa": ("united states", "usa", "us"),
+    "uae": ("united arab emirates", "ae", "uae"),
+    "in": ("india", "in"),
+}
+
+
 async def _geocode_fetch_json(url: str) -> str:
-    """Bounded HTTPS lookup for Open-Meteo city geocoding."""
+    """Bounded HTTPS lookup with generous timeout and retry for dual-stack networks."""
+    headers = {
+        "User-Agent": f"OMNI-VOICE/{get_app_version()}",
+        "Accept": "application/json",
+    }
+    timeout = httpx.Timeout(10.0, connect=6.0)
     async with httpx.AsyncClient(
-        timeout=3.5,
+        timeout=timeout,
         follow_redirects=False,
         trust_env=False,
+        transport=httpx.AsyncHTTPTransport(retries=1),
     ) as client:
-        resp = await client.get(url, headers={"User-Agent": f"OMNI-VOICE/{get_app_version()}"})
+        resp = await client.get(url, headers=headers)
         resp.raise_for_status()
         return resp.text
+
+
+def _normalize_city_search_variants(raw_query: str) -> tuple[list[str], list[str]]:
+    """Strip '(Default)' suffixes and split comma qualifiers for reliable geocoding."""
+    no_parens = " ".join(_GEO_PARENS_RE.sub(" ", raw_query).split()).strip(" ,")
+    base = no_parens or " ".join(raw_query.strip().split())
+    parts = [p.strip() for p in base.split(",") if p.strip()]
+    variants: list[str] = []
+    if base:
+        variants.append(base)
+    qualifiers: list[str] = []
+    if len(parts) >= 2:
+        primary = parts[0]
+        if len(primary) >= 2 and primary.lower() != base.lower():
+            variants.append(primary)
+        for q_tok in parts[1:]:
+            ql = q_tok.lower()
+            qualifiers.append(ql)
+            qualifiers.extend(_COUNTRY_ALIAS_MAP.get(ql, ()))
+    return variants, qualifiers
+
+
+def _score_geocode_match(item: dict[str, Any], qualifiers: list[str]) -> int:
+    if not qualifiers:
+        return 0
+    hay = " ".join(
+        str(item.get(k) or "").lower()
+        for k in ("admin1", "country", "country_code")
+    )
+    return sum(1 for q in qualifiers if q and q in hay)
 
 
 def _extract_host_port(host_hdr: str) -> int | None:
@@ -1849,52 +1896,240 @@ def create_app(
                 status_code=422,
                 content={"detail": "City query must be between 2 and 80 characters"},
             )
-        lookup_url = (
-            "https://geocoding-api.open-meteo.com/v1/search"
-            f"?name={quote(query)}&count=5&language=en&format=json"
-        )
-        try:
-            raw_json = await _geocode_fetch_json(lookup_url)
-            parsed = json.loads(raw_json)
-            raw_results = parsed.get("results") if isinstance(parsed, dict) else []
-            matches: list[dict[str, Any]] = []
-            if isinstance(raw_results, list):
-                for item in raw_results[:5]:
-                    if not isinstance(item, dict):
-                        continue
-                    lat_v = item.get("latitude")
-                    lon_v = item.get("longitude")
-                    name_v = item.get("name")
-                    if (
-                        isinstance(name_v, str)
-                        and isinstance(lat_v, (int, float))
-                        and isinstance(lon_v, (int, float))
-                    ):
+        variants, qualifiers = _normalize_city_search_variants(query)
+        matches: list[dict[str, Any]] = []
+        seen_coords: set[tuple[str, float, float]] = set()
+        had_success = False
+        last_exc: Exception | None = None
+
+        for variant in variants:
+            lookup_url = (
+                "https://geocoding-api.open-meteo.com/v1/search"
+                f"?name={quote(variant)}&count=8&language=en&format=json"
+            )
+            try:
+                raw_json = await _geocode_fetch_json(lookup_url)
+                had_success = True
+                parsed = json.loads(raw_json)
+                raw_results = parsed.get("results") if isinstance(parsed, dict) else []
+                if isinstance(raw_results, list):
+                    ranked = sorted(
+                        (it for it in raw_results if isinstance(it, dict)),
+                        key=lambda it: _score_geocode_match(it, qualifiers),
+                        reverse=True,
+                    )
+                    for item in ranked:
+                        lat_v = item.get("latitude")
+                        lon_v = item.get("longitude")
+                        name_v = item.get("name")
+                        if (
+                            isinstance(name_v, str)
+                            and isinstance(lat_v, (int, float))
+                            and isinstance(lon_v, (int, float))
+                        ):
+                            rlat = round(float(lat_v), 4)
+                            rlon = round(float(lon_v), 4)
+                            key = (name_v.lower(), rlat, rlon)
+                            if key in seen_coords:
+                                continue
+                            seen_coords.add(key)
+                            matches.append(
+                                {
+                                    "name": name_v,
+                                    "admin1": str(item.get("admin1") or ""),
+                                    "country": str(item.get("country") or ""),
+                                    "latitude": rlat,
+                                    "longitude": rlon,
+                                }
+                            )
+                            if len(matches) >= 5:
+                                break
+                if matches:
+                    break
+            except Exception as exc:
+                last_exc = exc
+
+        if not matches and variants:
+            nom_url = (
+                "https://nominatim.openstreetmap.org/search"
+                f"?q={quote(variants[0])}&format=jsonv2&addressdetails=1&limit=5"
+            )
+            try:
+                nom_raw = await _geocode_fetch_json(nom_url)
+                had_success = True
+                nom_list = json.loads(nom_raw)
+                if isinstance(nom_list, list):
+                    for item in nom_list[:5]:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            rlat = round(float(item.get("lat", "")), 4)
+                            rlon = round(float(item.get("lon", "")), 4)
+                        except (TypeError, ValueError):
+                            continue
+                        raw_addr = item.get("address")
+                        addr: dict[str, Any] = (
+                            raw_addr if isinstance(raw_addr, dict) else {}
+                        )
+                        city_name = str(
+                            addr.get("city")
+                            or addr.get("town")
+                            or addr.get("village")
+                            or addr.get("county")
+                            or item.get("name")
+                            or str(item.get("display_name") or "").split(",", 1)[0]
+                        ).strip()
+                        if not city_name:
+                            continue
+                        key = (city_name.lower(), rlat, rlon)
+                        if key in seen_coords:
+                            continue
+                        seen_coords.add(key)
                         matches.append(
                             {
-                                "name": name_v,
-                                "admin1": str(item.get("admin1") or ""),
-                                "country": str(item.get("country") or ""),
-                                "latitude": round(float(lat_v), 4),
-                                "longitude": round(float(lon_v), 4),
+                                "name": city_name,
+                                "admin1": str(addr.get("state") or ""),
+                                "country": str(addr.get("country") or ""),
+                                "latitude": rlat,
+                                "longitude": rlon,
                             }
                         )
+            except Exception as exc:
+                last_exc = exc
+
+        if matches or had_success:
             return JSONResponse(
                 status_code=200,
-                content={"results": matches, "offlineFallback": False},
+                content={"results": matches[:5], "offlineFallback": False},
+            )
+        _LOGGER.debug(
+            "settings.geocode_unreachable",
+            error=type(last_exc).__name__ if last_exc is not None else "unknown",
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "results": [],
+                "offlineFallback": True,
+                "error": (
+                    "Geocoding service unreachable (offline or timed out); "
+                    "enter latitude and longitude manually."
+                ),
+            },
+        )
+
+    @app.get("/api/settings/weather/reverse")
+    async def api_reverse_weather_coords(
+        request: Request, lat: float, lon: float
+    ) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/weather/reverse"
+        )
+        if denied is not None:
+            return denied
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Latitude must be [-90, 90] and longitude [-180, 180]."},
+            )
+        rlat = round(float(lat), 4)
+        rlon = round(float(lon), 4)
+        rev_url = (
+            "https://nominatim.openstreetmap.org/reverse"
+            f"?lat={rlat}&lon={rlon}&format=jsonv2&addressdetails=1"
+        )
+        try:
+            raw = await _geocode_fetch_json(rev_url)
+            parsed = json.loads(raw)
+            raw_addr = parsed.get("address") if isinstance(parsed, dict) else None
+            addr: dict[str, Any] = raw_addr if isinstance(raw_addr, dict) else {}
+            city_name = str(
+                addr.get("city")
+                or addr.get("town")
+                or addr.get("village")
+                or addr.get("state_district")
+                or addr.get("state")
+                or (parsed.get("name") if isinstance(parsed, dict) else "")
+                or "Current Location"
+            ).strip()
+            country = str(addr.get("country") or "").strip()
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "city": city_name,
+                    "admin1": str(addr.get("state") or "").strip(),
+                    "country": country,
+                    "latitude": rlat,
+                    "longitude": rlon,
+                },
             )
         except Exception:
             return JSONResponse(
                 status_code=200,
                 content={
-                    "results": [],
-                    "offlineFallback": True,
-                    "error": (
-                        "Geocoding service unreachable (offline or timed out); "
-                        "enter latitude and longitude manually."
-                    ),
+                    "city": "Current Location",
+                    "admin1": "",
+                    "country": "",
+                    "latitude": rlat,
+                    "longitude": rlon,
                 },
             )
+
+    @app.get("/api/settings/weather/detect")
+    async def api_detect_weather_location(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/weather/detect"
+        )
+        if denied is not None:
+            return denied
+        providers = (
+            "https://ipwho.is/",
+            "https://ipapi.co/json/",
+        )
+        for url in providers:
+            try:
+                raw = await _geocode_fetch_json(url)
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    continue
+                if parsed.get("success") is False or parsed.get("error"):
+                    continue
+                lat_v = parsed.get("latitude")
+                lon_v = parsed.get("longitude")
+                if not isinstance(lat_v, (int, float)) or not isinstance(lon_v, (int, float)):
+                    continue
+                city_v = str(parsed.get("city") or parsed.get("region") or "").strip()
+                country_v = str(
+                    parsed.get("country_name") or parsed.get("country") or ""
+                ).strip()
+                if not city_v and country_v:
+                    city_v = country_v
+                if not city_v:
+                    city_v = "Current Location"
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "detected": True,
+                        "city": city_v,
+                        "admin1": str(parsed.get("region") or "").strip(),
+                        "country": country_v,
+                        "latitude": round(float(lat_v), 4),
+                        "longitude": round(float(lon_v), 4),
+                    },
+                )
+            except Exception as exc:
+                _LOGGER.debug("settings.detect_provider_failed", error=type(exc).__name__)
+                continue
+        return JSONResponse(
+            status_code=200,
+            content={
+                "detected": False,
+                "error": (
+                    "Could not auto-detect location (offline or blocked). "
+                    "Type a city name or enter latitude/longitude manually."
+                ),
+            },
+        )
 
     @app.post("/api/settings/rss")
     async def api_add_rss_feed(request: Request) -> JSONResponse:

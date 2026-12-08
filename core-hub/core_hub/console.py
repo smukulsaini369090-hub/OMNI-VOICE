@@ -1387,8 +1387,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <div class="form-row">
             <label class="field-label" for="weather-city-input">City</label>
             <input class="input" id="weather-city-input" type="text"
-                   placeholder="City (e.g. Delhi, India)" autocomplete="off" style="flex: 2 1 180px;">
+                   placeholder="City (e.g. Delhi, Mumbai, London)" autocomplete="off" style="flex: 2 1 180px;">
             <button class="btn" id="weather-geocode-btn" type="button">Find City</button>
+            <button class="btn" id="weather-detect-btn" type="button">Detect Location</button>
           </div>
           <div class="mem-list" id="weather-geocode-results" style="display: none; max-height: 140px;"></div>
           <div class="form-row">
@@ -3445,28 +3446,140 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         loadOperatorSettings();
       });
 
-      document.getElementById("weather-geocode-btn").addEventListener("click", async () => {
-        const query = document.getElementById("weather-city-input").value.trim();
+      function applySelectedWeatherLocation(cityLabel, lat, lon, sourceNote) {
+        const cityEl = document.getElementById("weather-city-input");
+        const latEl = document.getElementById("weather-lat-input");
+        const lonEl = document.getElementById("weather-lon-input");
+        if (cityEl && cityLabel) cityEl.value = String(cityLabel);
+        if (latEl) latEl.value = String(lat);
+        if (lonEl) lonEl.value = String(lon);
+        setSettingsFeedback(
+          sourceNote + " (" + String(lat) + ", " + String(lon) + "). Select Save Weather to apply.",
+          "ok"
+        );
+      }
+
+      async function detectCurrentLocation() {
+        const detectBtn = document.getElementById("weather-detect-btn");
         const box = document.getElementById("weather-geocode-results");
-        if (query.length < 2) {
-          setSettingsFeedback("Enter at least 2 letters of a city name to search.", "err");
+        if (box) box.style.display = "none";
+        if (detectBtn) {
+          detectBtn.disabled = true;
+          detectBtn.textContent = "Detecting...";
+        }
+        setSettingsFeedback("Detecting your current location...", "ok");
+        try {
+          const geoAllowed = Boolean(
+            document.permissionsPolicy &&
+            typeof document.permissionsPolicy.allowsFeature === "function" &&
+            document.permissionsPolicy.allowsFeature("geolocation")
+          );
+          if (geoAllowed && navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === "function") {
+            const browserCoords = await new Promise((resolve) => {
+              let settled = false;
+              const timer = setTimeout(() => {
+                if (!settled) { settled = true; resolve(null); }
+              }, 4500);
+              try {
+                navigator.geolocation.getCurrentPosition(
+                  (pos) => {
+                    if (!settled) {
+                      settled = true;
+                      clearTimeout(timer);
+                      resolve({
+                        lat: Number(pos.coords.latitude.toFixed(4)),
+                        lon: Number(pos.coords.longitude.toFixed(4))
+                      });
+                    }
+                  },
+                  () => {
+                    if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+                  },
+                  { enableHighAccuracy: false, timeout: 4000, maximumAge: 60000 }
+                );
+              } catch (_) {
+                if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+              }
+            });
+            if (browserCoords && Number.isFinite(browserCoords.lat) && Number.isFinite(browserCoords.lon)) {
+              try {
+                const rev = await settingsFetch(
+                  "/api/settings/weather/reverse?lat=" +
+                    encodeURIComponent(String(browserCoords.lat)) +
+                    "&lon=" +
+                    encodeURIComponent(String(browserCoords.lon))
+                );
+                const label = [rev.city, rev.country].filter(Boolean).join(", ") || "Current Location";
+                applySelectedWeatherLocation(label, rev.latitude, rev.longitude, "Location detected for " + label);
+                return;
+              } catch (_) {
+                applySelectedWeatherLocation("Current Location", browserCoords.lat, browserCoords.lon, "GPS coordinates filled");
+                return;
+              }
+            }
+          }
+
+          const ipRes = await settingsFetch("/api/settings/weather/detect");
+          if (ipRes && ipRes.detected) {
+            const label = [ipRes.city, ipRes.country].filter(Boolean).join(", ") || "Current Location";
+            applySelectedWeatherLocation(label, ipRes.latitude, ipRes.longitude, "Detected location: " + label);
+            return;
+          }
+          setSettingsFeedback(
+            (ipRes && ipRes.error) || "Could not detect location automatically; type a city name or enter coordinates manually.",
+            "err"
+          );
+        } catch (err) {
+          setSettingsFeedback(err.message || String(err), "err");
+        } finally {
+          if (detectBtn) {
+            detectBtn.disabled = false;
+            detectBtn.textContent = "Detect Location";
+          }
+        }
+      }
+
+      async function findWeatherCity() {
+        const findBtn = document.getElementById("weather-geocode-btn");
+        const rawInput = document.getElementById("weather-city-input").value.trim();
+        const cleanedQuery = rawInput.replace(/\\s*\\([^)]*\\)\\s*/g, " ").trim();
+        const box = document.getElementById("weather-geocode-results");
+        if (!cleanedQuery) {
+          await detectCurrentLocation();
           return;
         }
+        if (cleanedQuery.length < 2) {
+          setSettingsFeedback("Enter at least 2 letters of a city name, or click Detect Location.", "err");
+          return;
+        }
+        if (findBtn) {
+          findBtn.disabled = true;
+          findBtn.textContent = "Finding...";
+        }
+        setSettingsFeedback("Searching coordinates for '" + cleanedQuery + "'...", "ok");
         try {
-          const res = await settingsFetch("/api/settings/weather/geocode?q=" + encodeURIComponent(query));
+          const res = await settingsFetch("/api/settings/weather/geocode?q=" + encodeURIComponent(cleanedQuery));
           if (!box) return;
           box.replaceChildren();
           const matches = Array.isArray(res.results) ? res.results : [];
           if (matches.length === 0) {
             box.style.display = "none";
             setSettingsFeedback(
-              res.error || "No city matches found; enter latitude/longitude manually.",
+              res.error || "No city matches found; try just the city name (e.g. Delhi) or click Detect Location.",
               res.offlineFallback ? "err" : "ok"
             );
             return;
           }
+          const top = matches[0];
+          const topLabel = [top.name, top.country].filter(Boolean).join(", ");
+          applySelectedWeatherLocation(
+            topLabel,
+            top.latitude,
+            top.longitude,
+            "Fetched coordinates for " + topLabel
+          );
           box.style.display = "flex";
-          for (const m of matches) {
+          matches.forEach((m, idx) => {
             const row = document.createElement("div");
             row.className = "mem-row";
             const labelEl = document.createElement("span");
@@ -3474,22 +3587,39 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             const regionParts = [m.name, m.admin1, m.country].filter(Boolean);
             labelEl.textContent = regionParts.join(", ") + " (" + m.latitude + ", " + m.longitude + ")";
             const pickBtn = document.createElement("button");
-            pickBtn.className = "btn btn-sm";
+            pickBtn.className = idx === 0 ? "btn btn-primary btn-sm" : "btn btn-sm";
             pickBtn.type = "button";
-            pickBtn.textContent = "Select City";
+            pickBtn.textContent = idx === 0 ? "Selected" : "Select City";
             pickBtn.addEventListener("click", () => {
-              document.getElementById("weather-city-input").value = [m.name, m.country].filter(Boolean).join(", ");
-              document.getElementById("weather-lat-input").value = String(m.latitude);
-              document.getElementById("weather-lon-input").value = String(m.longitude);
+              const pickedLabel = [m.name, m.country].filter(Boolean).join(", ");
+              applySelectedWeatherLocation(
+                pickedLabel,
+                m.latitude,
+                m.longitude,
+                "Coordinates filled for " + pickedLabel
+              );
               box.style.display = "none";
-              setSettingsFeedback("Coordinates filled for " + m.name + ". Select Save Weather to apply.", "ok");
             });
             row.appendChild(labelEl);
             row.appendChild(pickBtn);
             box.appendChild(row);
-          }
+          });
         } catch (err) {
           setSettingsFeedback(err.message || String(err), "err");
+        } finally {
+          if (findBtn) {
+            findBtn.disabled = false;
+            findBtn.textContent = "Find City";
+          }
+        }
+      }
+
+      document.getElementById("weather-geocode-btn").addEventListener("click", findWeatherCity);
+      document.getElementById("weather-detect-btn").addEventListener("click", detectCurrentLocation);
+      document.getElementById("weather-city-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          findWeatherCity();
         }
       });
 

@@ -391,6 +391,73 @@ def test_api_settings_crud_security_and_geocode_resilience(
         assert r_geo_off.json()["results"] == []
         assert r_geo_off.json()["offlineFallback"] is True
 
+        # 4b. Query normalization ('San Francisco (Default)', 'London, UK') & Nominatim fallback
+        seen_urls: list[str] = []
+
+        async def _smart_geo_fetch(url: str) -> str:
+            seen_urls.append(url)
+            if "geocoding-api.open-meteo.com" in url:
+                if "San%20Francisco" in url:
+                    return (
+                        '{"results":[{"name":"San Francisco","admin1":"California",'
+                        '"country":"United States","latitude":37.7749,"longitude":-122.4194}]}'
+                    )
+                if "name=London&" in url:
+                    return (
+                        '{"results":['
+                        '{"name":"London","admin1":"Ontario","country":"Canada",'
+                        '"country_code":"CA","latitude":42.9834,"longitude":-81.233},'
+                        '{"name":"London","admin1":"England","country":"United Kingdom",'
+                        '"country_code":"GB","latitude":51.5085,"longitude":-0.1257}]}'
+                    )
+                return '{"generationtime_ms":0.1}'
+            if "nominatim.openstreetmap.org/search" in url:
+                return (
+                    '[{"name":"Bhiwadi","lat":"28.2096","lon":"76.8492",'
+                    '"address":{"city":"Bhiwadi","state":"Rajasthan","country":"India"}}]'
+                )
+            if "nominatim.openstreetmap.org/reverse" in url:
+                return (
+                    '{"name":"New Delhi","address":{"city":"New Delhi",'
+                    '"state":"Delhi","country":"India"}}'
+                )
+            if "ipwho.is" in url:
+                return (
+                    '{"ip":"203.0.113.99","success":true,"city":"Jaipur",'
+                    '"region":"Rajasthan","country":"India",'
+                    '"latitude":26.9124,"longitude":75.7873}'
+                )
+            raise TimeoutError("unexpected url")
+
+        monkeypatch.setattr("core_hub.app._geocode_fetch_json", _smart_geo_fetch)
+        r_def = client.get("/api/settings/weather/geocode?q=San%20Francisco%20(Default)")
+        assert r_def.status_code == 200
+        assert r_def.json()["results"][0]["name"] == "San Francisco"
+
+        r_uk = client.get("/api/settings/weather/geocode?q=London%2C%20UK")
+        assert r_uk.status_code == 200
+        assert r_uk.json()["results"][0]["country"] == "United Kingdom"
+
+        r_nom = client.get("/api/settings/weather/geocode?q=Bhiwadi")
+        assert r_nom.status_code == 200
+        assert r_nom.json()["results"][0]["name"] == "Bhiwadi"
+
+        r_rev = client.get("/api/settings/weather/reverse?lat=28.6139&lon=77.209")
+        assert r_rev.status_code == 200
+        assert r_rev.json()["city"] == "New Delhi"
+        assert client.get("/api/settings/weather/reverse?lat=999&lon=0").status_code == 422
+
+        r_det = client.get("/api/settings/weather/detect")
+        assert r_det.status_code == 200
+        det_body = r_det.json()
+        assert det_body["detected"] is True
+        assert det_body["city"] == "Jaipur"
+        assert "ip" not in det_body
+        assert client.get(
+            "/api/settings/weather/detect",
+            headers={"Sec-Fetch-Site": "cross-site"},
+        ).status_code == 403
+
         # 5. RSS HTTPS add + SSRF reject + delete
         r_bad_rss = client.post(
             "/api/settings/rss",
