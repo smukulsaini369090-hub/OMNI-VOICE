@@ -3,6 +3,7 @@ package com.omnivoice.spoke
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.os.SystemClock
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -13,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,15 +27,15 @@ import kotlin.math.roundToInt
  */
 class VisionFrameGate(
     private val minIntervalMs: Long = 1000L,
-    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
-    private val lastAcceptedMs = AtomicLong(0L)
+    private val lastAcceptedMs = AtomicLong(NO_FRAME_TIMESTAMP)
 
     fun tryAcquireFrameSlot(): Boolean {
         val current = nowMs()
         while (true) {
             val prev = lastAcceptedMs.get()
-            if (prev != 0L && (current - prev) < minIntervalMs) {
+            if (prev != NO_FRAME_TIMESTAMP && (current - prev) < minIntervalMs) {
                 return false
             }
             if (lastAcceptedMs.compareAndSet(prev, current)) {
@@ -43,7 +45,11 @@ class VisionFrameGate(
     }
 
     fun reset() {
-        lastAcceptedMs.set(0L)
+        lastAcceptedMs.set(NO_FRAME_TIMESTAMP)
+    }
+
+    private companion object {
+        const val NO_FRAME_TIMESTAMP = Long.MIN_VALUE
     }
 }
 
@@ -68,18 +74,98 @@ fun computeScaledVisionDimensions(
     return dstW to dstH
 }
 
+internal interface VisionBoundSession {
+    fun unbind()
+}
+
+internal interface VisionCameraProviderHandle {
+    fun hasCamera(selector: CameraSelector): Boolean
+    fun bind(
+        useFrontCamera: Boolean,
+        executor: ExecutorService,
+        onFrame: (ImageProxy) -> Unit,
+    ): VisionBoundSession
+}
+
 /**
  * Opt-in lifecycle-bound CameraX ~1 FPS JPEG streamer for "Dekh ke bata" live vision.
  * Keeps all image processing strictly in memory (zero disk writes) and unbinds cleanly on stop.
  */
-class LiveVisionCameraStreamer(
-    private val context: Context,
-    private val lifecycleOwner: LifecycleOwner,
-    private val previewView: PreviewView,
+class LiveVisionCameraStreamer internal constructor(
+    private val mainExecutor: Executor,
+    private val requestCameraProvider: ((Result<VisionCameraProviderHandle>) -> Unit) -> Unit,
+    private val executorFactory: () -> ExecutorService = { Executors.newSingleThreadExecutor() },
     private val onJpegFrame: (jpegBytes: ByteArray, facing: String) -> Unit,
     private val onStateError: (String) -> Unit,
+    private val frameGate: VisionFrameGate = VisionFrameGate(minIntervalMs = 1000L),
 ) {
-    private val frameGate = VisionFrameGate(minIntervalMs = 1000L)
+    constructor(
+        context: Context,
+        lifecycleOwner: LifecycleOwner,
+        previewView: PreviewView,
+        onJpegFrame: (jpegBytes: ByteArray, facing: String) -> Unit,
+        onStateError: (String) -> Unit,
+    ) : this(
+        mainExecutor = ContextCompat.getMainExecutor(context),
+        requestCameraProvider = { callback ->
+            val providerFuture = ProcessCameraProvider.getInstance(context)
+            providerFuture.addListener(
+                {
+                    val result = runCatching<VisionCameraProviderHandle> {
+                        val provider = providerFuture.get()
+                        object : VisionCameraProviderHandle {
+                            override fun hasCamera(selector: CameraSelector): Boolean =
+                                provider.hasCamera(selector)
+
+                            override fun bind(
+                                useFrontCamera: Boolean,
+                                executor: ExecutorService,
+                                onFrame: (ImageProxy) -> Unit,
+                            ): VisionBoundSession {
+                                val primarySelector = if (useFrontCamera) {
+                                    CameraSelector.DEFAULT_FRONT_CAMERA
+                                } else {
+                                    CameraSelector.DEFAULT_BACK_CAMERA
+                                }
+                                val fallbackSelector = CameraSelector.DEFAULT_BACK_CAMERA
+                                val selectorToUse = runCatching {
+                                    if (provider.hasCamera(primarySelector)) primarySelector else fallbackSelector
+                                }.getOrDefault(fallbackSelector)
+
+                                val preview = Preview.Builder().build().apply {
+                                    surfaceProvider = previewView.surfaceProvider
+                                }
+                                val analysis = ImageAnalysis.Builder()
+                                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                    .build()
+                                analysis.setAnalyzer(executor) { imageProxy ->
+                                    onFrame(imageProxy)
+                                }
+                                provider.unbindAll()
+                                provider.bindToLifecycle(lifecycleOwner, selectorToUse, preview, analysis)
+                                return object : VisionBoundSession {
+                                    override fun unbind() {
+                                        runCatching { analysis.clearAnalyzer() }
+                                        runCatching { provider.unbindAll() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    callback(result)
+                },
+                ContextCompat.getMainExecutor(context),
+            )
+        },
+        executorFactory = { Executors.newSingleThreadExecutor() },
+        onJpegFrame = onJpegFrame,
+        onStateError = onStateError,
+        frameGate = VisionFrameGate(minIntervalMs = 1000L),
+    )
+
+    private val stateLock = Any()
+    private val bindGeneration = AtomicLong(0L)
     private val active = AtomicBoolean(false)
 
     @Volatile
@@ -89,116 +175,216 @@ class LiveVisionCameraStreamer(
     private var analysisExecutor: ExecutorService? = null
 
     @Volatile
-    private var boundProvider: ProcessCameraProvider? = null
+    private var activeBoundSession: VisionBoundSession? = null
+
+    @Volatile
+    private var cachedProvider: VisionCameraProviderHandle? = null
+
+    @Volatile
+    private var providerRequestInFlight: Boolean = false
 
     fun isRunning(): Boolean = active.get()
 
     fun currentFacing(): String = if (useFrontCamera) "front" else "back"
 
     fun start(frontCamera: Boolean = useFrontCamera) {
-        useFrontCamera = frontCamera
-        frameGate.reset()
-        active.set(true)
-
-        val executor = analysisExecutor ?: Executors.newSingleThreadExecutor().also {
-            analysisExecutor = it
+        val gen: Long
+        val executorToUse: ExecutorService
+        val existingProvider: VisionCameraProviderHandle?
+        val shouldIssueProviderRequest: Boolean
+        synchronized(stateLock) {
+            useFrontCamera = frontCamera
+            frameGate.reset()
+            active.set(true)
+            gen = bindGeneration.incrementAndGet()
+            executorToUse = analysisExecutor?.takeIf { !it.isShutdown }
+                ?: executorFactory().also { analysisExecutor = it }
+            existingProvider = cachedProvider
+            shouldIssueProviderRequest = existingProvider == null && !providerRequestInFlight
+            if (shouldIssueProviderRequest) {
+                providerRequestInFlight = true
+            }
         }
-        val providerFuture = ProcessCameraProvider.getInstance(context)
-        providerFuture.addListener(
-            {
-                if (!active.get()) return@addListener
-                val provider = runCatching { providerFuture.get() }.getOrElse { err ->
-                    active.set(false)
-                    onStateError("Camera initialization failed: ${err.message ?: err.javaClass.simpleName}")
-                    return@addListener
-                }
-                boundProvider = provider
-                bindCameraUseCases(provider, executor)
-            },
-            ContextCompat.getMainExecutor(context),
-        )
+        if (existingProvider != null) {
+            mainExecutor.execute {
+                bindForGeneration(existingProvider, gen, executorToUse)
+            }
+        } else if (shouldIssueProviderRequest) {
+            requestProviderSingleFlight()
+        }
     }
 
     fun switchCamera() {
-        val nextFront = !useFrontCamera
-        useFrontCamera = nextFront
-        if (active.get()) {
-            val provider = boundProvider
-            val executor = analysisExecutor
-            if (provider != null && executor != null) {
-                bindCameraUseCases(provider, executor)
-            } else {
-                start(nextFront)
+        val gen: Long
+        val executorToUse: ExecutorService
+        val existingProvider: VisionCameraProviderHandle?
+        val shouldIssueProviderRequest: Boolean
+        synchronized(stateLock) {
+            useFrontCamera = !useFrontCamera
+            if (!active.get()) return
+            frameGate.reset()
+            gen = bindGeneration.incrementAndGet()
+            executorToUse = analysisExecutor?.takeIf { !it.isShutdown }
+                ?: executorFactory().also { analysisExecutor = it }
+            existingProvider = cachedProvider
+            shouldIssueProviderRequest = existingProvider == null && !providerRequestInFlight
+            if (shouldIssueProviderRequest) {
+                providerRequestInFlight = true
             }
+        }
+        if (existingProvider != null) {
+            mainExecutor.execute {
+                bindForGeneration(existingProvider, gen, executorToUse)
+            }
+        } else if (shouldIssueProviderRequest) {
+            requestProviderSingleFlight()
         }
     }
 
     fun stop() {
-        active.set(false)
-        frameGate.reset()
-        ContextCompat.getMainExecutor(context).execute {
-            runCatching { boundProvider?.unbindAll() }
-            boundProvider = null
+        val stopGen: Long
+        synchronized(stateLock) {
+            active.set(false)
+            stopGen = bindGeneration.incrementAndGet()
+            frameGate.reset()
         }
-        analysisExecutor?.let { exec ->
-            analysisExecutor = null
-            runCatching { exec.shutdownNow() }
+        mainExecutor.execute {
+            val sessionToUnbind: VisionBoundSession?
+            val execToShutdown: ExecutorService?
+            synchronized(stateLock) {
+                if (bindGeneration.get() != stopGen || active.get()) {
+                    return@execute
+                }
+                sessionToUnbind = activeBoundSession
+                activeBoundSession = null
+                execToShutdown = analysisExecutor
+                analysisExecutor = null
+            }
+            runCatching { sessionToUnbind?.unbind() }
+            runCatching { execToShutdown?.shutdown() }
         }
     }
 
-    private fun bindCameraUseCases(
-        provider: ProcessCameraProvider,
+    private fun requestProviderSingleFlight() {
+        requestCameraProvider { providerResult ->
+            val currentGen: Long
+            val currentExec: ExecutorService?
+            val shouldBind: Boolean
+            synchronized(stateLock) {
+                providerRequestInFlight = false
+                currentGen = bindGeneration.get()
+                shouldBind = active.get()
+                currentExec = analysisExecutor?.takeIf { !it.isShutdown }
+            }
+            providerResult.onSuccess { provider ->
+                val bindExec: ExecutorService?
+                val stillActive: Boolean
+                synchronized(stateLock) {
+                    cachedProvider = provider
+                    stillActive = active.get() && bindGeneration.get() == currentGen
+                    bindExec = if (stillActive) currentExec else null
+                }
+                if (stillActive && bindExec != null) {
+                    bindForGeneration(provider, currentGen, bindExec)
+                }
+            }.onFailure { err ->
+                val shouldNotify: Boolean
+                val execToShutdown: ExecutorService?
+                synchronized(stateLock) {
+                    shouldNotify = active.get() && bindGeneration.get() == currentGen
+                    if (shouldNotify) {
+                        active.set(false)
+                        bindGeneration.incrementAndGet()
+                        execToShutdown = analysisExecutor
+                        analysisExecutor = null
+                    } else {
+                        execToShutdown = null
+                    }
+                }
+                runCatching { execToShutdown?.shutdown() }
+                if (shouldNotify) {
+                    onStateError("Camera initialization failed: ${err.message ?: err.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun bindForGeneration(
+        provider: VisionCameraProviderHandle,
+        expectedGen: Long,
         executor: ExecutorService,
     ) {
-        val primarySelector = if (useFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
+        val frontSnapshot: Boolean
+        val priorSession: VisionBoundSession?
+        synchronized(stateLock) {
+            if (!active.get() || bindGeneration.get() != expectedGen || executor.isShutdown) {
+                return
+            }
+            frontSnapshot = useFrontCamera
+            priorSession = activeBoundSession
+            activeBoundSession = null
         }
-        val fallbackSelector = CameraSelector.DEFAULT_BACK_CAMERA
+        runCatching { priorSession?.unbind() }
 
-        val preview = Preview.Builder().build().apply {
-            surfaceProvider = previewView.surfaceProvider
+        val boundSession = runCatching {
+            provider.bind(frontSnapshot, executor) { imageProxy ->
+                processImageProxy(imageProxy, expectedGen)
+            }
+        }.getOrElse { err ->
+            val shouldNotify: Boolean
+            val execToShutdown: ExecutorService?
+            synchronized(stateLock) {
+                shouldNotify = active.get() && bindGeneration.get() == expectedGen
+                if (shouldNotify) {
+                    active.set(false)
+                    bindGeneration.incrementAndGet()
+                    execToShutdown = analysisExecutor
+                    analysisExecutor = null
+                } else {
+                    execToShutdown = null
+                }
+            }
+            runCatching { execToShutdown?.shutdown() }
+            if (shouldNotify) {
+                onStateError("Camera bind failed: ${err.message ?: err.javaClass.simpleName}")
+            }
+            return
         }
-        val analysis = ImageAnalysis.Builder()
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build()
 
-        analysis.setAnalyzer(executor) { imageProxy ->
-            processImageProxy(imageProxy)
+        var staleSession: VisionBoundSession? = null
+        synchronized(stateLock) {
+            if (!active.get() || bindGeneration.get() != expectedGen) {
+                staleSession = boundSession
+            } else {
+                activeBoundSession = boundSession
+            }
         }
-
-        val selectorToUse = runCatching {
-            if (provider.hasCamera(primarySelector)) primarySelector else fallbackSelector
-        }.getOrDefault(fallbackSelector)
-
-        runCatching {
-            provider.unbindAll()
-            provider.bindToLifecycle(lifecycleOwner, selectorToUse, preview, analysis)
-        }.onFailure { err ->
-            active.set(false)
-            onStateError("Camera bind failed: ${err.message ?: err.javaClass.simpleName}")
-        }
+        staleSession?.let { runCatching { it.unbind() } }
     }
 
-    private fun processImageProxy(imageProxy: ImageProxy) {
+    private fun processImageProxy(imageProxy: ImageProxy, expectedGen: Long) {
         try {
-            if (!active.get()) return
+            if (!active.get() || bindGeneration.get() != expectedGen) return
             if (!frameGate.tryAcquireFrameSlot()) return
 
+            val facing = currentFacing()
             val jpeg = encodeImageProxyToJpeg(
                 imageProxy = imageProxy,
                 maxDimPx = MAX_DIMENSION_PX,
                 quality = JPEG_QUALITY,
             ) ?: return
-            if (active.get() && jpeg.isNotEmpty() && jpeg.size <= HubAudioWebSocketClient.MAX_VISION_FRAME_BYTES) {
-                onJpegFrame(jpeg, currentFacing())
+            if (
+                active.get() &&
+                bindGeneration.get() == expectedGen &&
+                jpeg.isNotEmpty() &&
+                jpeg.size <= HubAudioWebSocketClient.MAX_VISION_FRAME_BYTES
+            ) {
+                onJpegFrame(jpeg, facing)
             }
         } catch (_: Throwable) {
             // Skip malformed transient camera buffer without tearing down the live session.
         } finally {
-            imageProxy.close()
+            runCatching { imageProxy.close() }
         }
     }
 

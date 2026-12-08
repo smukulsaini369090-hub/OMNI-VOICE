@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — OMNI-VOICE System Blueprint
 
-**Status:** Active Architecture (v2.6.2 + Cross-Device Reverse MCP Mesh — 21 Universal MCP Tools)  
+**Status:** Active Architecture (v2.7.0 — 21 Universal MCP Tools + 5 Built-in Core Hub Tools)  
 **Target Latency:** `< 800 ms` End-to-End Voice Turn (`< 100 ms` Barge-In Halt, `< 150 ms` Local MCP Tool Dispatch)  
 **Target Platforms:** Windows 11, Android 14+ (API 34/35), macOS 14+, Linux (Wayland & X11)
 
@@ -30,7 +30,7 @@ OMNI-VOICE/
 ├── SECURITY_MATRIX.md                     # 3-tier sandbox & red-team threat matrix
 ├── SECURITY.md                            # Security disclosure policy & defense summary
 ├── CONTRIBUTING.md                        # Developer setup, TDD & PR checklist
-├── CHANGELOG.md                           # Keep-a-Changelog release history (v1.0.0–v2.3.0)
+├── CHANGELOG.md                           # Keep-a-Changelog release history (v1.0.0–v2.7.0)
 ├── CODE_OF_CONDUCT.md                     # Contributor Covenant v2.1
 ├── LICENSE                                # MIT License
 ├── pyproject.toml                         # Root uv workspace + mypy/ruff/pytest config
@@ -39,7 +39,7 @@ OMNI-VOICE/
 ├── OMNI-VOICE.exe                         # Compiled zero-terminal Windows GUI launcher (gitignored build)
 ├── README.md                              # Flagship showcase, tool matrix & 5-minute quickstart
 ├── .github/
-│   ├── workflows/ci.yml                   # GitHub Actions (ubuntu-latest, windows-latest, gitleaks)
+│   ├── workflows/ci.yml                   # GitHub Actions (ubuntu, windows, android unit, web build, gitleaks)
 │   ├── ISSUE_TEMPLATE/                    # Structured bug report & feature request forms
 │   └── PULL_REQUEST_TEMPLATE.md           # PR verification checklist
 ├── assets/

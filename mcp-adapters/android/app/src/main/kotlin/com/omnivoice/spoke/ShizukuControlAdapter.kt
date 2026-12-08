@@ -2,7 +2,8 @@ package com.omnivoice.spoke
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.IBinder
+import moe.shizuku.server.IShizukuService
+import rikka.shizuku.Shizuku
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class ShizukuExecutionOutcome(
@@ -11,6 +12,37 @@ data class ShizukuExecutionOutcome(
     val methodUsed: String,
     val detail: String,
 )
+
+internal interface ShizukuRuntimeBridge {
+    fun pingBinder(): Boolean
+    fun checkSelfPermission(): Int
+    fun requestPermission(requestCode: Int)
+    fun executeProcess(args: Array<String>): Int
+}
+
+private object RealShizukuRuntimeBridge : ShizukuRuntimeBridge {
+    override fun pingBinder(): Boolean = Shizuku.pingBinder()
+
+    override fun checkSelfPermission(): Int = Shizuku.checkSelfPermission()
+
+    override fun requestPermission(requestCode: Int) {
+        Shizuku.requestPermission(requestCode)
+    }
+
+    override fun executeProcess(args: Array<String>): Int {
+        val binder = Shizuku.getBinder()
+            ?: throw IllegalStateException("Shizuku binder unavailable")
+        val service = IShizukuService.Stub.asInterface(binder)
+            ?: throw IllegalStateException("Shizuku service interface unavailable")
+        val proc = service.newProcess(args, null, null)
+            ?: throw IllegalStateException("Shizuku remote process unavailable")
+        return try {
+            proc.waitFor()
+        } finally {
+            runCatching { proc.destroy() }
+        }
+    }
+}
 
 /**
  * Optional, opt-in non-root privileged quick-settings adapter backed by Shizuku.
@@ -22,8 +54,11 @@ data class ShizukuExecutionOutcome(
  */
 object ShizukuControlAdapter {
     private val optInEnabled = AtomicBoolean(false)
+    internal var runtimeBridge: ShizukuRuntimeBridge = RealShizukuRuntimeBridge
+    internal var packageInstalledCheck: ((Context) -> Boolean)? = null
 
     private const val SHIZUKU_MANAGER_PKG = "moe.shizuku.privileged.api"
+    const val SHIZUKU_PERMISSION_REQUEST_CODE: Int = 9042
 
     private val FIXED_COMMAND_MATRIX: Map<Pair<String, Boolean>, List<String>> = mapOf(
         ("wifi" to true) to listOf("svc", "wifi", "enable"),
@@ -59,10 +94,22 @@ object ShizukuControlAdapter {
         optIn && shizukuInstalled && permissionGranted
 
     fun isShizukuInstalled(context: Context): Boolean {
+        packageInstalledCheck?.let { return it(context) }
         return runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(SHIZUKU_MANAGER_PKG, 0)
             true
+        }.getOrDefault(false)
+    }
+
+    fun requestPermissionIfNeeded(requestCode: Int = SHIZUKU_PERMISSION_REQUEST_CODE): Boolean {
+        return runCatching {
+            if (!runtimeBridge.pingBinder()) return@runCatching false
+            if (runtimeBridge.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                return@runCatching true
+            }
+            runtimeBridge.requestPermission(requestCode)
+            false
         }.getOrDefault(false)
     }
 
@@ -91,10 +138,8 @@ object ShizukuControlAdapter {
             )
         }
         return runCatching {
-            val shizukuCls = Class.forName("rikka.shizuku.Shizuku")
-            val pingOk = (shizukuCls.getMethod("pingBinder").invoke(null) as? Boolean) == true
-            val perm = (shizukuCls.getMethod("checkSelfPermission").invoke(null) as? Int) ==
-                PackageManager.PERMISSION_GRANTED
+            val pingOk = runtimeBridge.pingBinder()
+            val perm = runtimeBridge.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
             if (!isUsable(optIn = true, shizukuInstalled = pingOk, permissionGranted = perm)) {
                 return@runCatching ShizukuExecutionOutcome(
                     attempted = false,
@@ -103,21 +148,13 @@ object ShizukuControlAdapter {
                     detail = "Shizuku binder not active or permission not granted.",
                 )
             }
-            val newProcMethod = shizukuCls.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java,
-            )
-            newProcMethod.isAccessible = true
-            val proc = newProcMethod.invoke(null, fixedArgs.toTypedArray(), null, null)
-            val exitCode = (proc?.javaClass?.getMethod("waitFor")?.invoke(proc) as? Int) ?: -1
-            if (proc is IBinder || exitCode == 0) {
+            val exitCode = runtimeBridge.executeProcess(fixedArgs.toTypedArray())
+            if (exitCode == 0) {
                 ShizukuExecutionOutcome(
                     attempted = true,
-                    succeeded = exitCode == 0,
+                    succeeded = true,
                     methodUsed = "android_shizuku",
-                    detail = "Executed enum-mapped Shizuku command for '$target' (exit=$exitCode).",
+                    detail = "Executed enum-mapped Shizuku command for '$target' (exit=0).",
                 )
             } else {
                 ShizukuExecutionOutcome(

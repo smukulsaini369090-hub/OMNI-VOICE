@@ -10,7 +10,7 @@ fun computeSemVerCode(verName: String): Int {
     val clean = verName.trim().trimStart('v', 'V').substringBefore('-')
     val parts = clean.split('.').mapNotNull { it.toIntOrNull() }
     val major = parts.getOrElse(0) { 2 }.coerceIn(0, 99)
-    val minor = parts.getOrElse(1) { 6 }.coerceIn(0, 99)
+    val minor = parts.getOrElse(1) { 7 }.coerceIn(0, 99)
     val patch = parts.getOrElse(2) { 0 }.coerceIn(0, 99)
     return (major * 10_000) + (minor * 100) + patch
 }
@@ -22,7 +22,7 @@ val omniVersionName: String = (
     ?.trim()
     ?.trimStart('v', 'V')
     ?.takeIf { it.isNotEmpty() }
-    ?: "2.6.2"
+    ?: "2.7.0"
 
 val omniVersionCode: Int = (
     (project.findProperty("OMNI_VERSION_CODE") as? String)
@@ -149,6 +149,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.ai.edge.litert:litert:1.4.1")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")

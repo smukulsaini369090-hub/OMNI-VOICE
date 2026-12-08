@@ -46,6 +46,7 @@ from core_hub.config import HubSettings
 from core_hub.hub_tools import build_hub_ollama_tools, execute_hub_tool, is_hub_tool
 from core_hub.mcp_router import McpRouter
 from core_hub.routines import (
+    PausedRoutineState,
     RoutineExecutor,
     match_routine,
     normalize_routine_query,
@@ -175,6 +176,13 @@ def format_tool_result_for_speech(
     if tool_result is None:
         return "Done."
     if tool_result.error is not None:
+        if (
+            tool_name == "routine.run"
+            and tool_result.confirmation_challenge is not None
+            and isinstance(tool_result.data, dict)
+            and tool_result.data.get("summary")
+        ):
+            return sanitize_speech_first_reply(str(tool_result.data["summary"]))
         return format_tool_error_for_speech(
             tool_name,
             tool_result.error.message,
@@ -479,6 +487,7 @@ class OfflineTurnResult:
     decision: OfflineLlmDecision
     tool_result: ToolResultEnvelope | None
     tts_pcm_24khz: bytes
+    paused_routine: PausedRoutineState | None = None
 
 
 @runtime_checkable
@@ -910,6 +919,12 @@ class OfflineCircuitBreaker:
         )
         self._opened_at: float | None = self._clock() if settings.local_only_mode else None
         self._consecutive_high_rtt = 0
+        self._paused_routine: PausedRoutineState | None = None
+
+    @property
+    def paused_routine(self) -> PausedRoutineState | None:
+        """Return most recent standalone paused routine state, if any."""
+        return self._paused_routine
 
     @property
     def state(self) -> CircuitState:
@@ -1088,6 +1103,7 @@ class OfflineCircuitBreaker:
                             raw_response=decision.raw_response,
                         )
         tool_result: ToolResultEnvelope | None = None
+        paused_routine_state: PausedRoutineState | None = None
         reply_text = decision.spoken_reply
 
         if decision.tool_name is not None:
@@ -1131,6 +1147,7 @@ class OfflineCircuitBreaker:
                         standalone_executor = RoutineExecutor(memory_store)
 
                         async def _standalone_runner(rec: VoiceRoutineRecord) -> ToolResultEnvelope:
+                            nonlocal paused_routine_state
                             async def _dispatch_standalone(
                                 step_call_id: str,
                                 s_tool: str,
@@ -1186,7 +1203,7 @@ class OfflineCircuitBreaker:
                                     ),
                                 )
 
-                            env, _paused = await standalone_executor.execute_routine(
+                            env, paused = await standalone_executor.execute_routine(
                                 rec,
                                 call_id=f"offline_rtn_{int(time.time() * 1000)}",
                                 source_mode="offline",
@@ -1194,6 +1211,28 @@ class OfflineCircuitBreaker:
                                 emit_ui=lambda _ev: None,
                                 platform=platform,
                             )
+                            if paused is not None:
+                                paused_routine_state = paused
+                                self._paused_routine = paused
+                                updated_data = (
+                                    dict(env.data) if isinstance(env.data, dict) else {}
+                                )
+                                updated_data["paused"] = True
+                                updated_data["pausedStepIndex"] = paused.paused_step_index
+                                updated_data["pausedCallId"] = paused.call_id
+                                updated_data["challengeCallId"] = paused.challenge_call_id
+                                env = env.model_copy(update={"data": updated_data})
+                                _LOGGER.info(
+                                    "offline_fallback.routine_paused_for_tier2",
+                                    routine_id=rec.routine_id,
+                                    routine_name=rec.name,
+                                    paused_step_index=paused.paused_step_index,
+                                    call_id=paused.call_id,
+                                    challenge_call_id=paused.challenge_call_id,
+                                )
+                            else:
+                                paused_routine_state = None
+                                self._paused_routine = None
                             return env
 
                         effective_routine_runner = _standalone_runner
@@ -1267,7 +1306,12 @@ class OfflineCircuitBreaker:
                             ),
                         )
                 if tool_result is not None:
-                    if reply_text:
+                    if (
+                        tool_result.confirmation_challenge is not None
+                        and active_tool == "routine.run"
+                    ):
+                        reply_text = format_tool_result_for_speech(active_tool, tool_result)
+                    elif reply_text:
                         reply_text = sanitize_speech_first_reply(reply_text)
                     else:
                         reply_text = format_tool_result_for_speech(active_tool, tool_result)
@@ -1280,4 +1324,5 @@ class OfflineCircuitBreaker:
             decision=decision,
             tool_result=tool_result,
             tts_pcm_24khz=tts_pcm,
+            paused_routine=paused_routine_state,
         )

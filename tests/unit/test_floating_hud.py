@@ -192,6 +192,94 @@ def test_hud_supersampled_glass_render_and_premul_bgra() -> None:
     assert len(bgra) == geom.width * geom.height * 4
 
 
+def test_hud_dpi_scale_helpers_and_pointer_conversion() -> None:
+    """DPI scale helpers, physical sizing, and physical->DIP pointer math match hit_test_hud."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+
+    assert hud.compute_dpi_scale(96) == 1.0
+    assert hud.compute_dpi_scale(144) == 1.5
+    assert hud.compute_dpi_scale(192) == 2.0
+    assert hud.compute_dpi_scale(0) == 1.0
+    assert hud.compute_dpi_scale(-96) == 1.0
+
+    geom = hud.compute_hud_geometry(hud.HudState(connected=True, fsm_state="IDLE_WAKEWORD"))
+    assert hud.compute_scaled_hud_size(geom, 1.0) == (geom.width, geom.height)
+    assert hud.compute_scaled_hud_size(geom, 1.5) == (
+        round(geom.width * 1.5),
+        round(geom.height * 1.5),
+    )
+    assert hud.compute_scaled_hud_size(geom, 2.0) == (
+        round(geom.width * 2.0),
+        round(geom.height * 2.0),
+    )
+
+    for dpi_scale in (1.5, 2.0):
+        for btn in geom.buttons:
+            dip_cx = (btn.x0 + btn.x1) // 2
+            dip_cy = (btn.y0 + btn.y1) // 2
+            phys_x = round(dip_cx * dpi_scale)
+            phys_y = round(dip_cy * dpi_scale)
+            lx, ly = hud.physical_to_logical_point(phys_x, phys_y, dpi_scale)
+            assert hud.hit_test_hud(geom, lx, ly) == btn.action
+
+    mute_btn = next(b for b in geom.buttons if b.action == "mute")
+    raw_phys_x = round(((mute_btn.x0 + mute_btn.x1) // 2) * 2.0)
+    raw_phys_y = round(((mute_btn.y0 + mute_btn.y1) // 2) * 2.0)
+    assert hud.hit_test_hud(geom, raw_phys_x, raw_phys_y) is None
+
+
+def test_hud_dpi_scaled_surface_and_wm_dpichanged_layout() -> None:
+    """render_hud_surface and WM_DPICHANGED layout scale physically instead of clamping to 1x."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")
+    st = hud.HudState(
+        connected=True,
+        fsm_state="MODEL_SPEAKING",
+        subtitle_role="ASSISTANT",
+        subtitle_text="Verifying crisp High-DPI Win32 rendering.",
+        subtitle_updated_mono=100.0,
+        rms=950.0,
+    )
+    st = hud.advance_hud_visuals(st, now_mono=101.0)
+
+    img_15, geom_15 = hud.render_hud_surface(st, dpi_scale=1.5, now_mono=101.0)
+    assert img_15.size == (round(geom_15.width * 1.5), round(geom_15.height * 1.5))
+
+    img_20, geom_20 = hud.render_hud_surface(st, dpi_scale=2.0, now_mono=101.0)
+    assert img_20.size == (round(geom_20.width * 2.0), round(geom_20.height * 2.0))
+    assert img_20.getpixel((0, 0))[3] == 0
+    assert img_20.getpixel((img_20.width // 2, img_20.height // 2))[3] >= 220
+    assert len(hud.rgba_to_premultiplied_bgra(img_20)) == img_20.width * img_20.height * 4
+
+    new_scale, new_size, new_origin = hud.compute_dpi_changed_layout(
+        new_dpi=192,
+        geom=geom_20,
+        anchor="top_center",
+        work_area=(0, 0, 3840, 2080),
+        suggested_rect=(120, 40, 1000, 300),
+    )
+    assert new_scale == 2.0
+    assert new_size == (round(geom_20.width * 2.0), round(geom_20.height * 2.0))
+    assert new_origin == hud.compute_anchor_origin(
+        "top_center", new_size[0], new_size[1], (0, 0, 3840, 2080)
+    )
+
+    _, _, custom_origin = hud.compute_dpi_changed_layout(
+        new_dpi=144,
+        geom=geom_15,
+        anchor="custom",
+        work_area=(0, 0, 2560, 1400),
+        suggested_rect=(2400, 1300, 3000, 1500),
+    )
+    exp_sz = (round(geom_15.width * 1.5), round(geom_15.height * 1.5))
+    assert custom_origin == hud.clamp_to_work_area(
+        2400, 1300, exp_sz[0], exp_sz[1], (0, 0, 2560, 1400)
+    )
+
+    overlay_src = (REPO_ROOT / "scripts" / "floating_hud.py").read_text(encoding="utf-8")
+    assert "GetDpiForWindow" in overlay_src
+    assert "0x02E0" in overlay_src
+
+
 def test_hud_hub_bridge_dispatches_ws_actions() -> None:
     """HudHubBridge serializes mute, listen, interrupt, and approval responses accurately."""
     hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_test")

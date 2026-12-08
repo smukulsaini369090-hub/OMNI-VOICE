@@ -29,7 +29,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -50,6 +53,172 @@ data class WakeWordUiState(
     val initDiagnostic: String? = null,
 )
 
+internal interface ManagedMcpClient {
+    suspend fun initialize()
+    fun startServerRequestStream(scope: CoroutineScope): Job
+    fun close()
+}
+
+internal interface ManagedAudioWsClient {
+    fun connect()
+    fun close()
+    fun isConnected(): Boolean
+    fun sendBargeIn(): Boolean
+    fun sendUplinkPcm(frame640: ByteArray): Boolean
+    fun sendVisionControl(mode: String): Boolean
+    fun sendVisionFrame(jpegBytes: ByteArray, facing: String): Boolean
+}
+
+internal class HubConnectionCoordinator(
+    private val scope: CoroutineScope,
+    private val tlsClientFactory: (pairedCaPem: String?, sha256: String?) -> OkHttpClient = { pem, sha ->
+        McpStreamableHttpClient.buildDefaultTls13Client(
+            pairedCaPem = pem,
+            expectedSha256Fingerprint = sha,
+        )
+    },
+    private val mcpClientFactory: (mcpUrl: String, bearerToken: String, httpClient: OkHttpClient) -> ManagedMcpClient,
+    private val wsClientFactory: (mcpUrl: String, bearerToken: String, httpClient: OkHttpClient) -> ManagedAudioWsClient,
+    private val onTlsConfigError: () -> Unit = {},
+    private val onServerStreamJobChanged: (Job?) -> Unit = {},
+    private val closeHttpClient: (OkHttpClient) -> Unit = { client ->
+        runCatching {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    },
+) {
+    private val connectMutex = Mutex()
+    private val jobLock = Any()
+    private val connectGeneration = AtomicLong(0L)
+    private val shutdownFlag = AtomicBoolean(false)
+
+    @Volatile
+    private var hubConnectJob: Job? = null
+
+    @Volatile
+    private var currentMcpClient: ManagedMcpClient? = null
+
+    @Volatile
+    private var currentWsClient: ManagedAudioWsClient? = null
+
+    @Volatile
+    private var currentHttpClient: OkHttpClient? = null
+
+    @Volatile
+    private var currentStreamJob: Job? = null
+
+    fun activeAudioWsClient(): ManagedAudioWsClient? = currentWsClient
+
+    fun activeMcpClient(): ManagedMcpClient? = currentMcpClient
+
+    fun activeStreamJob(): Job? = currentStreamJob
+
+    fun configure(
+        mcpUrl: String,
+        bearerToken: String,
+        pairedCaPem: String? = null,
+        caSha256Fingerprint: String? = null,
+    ): Job {
+        return synchronized(jobLock) {
+            if (shutdownFlag.get()) {
+                return@synchronized Job().apply { cancel() }
+            }
+            val gen = connectGeneration.incrementAndGet()
+            val previousJob = hubConnectJob
+            previousJob?.cancel()
+            // Proactively abort any slow in-flight initialize() HTTP call on superseded client.
+            runCatching { currentMcpClient?.close() }
+            val nextJob = scope.launch(Dispatchers.IO) {
+                previousJob?.join()
+                connectMutex.withLock {
+                    if (shutdownFlag.get() || !isActive || connectGeneration.get() != gen) {
+                        return@withLock
+                    }
+                    val newTlsClient = runCatching {
+                        tlsClientFactory(pairedCaPem, caSha256Fingerprint)
+                    }.getOrElse {
+                        if (connectGeneration.get() == gen && !shutdownFlag.get()) {
+                            onTlsConfigError()
+                        }
+                        return@withLock
+                    }
+
+                    teardownActiveConnectionsLocked(nextHttpClient = newTlsClient)
+
+                    if (shutdownFlag.get() || !isActive || connectGeneration.get() != gen) {
+                        closeHttpClient(newTlsClient)
+                        return@withLock
+                    }
+
+                    val newMcp = mcpClientFactory(mcpUrl, bearerToken, newTlsClient)
+                    currentHttpClient = newTlsClient
+                    currentMcpClient = newMcp
+
+                    runCatching { newMcp.initialize() }
+
+                    if (shutdownFlag.get() || !isActive || connectGeneration.get() != gen) {
+                        runCatching { newMcp.close() }
+                        if (currentMcpClient === newMcp) currentMcpClient = null
+                        if (currentHttpClient === newTlsClient) currentHttpClient = null
+                        closeHttpClient(newTlsClient)
+                        return@withLock
+                    }
+
+                    val streamJob = newMcp.startServerRequestStream(scope)
+                    currentStreamJob = streamJob
+                    onServerStreamJobChanged(streamJob)
+
+                    val newWs = wsClientFactory(mcpUrl, bearerToken, newTlsClient)
+                    currentWsClient = newWs
+                    newWs.connect()
+                }
+            }
+            hubConnectJob = nextJob
+            nextJob
+        }
+    }
+
+    private fun teardownActiveConnectionsLocked(nextHttpClient: OkHttpClient?) {
+        currentStreamJob?.cancel()
+        currentStreamJob = null
+        onServerStreamJobChanged(null)
+
+        runCatching { currentMcpClient?.close() }
+        currentMcpClient = null
+
+        runCatching { currentWsClient?.close() }
+        currentWsClient = null
+
+        val previousHttp = currentHttpClient
+        currentHttpClient = nextHttpClient
+        if (previousHttp != null && previousHttp !== nextHttpClient) {
+            closeHttpClient(previousHttp)
+        }
+    }
+
+    fun shutdown() {
+        val jobToCancel = synchronized(jobLock) {
+            shutdownFlag.set(true)
+            connectGeneration.incrementAndGet()
+            hubConnectJob.also { hubConnectJob = null }
+        }
+        jobToCancel?.cancel()
+        currentStreamJob?.cancel()
+        currentStreamJob = null
+        onServerStreamJobChanged(null)
+        runCatching { currentWsClient?.close() }
+        currentWsClient = null
+        runCatching { currentMcpClient?.close() }
+        currentMcpClient = null
+        val client = currentHttpClient
+        currentHttpClient = null
+        if (client != null) {
+            Thread { closeHttpClient(client) }.start()
+        }
+    }
+}
+
 class VoiceForegroundService : Service() {
 
     inner class LocalBinder : Binder() {
@@ -68,16 +237,84 @@ class VoiceForegroundService : Service() {
     private lateinit var audioStreamEngine: AudioStreamEngine
     private lateinit var wakeWordBridge: WakeWordBridge
     private lateinit var toolRegistry: ToolRegistry
-    @Volatile
-    private var mcpClient: McpStreamableHttpClient? = null
-    @Volatile
-    private var audioWsClient: HubAudioWebSocketClient? = null
-    @Volatile
-    private var sharedTlsHttpClient: OkHttpClient? = null
+    private val audioWsClient: ManagedAudioWsClient?
+        get() = hubCoordinator.activeAudioWsClient()
     @Volatile
     private var uplinkLoopJob: Job? = null
     @Volatile
     private var serverRequestStreamJob: Job? = null
+    @Volatile
+    private var hubConnectJob: Job? = null
+    private val hubCoordinator: HubConnectionCoordinator by lazy {
+        HubConnectionCoordinator(
+            scope = serviceScope,
+            mcpClientFactory = { mcpUrl, bearerToken, httpClient ->
+                val realClient = McpStreamableHttpClient(
+                    endpointUrl = mcpUrl,
+                    bearerToken = bearerToken,
+                    httpClient = httpClient,
+                )
+                object : ManagedMcpClient {
+                    override suspend fun initialize() {
+                        realClient.initialize()
+                    }
+
+                    override fun startServerRequestStream(scope: CoroutineScope): Job {
+                        return realClient.startServerRequestStream(toolRegistry, scope)
+                    }
+
+                    override fun close() {
+                        realClient.close(shutdownClient = false)
+                    }
+                }
+            },
+            wsClientFactory = { mcpUrl, bearerToken, httpClient ->
+                val realWs = HubAudioWebSocketClient(
+                    hubBaseOrWsUrl = mcpUrl,
+                    bearerToken = bearerToken,
+                    onDownlinkPcm = { pcm24k ->
+                        audioStreamEngine.enqueuePlayback(pcm24k)
+                    },
+                    onStateChanged = { state, reason ->
+                        wsStatusState.value = state
+                        refreshForegroundNotification()
+                        notifySystemSurfaces(applicationContext)
+                        if (
+                            LanHubDiscoveryManager.shouldAutoRecoverDiscovery(
+                                wsState = state,
+                                errorReason = reason,
+                                pairedCaPem = activePairedCaPem.get(),
+                                caSha256Fingerprint = activeCaSha256.get(),
+                            )
+                        ) {
+                            triggerAutoDiscoveryIfNeeded(reason ?: state.label)
+                        }
+                    },
+                    httpClient = httpClient,
+                    onControlMessage = { rawMsg ->
+                        handleDownlinkControlMessage(rawMsg)
+                    },
+                )
+                object : ManagedAudioWsClient {
+                    override fun connect() = realWs.connect()
+                    override fun close() = realWs.close()
+                    override fun isConnected() = realWs.isConnected()
+                    override fun sendBargeIn() = realWs.sendBargeIn()
+                    override fun sendUplinkPcm(frame640: ByteArray) = realWs.sendUplinkPcm(frame640)
+                    override fun sendVisionControl(mode: String) = realWs.sendVisionControl(mode)
+                    override fun sendVisionFrame(jpegBytes: ByteArray, facing: String) =
+                        realWs.sendVisionFrame(jpegBytes, facing)
+                }
+            },
+            onTlsConfigError = {
+                wsStatusState.value = WsConnectionState.ERROR
+                refreshForegroundNotification()
+            },
+            onServerStreamJobChanged = { job ->
+                serverRequestStreamJob = job
+            },
+        )
+    }
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val lastDiscoveryAttemptMs = AtomicLong(0L)
@@ -268,66 +505,12 @@ class VoiceForegroundService : Service() {
         activePairedCaPem.set(pairedCaPem)
         activeCaSha256.set(caSha256Fingerprint)
         val mcpUrl = deriveMcpEndpointUrl(endpointUrl)
-        serviceScope.launch(Dispatchers.IO) {
-            val sharedTlsClient = runCatching {
-                McpStreamableHttpClient.buildDefaultTls13Client(
-                    pairedCaPem = pairedCaPem,
-                    expectedSha256Fingerprint = caSha256Fingerprint,
-                )
-            }.getOrElse {
-                wsStatusState.value = WsConnectionState.ERROR
-                refreshForegroundNotification()
-                return@launch
-            }
-            val previousClient = sharedTlsHttpClient
-            sharedTlsHttpClient = sharedTlsClient
-            serverRequestStreamJob?.cancel()
-            mcpClient?.close(shutdownClient = false)
-            val client = McpStreamableHttpClient(
-                endpointUrl = mcpUrl,
-                bearerToken = bearerToken,
-                httpClient = sharedTlsClient,
-            )
-            mcpClient = client
-            runCatching { client.initialize() }
-            serverRequestStreamJob = client.startServerRequestStream(toolRegistry, this)
-
-            audioWsClient?.close()
-            if (previousClient != null && previousClient !== sharedTlsClient) {
-                runCatching {
-                    previousClient.dispatcher.executorService.shutdown()
-                    previousClient.connectionPool.evictAll()
-                }
-            }
-            val wsClient = HubAudioWebSocketClient(
-                hubBaseOrWsUrl = mcpUrl,
-                bearerToken = bearerToken,
-                onDownlinkPcm = { pcm24k ->
-                    audioStreamEngine.enqueuePlayback(pcm24k)
-                },
-                onStateChanged = { state, reason ->
-                    wsStatusState.value = state
-                    refreshForegroundNotification()
-                    notifySystemSurfaces(applicationContext)
-                    if (
-                        LanHubDiscoveryManager.shouldAutoRecoverDiscovery(
-                            wsState = state,
-                            errorReason = reason,
-                            pairedCaPem = activePairedCaPem.get(),
-                            caSha256Fingerprint = activeCaSha256.get(),
-                        )
-                    ) {
-                        triggerAutoDiscoveryIfNeeded(reason ?: state.label)
-                    }
-                },
-                httpClient = sharedTlsClient,
-                onControlMessage = { rawMsg ->
-                    handleDownlinkControlMessage(rawMsg)
-                },
-            )
-            audioWsClient = wsClient
-            wsClient.connect()
-        }
+        hubConnectJob = hubCoordinator.configure(
+            mcpUrl = mcpUrl,
+            bearerToken = bearerToken,
+            pairedCaPem = pairedCaPem,
+            caSha256Fingerprint = caSha256Fingerprint,
+        )
     }
 
     private fun registerNetworkChangeCallback() {
@@ -539,27 +722,17 @@ class VoiceForegroundService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
+        hubConnectJob?.cancel()
+        hubConnectJob = null
         serverRequestStreamJob?.cancel()
         serverRequestStreamJob = null
         uplinkLoopJob?.cancel()
         uplinkLoopJob = null
-        serviceScope.cancel()
         runCatching { audioWsClient?.sendVisionControl("off") }
-        audioWsClient?.close()
-        audioWsClient = null
+        hubCoordinator.shutdown()
+        serviceScope.cancel()
         audioStreamEngine.release()
         wakeWordBridge.release()
-        mcpClient?.close(shutdownClient = false)
-        mcpClient = null
-        sharedTlsHttpClient?.let { client ->
-            sharedTlsHttpClient = null
-            Thread {
-                runCatching {
-                    client.dispatcher.executorService.shutdown()
-                    client.connectionPool.evictAll()
-                }
-            }.start()
-        }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

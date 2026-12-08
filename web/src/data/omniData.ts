@@ -181,8 +181,8 @@ export const BENCHMARKS: BenchmarkRow[] = [
     max: "29.2178 ms",
   },
   {
-    stage: "Simulated Full E2E Active Turn",
-    budget: "<= 800 ms SLA",
+    stage: "Simulated Full E2E Active Turn (Local Hot Path + Cloud RTT Baseline)",
+    budget: "<= 800 ms Turn SLA (Synthetic RTT)",
     p50: "550.3404 ms",
     p99: "551.4336 ms",
     max: "551.5533 ms",

@@ -20,6 +20,7 @@ VisionMode = Literal["off", "screen", "camera"]
 ForegroundWindowProvider = Callable[
     [], tuple[str | None, str | None, tuple[int, int, int, int] | None]
 ]
+ForegroundHwndProvider = Callable[[], int | None]
 GrabRegionFn = Callable[[tuple[int, int, int, int]], Image.Image]
 OverlapPrivacyChecker = Callable[[tuple[int, int, int, int], PrivacyFilter], str | None]
 
@@ -171,6 +172,19 @@ def default_foreground_window_bbox() -> tuple[
     return None, None, None
 
 
+def default_foreground_window_hwnd() -> int | None:
+    """Read active foreground window handle (HWND) on Windows, or None on other platforms."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import win32gui
+
+        hwnd = int(win32gui.GetForegroundWindow())
+        return hwnd if hwnd else None
+    except Exception:
+        return None
+
+
 def default_overlapping_private_window(
     target_bbox: tuple[int, int, int, int], privacy_filter: PrivacyFilter
 ) -> str | None:
@@ -183,12 +197,18 @@ def default_overlapping_private_window(
         import win32process
 
         cur_hwnd = int(win32gui.GetForegroundWindow())
+        if not cur_hwnd:
+            return "Foreground window handle unavailable; fail-closed privacy pause"
         seen = 0
-        while cur_hwnd and seen < 64:
+        steps = 0
+        while cur_hwnd and seen < 64 and steps < 256:
             cur_hwnd = int(win32gui.GetWindow(cur_hwnd, win32con.GW_HWNDPREV))
-            seen += 1
-            if not cur_hwnd or not win32gui.IsWindowVisible(cur_hwnd):
+            steps += 1
+            if not cur_hwnd:
+                break
+            if not win32gui.IsWindowVisible(cur_hwnd):
                 continue
+            seen += 1
             rect = win32gui.GetWindowRect(cur_hwnd)
             ov_bbox = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
             if ov_bbox[2] <= ov_bbox[0] or ov_bbox[3] <= ov_bbox[1]:
@@ -207,8 +227,16 @@ def default_overlapping_private_window(
                 proc_name, title
             ).allowed:
                 return f"Occluding sensitive window '{title or proc_name}' overlaps view"
-    except Exception:
-        return None
+        if cur_hwnd:
+            return (
+                "Top-level window enumeration reached 64-window safety limit without completing; "
+                "fail-closed privacy pause"
+            )
+    except Exception as exc:
+        return (
+            f"Overlapping window inspection failed ({type(exc).__name__}); "
+            "fail-closed privacy pause"
+        )
     return None
 
 
@@ -232,14 +260,27 @@ class DesktopScreenGrabber:
         foreground_provider: ForegroundWindowProvider | None = None,
         grab_region: GrabRegionFn | None = None,
         overlap_checker: OverlapPrivacyChecker | None = None,
+        foreground_hwnd_provider: ForegroundHwndProvider | None = None,
     ) -> None:
         self._foreground_provider = foreground_provider or default_foreground_window_bbox
         self._grab_region = grab_region or default_mss_grab
         self._overlap_checker = overlap_checker or (
-            default_overlapping_private_window
+            (lambda b, pf: default_overlapping_private_window(b, pf))
             if self._foreground_provider is default_foreground_window_bbox
             else (lambda _bbox, _pf: None)
         )
+        self._foreground_hwnd_provider = foreground_hwnd_provider or (
+            default_foreground_window_hwnd
+            if self._foreground_provider is default_foreground_window_bbox
+            else (lambda: None)
+        )
+
+    def _read_foreground_state(
+        self,
+    ) -> tuple[str | None, str | None, tuple[int, int, int, int] | None, int | None]:
+        proc_name, window_title, bbox = self._foreground_provider()
+        hwnd = self._foreground_hwnd_provider()
+        return proc_name, window_title, bbox, hwnd
 
     async def capture_frame(
         self,
@@ -250,7 +291,9 @@ class DesktopScreenGrabber:
         max_payload_bytes: int = 524_288,
     ) -> VisionCaptureResult:
         """Verify PrivacyFilter before & after grabbing pixels; return scaled JPEG bytes."""
-        proc_name, window_title, bbox = await asyncio.to_thread(self._foreground_provider)
+        proc_name, window_title, bbox, pre_hwnd = await asyncio.to_thread(
+            self._read_foreground_state
+        )
         decision = privacy_filter.check_window(proc_name, window_title)
         if not decision.allowed:
             return VisionCaptureResult(
@@ -297,8 +340,10 @@ class DesktopScreenGrabber:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-        # Post-capture TOCTOU verification: discard pixels if focus shifted to a private window.
-        post_proc, post_title, _ = await asyncio.to_thread(self._foreground_provider)
+        # Post-capture TOCTOU verification: discard pixels if focus/bounds/overlap shifted.
+        post_proc, post_title, post_bbox, post_hwnd = await asyncio.to_thread(
+            self._read_foreground_state
+        )
         post_decision = privacy_filter.check_window(post_proc, post_title)
         if not post_decision.allowed:
             return VisionCaptureResult(
@@ -307,6 +352,45 @@ class DesktopScreenGrabber:
                 process_name=post_proc or proc_name or "",
                 blocked_reason=post_decision.reason,
                 matched_rule=post_decision.matched_rule,
+            )
+        if pre_hwnd is not None and post_hwnd != pre_hwnd:
+            return VisionCaptureResult(
+                allowed=False,
+                window_title=post_title or window_title or "",
+                process_name=post_proc or proc_name or "",
+                blocked_reason=(
+                    "Foreground window handle changed during capture; fail-closed privacy pause"
+                ),
+                matched_rule="toctou_foreground_hwnd_changed",
+            )
+        if post_bbox != bbox:
+            return VisionCaptureResult(
+                allowed=False,
+                window_title=post_title or window_title or "",
+                process_name=post_proc or proc_name or "",
+                blocked_reason=(
+                    "Foreground window bounds changed during capture; fail-closed privacy pause"
+                ),
+                matched_rule="toctou_foreground_bbox_changed",
+            )
+        if (post_proc or "").strip().lower() != (proc_name or "").strip().lower():
+            return VisionCaptureResult(
+                allowed=False,
+                window_title=post_title or window_title or "",
+                process_name=post_proc or proc_name or "",
+                blocked_reason=(
+                    "Foreground process switched during capture; fail-closed privacy pause"
+                ),
+                matched_rule="toctou_foreground_process_changed",
+            )
+        post_overlap = await asyncio.to_thread(self._overlap_checker, post_bbox, privacy_filter)
+        if post_overlap is not None:
+            return VisionCaptureResult(
+                allowed=False,
+                window_title=post_title or window_title or "",
+                process_name=post_proc or proc_name or "",
+                blocked_reason=post_overlap,
+                matched_rule="occluding_sensitive_window",
             )
 
         width, height, jpeg_bytes = await asyncio.to_thread(

@@ -1,11 +1,15 @@
 package com.omnivoice.spoke
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -33,6 +37,7 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,8 +65,12 @@ class McpStreamableHttpClient(
     private val sessionId = AtomicReference<String?>(null)
     private val requestIdSeq = AtomicInteger(1)
     private val closed = AtomicBoolean(false)
+    private val sseDispatchSemaphore = Semaphore(permits = MAX_CONCURRENT_SSE_CALLS)
+    private val activeCalls = Collections.synchronizedSet(HashSet<Call>())
     @Volatile
     private var serverStreamCall: Call? = null
+    @Volatile
+    private var serverStreamJob: Job? = null
     private val json = Json {
         ignoreUnknownKeys = false
         encodeDefaults = true
@@ -88,7 +97,7 @@ class McpStreamableHttpClient(
                         "clientInfo",
                         buildJsonObject {
                             put("name", "omni-voice-android-spoke")
-                            put("version", "1.0.0")
+                            put("version", BuildConfig.VERSION_NAME)
                         },
                     )
                 },
@@ -182,7 +191,7 @@ class McpStreamableHttpClient(
                         "serverInfo",
                         buildJsonObject {
                             put("name", "omni-voice-android-spoke")
-                            put("version", "1.0.0")
+                            put("version", BuildConfig.VERSION_NAME)
                         },
                     )
                 },
@@ -233,6 +242,7 @@ class McpStreamableHttpClient(
             .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
             .header(HEADER_ACCEPT, ACCEPT_STREAMABLE)
             .header(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION)
+            .header(HEADER_USER_AGENT, USER_AGENT_VALUE)
 
         if (includeSession) {
             val activeSession = sessionId.get()
@@ -241,34 +251,40 @@ class McpStreamableHttpClient(
             }
         }
 
-        httpClient.newCall(builder.build()).execute().use { response ->
-            val code = response.code
-            val headerSession = response.header(HEADER_SESSION_ID)
-            val contentType = response.header(HEADER_CONTENT_TYPE).orEmpty().lowercase()
-            val rawBody = response.body?.string().orEmpty()
+        val call = httpClient.newCall(builder.build())
+        activeCalls.add(call)
+        try {
+            call.execute().use { response ->
+                val code = response.code
+                val headerSession = response.header(HEADER_SESSION_ID)
+                val contentType = response.header(HEADER_CONTENT_TYPE).orEmpty().lowercase()
+                val rawBody = response.body?.string().orEmpty()
 
-            if (code !in 200..299) {
-                throw McpTransportException(
-                    statusCode = code,
-                    message = "MCP Streamable HTTP failed with HTTP $code: $rawBody",
+                if (code !in 200..299) {
+                    throw McpTransportException(
+                        statusCode = code,
+                        message = "MCP Streamable HTTP failed with HTTP $code: $rawBody",
+                    )
+                }
+
+                if (!headerSession.isNullOrBlank()) {
+                    sessionId.set(headerSession)
+                }
+
+                val parsedPayload = if (contentType.contains("text/event-stream")) {
+                    extractLastEventStreamData(rawBody)
+                } else {
+                    rawBody
+                }
+
+                return HttpExchangeResult(
+                    httpStatus = code,
+                    sessionHeader = headerSession,
+                    bodyText = parsedPayload,
                 )
             }
-
-            if (!headerSession.isNullOrBlank()) {
-                sessionId.set(headerSession)
-            }
-
-            val parsedPayload = if (contentType.contains("text/event-stream")) {
-                extractLastEventStreamData(rawBody)
-            } else {
-                rawBody
-            }
-
-            return HttpExchangeResult(
-                httpStatus = code,
-                sessionHeader = headerSession,
-                bodyText = parsedPayload,
-            )
+        } finally {
+            activeCalls.remove(call)
         }
     }
 
@@ -323,8 +339,32 @@ class McpStreamableHttpClient(
         return if (intVal != null && !prim.isString) JsonPrimitive(intVal) else prim
     }
 
+    private suspend fun dispatchSseFrame(frameJson: String, registry: ToolRegistry) {
+        if (closed.get()) return
+        val reply = try {
+            handleIncomingServerCall(frameJson, registry)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return
+        }
+        if (closed.get()) return
+        try {
+            executePost(reply, includeSession = true)
+        } catch (err: McpTransportException) {
+            if (err.statusCode == HTTP_NOT_FOUND) {
+                sessionId.set(null)
+            }
+        } catch (_: IOException) {
+            // Transient reply network/timeout error must not tear down the SSE reader coroutine
+        } catch (_: RuntimeException) {
+            // Prevent unexpected serialization/HTTP errors from crashing the SSE stream
+        }
+    }
+
     fun startServerRequestStream(registry: ToolRegistry, scope: CoroutineScope): Job {
-        return scope.launch(Dispatchers.IO) {
+        serverStreamJob?.cancel()
+        val streamJob = scope.launch(Dispatchers.IO) {
             var backoffMs = 1000L
             while (isActive && !closed.get()) {
                 try {
@@ -337,6 +377,7 @@ class McpStreamableHttpClient(
                         .header(HEADER_AUTHORIZATION, "Bearer $bearerToken")
                         .header(HEADER_ACCEPT, "text/event-stream")
                         .header(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION)
+                        .header(HEADER_USER_AGENT, USER_AGENT_VALUE)
                     sessionId.get()?.takeIf { it.isNotBlank() }?.let { activeSession ->
                         reqBuilder.header(HEADER_SESSION_ID, activeSession)
                     }
@@ -353,27 +394,32 @@ class McpStreamableHttpClient(
                         backoffMs = 1000L
                         val body = response.body ?: return@use
                         body.charStream().buffered().use { reader ->
-                            val dataBuf = StringBuilder()
-                            while (isActive && !closed.get()) {
-                                val line = reader.readLine() ?: break
-                                if (line.isBlank()) {
-                                    if (dataBuf.isNotEmpty()) {
-                                        val frameJson = dataBuf.toString().trim()
-                                        dataBuf.clear()
-                                        if (frameJson.isNotEmpty()) {
-                                            val reply = handleIncomingServerCall(frameJson, registry)
-                                            if (reply != null) {
-                                                executePost(reply, includeSession = true)
+                            supervisorScope {
+                                val dataBuf = StringBuilder()
+                                while (isActive && !closed.get()) {
+                                    val line = reader.readLine() ?: break
+                                    if (line.isBlank()) {
+                                        if (dataBuf.isNotEmpty()) {
+                                            val frameJson = dataBuf.toString().trim()
+                                            dataBuf.clear()
+                                            if (frameJson.isNotEmpty()) {
+                                                launch(Dispatchers.IO) {
+                                                    sseDispatchSemaphore.withPermit {
+                                                        dispatchSseFrame(frameJson, registry)
+                                                    }
+                                                }
                                             }
                                         }
+                                    } else if (line.startsWith("data:")) {
+                                        if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                        dataBuf.append(line.removePrefix("data:").trimStart())
                                     }
-                                } else if (line.startsWith("data:")) {
-                                    if (dataBuf.isNotEmpty()) dataBuf.append('\n')
-                                    dataBuf.append(line.removePrefix("data:").trimStart())
                                 }
                             }
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: IOException) {
                     // Exponential backoff retry below when spoke remains active
                 } catch (_: RuntimeException) {
@@ -387,14 +433,20 @@ class McpStreamableHttpClient(
                 }
             }
         }
+        serverStreamJob = streamJob
+        return streamJob
     }
 
     @JvmOverloads
     fun close(shutdownClient: Boolean = false) {
         closed.set(true)
         sessionId.set(null)
+        serverStreamJob?.cancel()
+        serverStreamJob = null
         serverStreamCall?.cancel()
         serverStreamCall = null
+        val pendingCalls = synchronized(activeCalls) { activeCalls.toList() }
+        pendingCalls.forEach { runCatching { it.cancel() } }
         if (shutdownClient) {
             httpClient.dispatcher.executorService.shutdown()
             httpClient.connectionPool.evictAll()
@@ -408,9 +460,12 @@ class McpStreamableHttpClient(
         const val HEADER_ACCEPT: String = "Accept"
         const val HEADER_PROTOCOL_VERSION: String = "MCP-Protocol-Version"
         const val HEADER_SESSION_ID: String = "Mcp-Session-Id"
+        const val HEADER_USER_AGENT: String = "User-Agent"
+        val USER_AGENT_VALUE: String = "OmniVoice-AndroidSpoke/${BuildConfig.VERSION_NAME}"
         const val CONTENT_TYPE_JSON: String = "application/json"
         const val ACCEPT_STREAMABLE: String = "application/json, text/event-stream"
         private const val HTTP_NOT_FOUND: Int = 404
+        private const val MAX_CONCURRENT_SSE_CALLS: Int = 4
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -530,7 +585,11 @@ class McpStreamableHttpClient(
                 .readTimeout(10, TimeUnit.SECONDS)
                 .build()
             try {
-                val request = Request.Builder().url("$base/pairing/ca.crt").get().build()
+                val request = Request.Builder()
+                    .url("$base/pairing/ca.crt")
+                    .header(HEADER_USER_AGENT, USER_AGENT_VALUE)
+                    .get()
+                    .build()
                 client.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         throw McpTransportException(resp.code, "CA fetch failed: HTTP ${resp.code}")
@@ -567,7 +626,10 @@ class McpStreamableHttpClient(
             val client = buildDefaultTls13Client(pairedCaPem, expectedSha256Fingerprint)
             val startNs = System.nanoTime()
             try {
-                val reqBuilder = Request.Builder().url("$base/health").get()
+                val reqBuilder = Request.Builder()
+                    .url("$base/health")
+                    .header(HEADER_USER_AGENT, USER_AGENT_VALUE)
+                    .get()
                 if (!bearerToken.isNullOrBlank()) {
                     reqBuilder.header(HEADER_AUTHORIZATION, "Bearer ${bearerToken.trim()}")
                 }

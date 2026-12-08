@@ -11,6 +11,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="omni-ui-token" content="__OMNI_UI_TOKEN__">
   <title>OMNI-VOICE Floating HUD</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <style>
@@ -496,6 +497,17 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
       let activeHeadphoneId = null;
       let subtitleClearTimer = null;
 
+      function getUiSessionToken() {
+        const meta = typeof document.querySelector === "function"
+          ? document.querySelector('meta[name="omni-ui-token"]')
+          : null;
+        if (!meta) return "";
+        const raw = typeof meta.getAttribute === "function"
+          ? meta.getAttribute("content")
+          : meta.content;
+        return String(raw || "").trim();
+      }
+
       const islandEl = document.getElementById("hud-island");
       const orbEl = document.getElementById("hud-orb");
       const stateEl = document.getElementById("hud-state-label");
@@ -718,7 +730,9 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
         clearTimeout(reconnectTimer);
         if (unloaded) return;
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(proto + "//" + window.location.host + "/ws/ui");
+        const uiTok = getUiSessionToken();
+        const wsQuery = uiTok ? ("?ui_token=" + encodeURIComponent(uiTok)) : "";
+        const ws = new WebSocket(proto + "//" + window.location.host + "/ws/ui" + wsQuery);
         socket = ws;
 
         ws.onopen = () => {
@@ -855,8 +869,16 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
 """
 
 
-def render_floating_hud_html(version: str | None = None) -> str:
+def render_floating_hud_html(
+    version: str | None = None,
+    ui_token: str | None = None,
+) -> str:
     """Return self-contained Spatial Dark Glassmorphism Dynamic-Island HUD HTML."""
     resolved = (version if version is not None else get_app_version()).strip().lstrip("vV")
     safe_ver = html.escape(resolved or "0.0.0", quote=True)
-    return FLOATING_HUD_HTML.replace("__OMNI_VERSION__", safe_ver)
+    safe_tok = html.escape((ui_token or "").strip(), quote=True)
+    return (
+        FLOATING_HUD_HTML.replace("__OMNI_VERSION__", safe_ver).replace(
+            "__OMNI_UI_TOKEN__", safe_tok
+        )
+    )

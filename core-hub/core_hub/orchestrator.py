@@ -448,7 +448,7 @@ class OmniOrchestrator:
         self._turn_tool_locks: dict[str, asyncio.Lock] = {}
         self._aux_tasks: set[asyncio.Future[Any]] = set()
         self._cancelled_call_ids: dict[str, None] = {}
-        self._pending_challenge: PendingTier2Challenge | None = None
+        self._pending_challenges: deque[PendingTier2Challenge] = deque(maxlen=8)
         self._desktop_audio_engine: Any | None = None
         self._pending_headphone_switch: HeadphoneSwitchRequest | None = None
         self._declined_headphone_keys: set[str] = set()
@@ -584,8 +584,13 @@ class OmniOrchestrator:
 
     @property
     def pending_challenge(self) -> PendingTier2Challenge | None:
-        """Return currently pending Tier-2 confirmation challenge, if any."""
-        return self._pending_challenge
+        """Return the head pending Tier-2 confirmation challenge, if any."""
+        return self._pending_challenges[0] if self._pending_challenges else None
+
+    @property
+    def pending_challenges(self) -> tuple[PendingTier2Challenge, ...]:
+        """Return all queued Tier-2 confirmation challenges in FIFO order."""
+        return tuple(self._pending_challenges)
 
     @property
     def pending_headphone_switch(self) -> HeadphoneSwitchRequest | None:
@@ -927,7 +932,7 @@ class OmniOrchestrator:
     def build_ui_snapshot(self) -> dict[str, Any]:
         """Build complete current state payload pushed on /ws/ui connect and updates."""
         self._expire_pending_headphone_sync()
-        pending = self._pending_challenge
+        pending = self.pending_challenge
         tier2_payload: dict[str, Any] | None = None
         if pending is not None:
             tier2_payload = {
@@ -1550,6 +1555,93 @@ class OmniOrchestrator:
         self._emit_accessibility_readback(
             f"Confirmation required: {challenge.summary}. Say confirm or cancel."
         )
+
+    def _clear_paused_routine_for_call_id(self, call_id: str) -> None:
+        if (
+            self._paused_routine is not None
+            and call_id in {self._paused_routine.call_id, self._paused_routine.challenge_call_id}
+        ):
+            self._clear_paused_routine(cancelled=True)
+
+    def _prune_stale_challenges_locked(self) -> bool:
+        if not self._pending_challenges:
+            return False
+        now_ms = self._wall_clock_ms()
+        prev_head = self._pending_challenges[0]
+        kept: deque[PendingTier2Challenge] = deque(maxlen=self._pending_challenges.maxlen)
+        removed: list[PendingTier2Challenge] = []
+        for ch in self._pending_challenges:
+            if ch.call_id in self._cancelled_call_ids or now_ms > ch.challenge.expires_at_epoch_ms:
+                removed.append(ch)
+            else:
+                kept.append(ch)
+        if not removed:
+            return False
+        self._pending_challenges = kept
+        for ch in removed:
+            self._clear_paused_routine_for_call_id(ch.call_id)
+            self._emit_ui_event(
+                {"type": "tier2_resolved", "approved": False, "toolName": ch.tool_name}
+            )
+        new_head = self.pending_challenge
+        if new_head is not None and new_head is not prev_head:
+            self._emit_tier2_challenge_event(new_head.tool_name, new_head.challenge)
+        return True
+
+    def _enqueue_pending_challenge_locked(self, item: PendingTier2Challenge) -> bool:
+        """Append a Tier-2 challenge to the bounded FIFO deque, returning True if it is head."""
+        self._prune_stale_challenges_locked()
+        if any(
+            existing.challenge.nonce == item.challenge.nonce or existing.call_id == item.call_id
+            for existing in self._pending_challenges
+        ):
+            return False
+        max_len = self._pending_challenges.maxlen or 8
+        head_changed = len(self._pending_challenges) == 0
+        if len(self._pending_challenges) >= max_len:
+            dropped = self._pending_challenges.popleft()
+            _LOGGER.warning(
+                "orchestrator.tier2_queue_overflow_dropped_oldest",
+                dropped_call_id=dropped.call_id,
+                dropped_tool_name=dropped.tool_name,
+                incoming_call_id=item.call_id,
+                incoming_tool_name=item.tool_name,
+                max_pending=max_len,
+            )
+            self._clear_paused_routine_for_call_id(dropped.call_id)
+            self._emit_ui_event(
+                {
+                    "type": "tier2_resolved",
+                    "approved": False,
+                    "toolName": dropped.tool_name,
+                }
+            )
+            head_changed = True
+        self._pending_challenges.append(item)
+        if head_changed:
+            head = self._pending_challenges[0]
+            self._emit_tier2_challenge_event(head.tool_name, head.challenge)
+        return head_changed
+
+    def _reject_head_challenge_locked(
+        self,
+        *,
+        clear_paused: bool = True,
+        emit_promotion: bool = True,
+    ) -> PendingTier2Challenge | None:
+        if not self._pending_challenges:
+            return None
+        pending = self._pending_challenges.popleft()
+        if clear_paused:
+            self._clear_paused_routine_for_call_id(pending.call_id)
+        self._emit_ui_event(
+            {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
+        )
+        if emit_promotion:
+            next_head = self.pending_challenge
+            if next_head is not None:
+                self._emit_tier2_challenge_event(next_head.tool_name, next_head.challenge)
+        return pending
 
     def set_muted(self, muted: bool) -> bool:
         """Set software microphone mute gate and push UI state snapshot."""
@@ -2390,7 +2482,7 @@ class OmniOrchestrator:
         """Cancel background tasks and close Live client, MCP router, and SQLite store."""
         self._closing = True
         self._cancel_headphone_timeout()
-        self._pending_challenge = None
+        self._pending_challenges.clear()
         self._pending_headphone_switch = None
         with contextlib.suppress(Exception):
             await self._flush_pending_live_assistant_turn()
@@ -3022,13 +3114,13 @@ class OmniOrchestrator:
         hp_action: tuple[bool, str, bool] | None = None
         async with self._challenge_lock:
             if origin in _TRUSTED_MIC_ORIGINS and self._wake_word.matches_sleep_phrase(transcript):
-                self._pending_challenge = None
+                self._pending_challenges.clear()
                 self._clear_paused_routine(cancelled=True)
                 self._fsm.handle_sleep_phrase()
                 self.emit_state_snapshot()
                 return True
 
-            pending = self._pending_challenge
+            pending = self.pending_challenge
             if pending is None:
                 if origin in _TRUSTED_MIC_ORIGINS:
                     self._reset_turn_tool_loop_guard()
@@ -3060,7 +3152,7 @@ class OmniOrchestrator:
                 return False
             return bool(hp_res.get("ok"))
 
-        if self._pending_challenge is None and origin in _TRUSTED_MIC_ORIGINS:
+        if self.pending_challenge is None and origin in _TRUSTED_MIC_ORIGINS:
             vision_cmd = parse_vision_voice_command(transcript)
             if vision_cmd is not None:
                 await self.set_vision_mode(vision_cmd, source="voice")
@@ -3082,7 +3174,7 @@ class OmniOrchestrator:
                 return True
 
         async with self._challenge_lock:
-            pending = self._pending_challenge
+            pending = self.pending_challenge
             if pending is None:
                 return False
             now_ms = self._wall_clock_ms()
@@ -3090,20 +3182,12 @@ class OmniOrchestrator:
                 pending.call_id in self._cancelled_call_ids
                 or now_ms > pending.challenge.expires_at_epoch_ms
             ):
-                self._pending_challenge = None
-                self._clear_paused_routine(cancelled=True)
-                self._emit_ui_event(
-                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-                )
+                self._reject_head_challenge_locked()
                 self.emit_state_snapshot()
                 return False
 
             if self._matches_tier2_negative(transcript) and origin in _TRUSTED_MIC_ORIGINS:
-                self._pending_challenge = None
-                self._clear_paused_routine(cancelled=True)
-                self._emit_ui_event(
-                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-                )
+                self._reject_head_challenge_locked()
                 self.emit_state_snapshot()
                 return False
 
@@ -3133,10 +3217,7 @@ class OmniOrchestrator:
                         target_may_have_unsaved_state=pending.target_may_have_unsaved_state,
                     )
                 )
-                self._pending_challenge = None
-                self._emit_ui_event(
-                    {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-                )
+                self._reject_head_challenge_locked(clear_paused=False)
                 self.emit_state_snapshot()
                 return False
 
@@ -3159,12 +3240,15 @@ class OmniOrchestrator:
                     target_may_have_unsaved_state=pending.target_may_have_unsaved_state,
                 )
             )
-            self._pending_challenge = None
+            self._pending_challenges.popleft()
             if not decision.allowed or pending.call_id in self._cancelled_call_ids:
-                self._clear_paused_routine(cancelled=True)
+                self._clear_paused_routine_for_call_id(pending.call_id)
                 self._emit_ui_event(
                     {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
                 )
+                next_head = self.pending_challenge
+                if next_head is not None:
+                    self._emit_tier2_challenge_event(next_head.tool_name, next_head.challenge)
                 self.emit_state_snapshot()
                 return False
 
@@ -3192,9 +3276,12 @@ class OmniOrchestrator:
                 "toolName": pending.tool_name,
             }
         )
+        next_head = self.pending_challenge
+        if next_head is not None:
+            self._emit_tier2_challenge_event(next_head.tool_name, next_head.challenge)
         self.emit_state_snapshot()
         if pending.call_id in self._cancelled_call_ids:
-            self._clear_paused_routine(cancelled=True)
+            self._clear_paused_routine_for_call_id(pending.call_id)
             _LOGGER.info(
                 "orchestrator.suppressed_cancelled_tier2_response",
                 call_id=pending.call_id,
@@ -3245,16 +3332,17 @@ class OmniOrchestrator:
             }
         )
         is_sleep = self._wake_word.matches_sleep_phrase(cleaned)
-        pending = self._pending_challenge
         now_ms = self._wall_clock_ms()
-        if pending is not None and now_ms > pending.challenge.expires_at_epoch_ms:
-            self._pending_challenge = None
-            self._clear_paused_routine(cancelled=True)
-            self._emit_ui_event(
-                {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
-            )
-            self.emit_state_snapshot()
-            pending = None
+        head = self.pending_challenge
+        if head is not None and (
+            head.call_id in self._cancelled_call_ids
+            or now_ms > head.challenge.expires_at_epoch_ms
+        ):
+            async with self._challenge_lock:
+                pruned = self._prune_stale_challenges_locked()
+            if pruned:
+                self.emit_state_snapshot()
+        pending = self.pending_challenge
 
         if is_sleep or (
             pending is not None
@@ -3436,39 +3524,42 @@ class OmniOrchestrator:
             policy_args.pop("confirmationNonce", None)
             policy_args.pop("confirmation_nonce", None)
 
-        existing = self._pending_challenge
-        if effective_nonce is None and existing is not None:
+        if effective_nonce is None:
             now_ms = self._wall_clock_ms()
             incoming_digest = canonical_action_digest(
                 tool_name, policy_args, platform=target_platform
             )
-            if (
-                now_ms <= existing.challenge.expires_at_epoch_ms
-                and existing.call_id not in self._cancelled_call_ids
-                and existing.tool_name == tool_name
-                and existing.challenge.action_digest == incoming_digest
-            ):
-                return ToolResultEnvelope(
-                    ok=False,
-                    tool_name=tool_name,
-                    platform=target_platform,
-                    security_tier=SecurityTier.TIER_2,
-                    scheduling=SchedulingPolicy.INTERRUPT,
-                    latency_ms=0.0,
-                    quarantined=False,
-                    data=None,
-                    error=ToolError(
-                        code=ToolErrorCode.POLICY_TIER_2_REQUIRED,
-                        message=(
-                            f"Confirmation already pending for {tool_name}: "
-                            f"{existing.challenge.summary}. Speak 'yes'/'haan' to confirm "
-                            f"or 'no'/'nahi' to cancel."
-                        ),
-                        retryable=True,
-                        remediation_hint="Speak confirmation within 15 seconds",
-                    ),
-                    confirmation_challenge=existing.challenge,
-                )
+            async with self._challenge_lock:
+                if self._prune_stale_challenges_locked():
+                    self.emit_state_snapshot()
+                for existing in self._pending_challenges:
+                    if (
+                        now_ms <= existing.challenge.expires_at_epoch_ms
+                        and existing.call_id not in self._cancelled_call_ids
+                        and existing.tool_name == tool_name
+                        and existing.challenge.action_digest == incoming_digest
+                    ):
+                        return ToolResultEnvelope(
+                            ok=False,
+                            tool_name=tool_name,
+                            platform=target_platform,
+                            security_tier=SecurityTier.TIER_2,
+                            scheduling=SchedulingPolicy.INTERRUPT,
+                            latency_ms=0.0,
+                            quarantined=False,
+                            data=None,
+                            error=ToolError(
+                                code=ToolErrorCode.POLICY_TIER_2_REQUIRED,
+                                message=(
+                                    f"Confirmation already pending for {tool_name}: "
+                                    f"{existing.challenge.summary}. Speak 'yes'/'haan' to confirm "
+                                    f"or 'no'/'nahi' to cancel."
+                                ),
+                                retryable=True,
+                                remediation_hint="Speak confirmation within 15 seconds",
+                            ),
+                            confirmation_challenge=existing.challenge,
+                        )
 
         req = PolicyEvaluationRequest(
             tool_name=tool_name,
@@ -3491,21 +3582,23 @@ class OmniOrchestrator:
             and decision.challenge is not None
             and effective_call_id not in self._cancelled_call_ids
         ):
-            self._pending_challenge = PendingTier2Challenge(
-                challenge=decision.challenge,
-                tool_name=tool_name,
-                args=dict(policy_args),
-                platform=target_platform,
-                call_id=effective_call_id,
-                actor=effective_actor,
-                foreground_process=fg_proc,
-                foreground_window_title=fg_title,
-                resolved_target_label=target_label,
-                target_app_allowlisted=self._target_app_allowlisted,
-                target_may_have_unsaved_state=self._target_may_have_unsaved_state,
-                source_mode=effective_source_mode,
-            )
-            self._emit_tier2_challenge_event(tool_name, decision.challenge)
+            async with self._challenge_lock:
+                self._enqueue_pending_challenge_locked(
+                    PendingTier2Challenge(
+                        challenge=decision.challenge,
+                        tool_name=tool_name,
+                        args=dict(policy_args),
+                        platform=target_platform,
+                        call_id=effective_call_id,
+                        actor=effective_actor,
+                        foreground_process=fg_proc,
+                        foreground_window_title=fg_title,
+                        resolved_target_label=target_label,
+                        target_app_allowlisted=self._target_app_allowlisted,
+                        target_may_have_unsaved_state=self._target_may_have_unsaved_state,
+                        source_mode=effective_source_mode,
+                    )
+                )
             self.emit_state_snapshot()
 
         if not decision.allowed:
@@ -3574,27 +3667,31 @@ class OmniOrchestrator:
                         "confirmation_challenge": challenge,
                     }
                 )
-            self._pending_challenge = PendingTier2Challenge(
-                challenge=challenge,
-                tool_name=tool_name,
-                args=dict(clean_args),
-                platform=target_platform,
-                call_id=effective_call_id,
-                actor=effective_actor,
-                foreground_process=fg_proc,
-                foreground_window_title=fg_title,
-                resolved_target_label=(
-                    err_summary if tool_name == "ui.click" else target_label
-                ),
-                target_app_allowlisted=(
-                    False if tool_name == "app.launch" else self._target_app_allowlisted
-                ),
-                target_may_have_unsaved_state=(
-                    True if tool_name == "app.focus" else self._target_may_have_unsaved_state
-                ),
-                source_mode="live",
-            )
-            self._emit_tier2_challenge_event(tool_name, challenge)
+            async with self._challenge_lock:
+                self._enqueue_pending_challenge_locked(
+                    PendingTier2Challenge(
+                        challenge=challenge,
+                        tool_name=tool_name,
+                        args=dict(clean_args),
+                        platform=target_platform,
+                        call_id=effective_call_id,
+                        actor=effective_actor,
+                        foreground_process=fg_proc,
+                        foreground_window_title=fg_title,
+                        resolved_target_label=(
+                            err_summary if tool_name == "ui.click" else target_label
+                        ),
+                        target_app_allowlisted=(
+                            False if tool_name == "app.launch" else self._target_app_allowlisted
+                        ),
+                        target_may_have_unsaved_state=(
+                            True
+                            if tool_name == "app.focus"
+                            else self._target_may_have_unsaved_state
+                        ),
+                        source_mode=effective_source_mode,
+                    )
+                )
             self.emit_state_snapshot()
         self._emit_ui_event(
             {
@@ -3810,15 +3907,29 @@ class OmniOrchestrator:
                 self._tool_tasks.pop(call_id, None)
 
     def _cancel_tool_calls(self, call_ids: list[str]) -> None:
+        cancelled_set = set(call_ids)
+        if (
+            self._paused_routine is not None
+            and self._paused_routine.call_id in cancelled_set
+        ):
+            cancelled_set.add(self._paused_routine.challenge_call_id)
+            self._mark_call_cancelled(self._paused_routine.challenge_call_id)
+
+        prev_head = self.pending_challenge
+        removed_challenges: list[PendingTier2Challenge] = []
+        if cancelled_set and self._pending_challenges:
+            kept: deque[PendingTier2Challenge] = deque(maxlen=self._pending_challenges.maxlen)
+            for ch in self._pending_challenges:
+                if ch.call_id in cancelled_set:
+                    removed_challenges.append(ch)
+                else:
+                    kept.append(ch)
+            self._pending_challenges = kept
+
         for cid in call_ids:
             self._mark_call_cancelled(cid)
             self._mcp_router.cancel_tool_call(cid)
             self._mcp_router.cancel_tool_call(f"{cid}_confirmed")
-            if (
-                self._pending_challenge is not None
-                and self._pending_challenge.call_id == cid
-            ):
-                self._pending_challenge = None
             if (
                 self._paused_routine is not None
                 and cid in {self._paused_routine.call_id, self._paused_routine.challenge_call_id}
@@ -3828,6 +3939,16 @@ class OmniOrchestrator:
             task = self._tool_tasks.get(cid)
             if task is not None and not task.done():
                 task.cancel()
+
+        if removed_challenges:
+            for removed in removed_challenges:
+                self._emit_ui_event(
+                    {"type": "tier2_resolved", "approved": False, "toolName": removed.tool_name}
+                )
+            new_head = self.pending_challenge
+            if new_head is not None and new_head is not prev_head:
+                self._emit_tier2_challenge_event(new_head.tool_name, new_head.challenge)
+            self.emit_state_snapshot()
 
     async def handle_live_message(self, msg: types.LiveServerMessage) -> None:
         """Process one LiveServerMessage: audio, transcripts, resumption, tools, cancellations."""
@@ -3875,7 +3996,7 @@ class OmniOrchestrator:
                 in_text = sc.input_transcription.text
                 if in_text.strip():
                     pending_active = (
-                        self._pending_challenge is not None
+                        self.pending_challenge is not None
                         and (
                             self._matches_tier2_affirmative(in_text)
                             or self._matches_tier2_negative(in_text)
@@ -4101,23 +4222,48 @@ class OmniOrchestrator:
                 and str(result.decision.arguments.get("action") or "").strip().lower() != "list"
             ):
                 self._emit_ui_event({"type": "routines_updated"})
-            if tr.confirmation_challenge is not None and tr.tool_name != "routine.run":
-                async with self._challenge_lock:
-                    self._pending_challenge = PendingTier2Challenge(
-                        challenge=tr.confirmation_challenge,
-                        tool_name=tr.tool_name,
-                        args=dict(result.decision.arguments),
-                        platform=tr.platform,
-                        call_id=f"offline_t2_{int(time.time() * 1000)}",
-                        actor=f"ollama:{self._model_router.select_ollama_model()}",
-                        foreground_process=self._foreground_process,
-                        foreground_window_title=self._foreground_window_title,
-                        resolved_target_label=self._resolved_target_label,
-                        target_app_allowlisted=self._target_app_allowlisted,
-                        target_may_have_unsaved_state=self._target_may_have_unsaved_state,
-                        source_mode="offline",
+            if result.paused_routine is not None and self._paused_routine is None:
+                self._paused_routine = result.paused_routine
+            if tr.confirmation_challenge is not None and (
+                tr.tool_name != "routine.run" or result.paused_routine is not None
+            ):
+                ch_tool = tr.tool_name
+                ch_args = dict(result.decision.arguments)
+                ch_platform = tr.platform
+                ch_call_id = f"offline_t2_{uuid.uuid4().hex[:12]}"
+                if tr.tool_name == "routine.run" and result.paused_routine is not None:
+                    paused_rt = result.paused_routine
+                    paused_step = paused_rt.routine.steps[paused_rt.paused_step_index]
+                    step_plat, clean_step_args = resolve_target_platform_and_clean_args(
+                        dict(paused_step.arguments),
+                        default_platform=tr.platform,
+                        explicit_platform=(
+                            OsPlatform(paused_step.target_platform)
+                            if paused_step.target_platform != "host"
+                            else None
+                        ),
                     )
-                self._emit_tier2_challenge_event(tr.tool_name, tr.confirmation_challenge)
+                    ch_tool = paused_step.tool_name
+                    ch_args = clean_step_args
+                    ch_platform = step_plat
+                    ch_call_id = paused_rt.challenge_call_id
+                async with self._challenge_lock:
+                    self._enqueue_pending_challenge_locked(
+                        PendingTier2Challenge(
+                            challenge=tr.confirmation_challenge,
+                            tool_name=ch_tool,
+                            args=ch_args,
+                            platform=ch_platform,
+                            call_id=ch_call_id,
+                            actor=f"ollama:{self._model_router.select_ollama_model()}",
+                            foreground_process=self._foreground_process,
+                            foreground_window_title=self._foreground_window_title,
+                            resolved_target_label=self._resolved_target_label,
+                            target_app_allowlisted=self._target_app_allowlisted,
+                            target_may_have_unsaved_state=self._target_may_have_unsaved_state,
+                            source_mode="offline",
+                        )
+                    )
             self._emit_ui_event(
                 {
                     "type": "tool_event",

@@ -140,14 +140,16 @@ if (-not $SmokeOnly) {
 }
 
 # Start local Ollama daemon if installed and not already listening
-$ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
-if ($null -ne $ollamaCmd) {
-    try {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 -ErrorAction Stop
-    } catch {
-        Write-Host "Starting local Ollama daemon..."
-        Start-Process -FilePath $ollamaCmd.Source -ArgumentList "serve" -WindowStyle Hidden -ErrorAction Stop
-        Start-Sleep -Seconds 2
+if (-not $env:OMNI_SKIP_OLLAMA_START) {
+    $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
+    if ($null -ne $ollamaCmd) {
+        try {
+            $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 -ErrorAction Stop
+        } catch {
+            Write-Host "Starting local Ollama daemon..."
+            Start-Process -FilePath $ollamaCmd.Source -ArgumentList "serve" -WorkingDirectory $env:TEMP -WindowStyle Hidden -ErrorAction Stop
+            Start-Sleep -Seconds 2
+        }
     }
 }
 
@@ -156,6 +158,21 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
     throw "Virtual environment missing at $venvPython. Run 'uv sync --all-groups' first."
 }
 # Windows startup hygiene: run scripts against existing .venv directly (or 'uv run --no-sync') to avoid wheel uninstall file locks.
+
+function Invoke-VenvPythonQuiet {
+    param([Parameter(Mandatory = $true)][string[]]$ArgsList)
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $venvPython @ArgsList 2>$null
+        return [pscustomobject]@{
+            ExitCode = $LASTEXITCODE
+            Output   = if ($null -ne $output) { ($output | Out-String).Trim() } else { "" }
+        }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
 
 if (-not $SkipHealthCheck) {
     Write-Host "Running OMNI-VOICE pre-flight health check..."
@@ -196,8 +213,8 @@ $caPath = Join-Path $RepoRoot "certs/ca.crt"
 $requiresTls = ($EnableTls -or -not $isLoopbackHost)
 if ($requiresTls) {
     $env:OMNI_TLS_ENABLED = "true"
-    & $venvPython -c "from pathlib import Path; from core_hub.pairing import ensure_pairing_tls_certs; ensure_pairing_tls_certs(Path('certs'))" 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $tlsSync = Invoke-VenvPythonQuiet -ArgsList @("-c", "from pathlib import Path; from core_hub.pairing import ensure_pairing_tls_certs; ensure_pairing_tls_certs(Path('certs'))")
+    if ($tlsSync.ExitCode -ne 0) {
         Write-Warning "Auto-sync of certs/ encountered an error; checking existing cert files..."
     }
 }
@@ -210,10 +227,30 @@ if ($useTls -and (Test-Path -LiteralPath $caPath -PathType Leaf) -and -not $env:
     $env:OMNI_CA_CERT_PATH = $caPath
 }
 
+$pairingTokenPath = Join-Path (Join-Path $RepoRoot "data") "pairing_token.bin"
 if (-not $env:OMNI_MCP_BEARER_TOKEN -and -not $dotEnvKeys.ContainsKey("OMNI_MCP_BEARER_TOKEN")) {
-    $persistedTok = & $venvPython -c "from pathlib import Path; from core_hub.secret_store import load_or_create_persistent_bearer_token; print(load_or_create_persistent_bearer_token(Path('data/pairing_token.bin')))" 2>$null
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($persistedTok)) {
-        $env:OMNI_MCP_BEARER_TOKEN = $persistedTok.Trim()
+    if (Test-Path -LiteralPath $pairingTokenPath -PathType Leaf) {
+        $tokProbe = Invoke-VenvPythonQuiet -ArgsList @(
+            "-c",
+            "import sys; from pathlib import Path; from core_hub.secret_store import read_persistent_bearer_token; tok = read_persistent_bearer_token(Path(sys.argv[1])); print(tok or '')",
+            $pairingTokenPath
+        )
+        if ($tokProbe.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($tokProbe.Output)) {
+            $env:OMNI_MCP_BEARER_TOKEN = $tokProbe.Output
+        } else {
+            Write-Warning "Transient error reading existing pairing token at '$pairingTokenPath'; preserving file without minting an ephemeral token."
+        }
+    } else {
+        $tokProbe = Invoke-VenvPythonQuiet -ArgsList @(
+            "-c",
+            "import sys; from pathlib import Path; from core_hub.secret_store import load_or_create_persistent_bearer_token; print(load_or_create_persistent_bearer_token(Path(sys.argv[1])))",
+            $pairingTokenPath
+        )
+        if ($tokProbe.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($tokProbe.Output)) {
+            $env:OMNI_MCP_BEARER_TOKEN = $tokProbe.Output
+        } else {
+            Write-Warning "Could not initialize persistent pairing token at '$pairingTokenPath'; skipping ephemeral token generation."
+        }
     }
 }
 
@@ -243,8 +280,12 @@ function Wait-HubHealthReady {
         Start-Sleep -Milliseconds 350
         try {
             if ($TargetUrl.StartsWith("https://")) {
-                & $venvPython -c "import os, ssl, urllib.request; ca = os.environ.get('OMNI_CA_CERT_PATH'); ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context(); r = urllib.request.urlopen('$healthUri', context=ctx, timeout=1.5); raise SystemExit(0 if r.status == 200 else 1)" 2>$null
-                if ($LASTEXITCODE -eq 0) { return $true }
+                $probeRes = Invoke-VenvPythonQuiet -ArgsList @(
+                    "-c",
+                    "import os, ssl, sys, urllib.request; ca = os.environ.get('OMNI_CA_CERT_PATH'); ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context(); r = urllib.request.urlopen(sys.argv[1], context=ctx, timeout=1.5); raise SystemExit(0 if r.status == 200 else 1)",
+                    $healthUri
+                )
+                if ($probeRes.ExitCode -eq 0) { return $true }
             } else {
                 $resp = Invoke-WebRequest -Uri $healthUri -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
                 if ($resp.StatusCode -eq 200) { return $true }
@@ -256,12 +297,26 @@ function Wait-HubHealthReady {
     return $false
 }
 
+function Get-StartupErrorDetail {
+    param([Parameter(Mandatory = $true)][string]$LogPath)
+    if (Test-Path -LiteralPath $LogPath -PathType Leaf) {
+        $tailLines = @(Get-Content -LiteralPath $LogPath -Tail 20 -ErrorAction SilentlyContinue)
+        $tailText = ($tailLines -join "`n").Trim()
+        if ($tailText) {
+            return " Log: $LogPath`n--- startup_error.log ---`n$tailText"
+        }
+    }
+    return " Log: $LogPath"
+}
+
 if ($Tray) {
-    if (-not $env:OMNI_MCP_BEARER_TOKEN -and -not $dotEnvKeys.ContainsKey("OMNI_MCP_BEARER_TOKEN")) {
-        $randBytes = New-Object byte[] 32
-        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-        try { $rng.GetBytes($randBytes) } finally { $rng.Dispose() }
-        $env:OMNI_MCP_BEARER_TOKEN = [Convert]::ToBase64String($randBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    $logsDir = Join-Path $RepoRoot "logs"
+    if (-not (Test-Path -LiteralPath $logsDir -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $logsDir -Force -ErrorAction Stop
+    }
+    $startupErrorLog = Join-Path $logsDir "startup_error.log"
+    if (Test-Path -LiteralPath $startupErrorLog -PathType Leaf) {
+        Remove-Item -LiteralPath $startupErrorLog -Force -ErrorAction SilentlyContinue
     }
     $venvPythonw = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
     $trayPy = if (Test-Path -LiteralPath $venvPythonw) { $venvPythonw } else { $venvPython }
@@ -281,9 +336,17 @@ if ($Tray) {
     }
     Write-Host "Starting OMNI-VOICE in Windows System Tray mode ($consoleUrl)..."
     $quotedTrayArgs = Join-QuotedProcessArgs -Values $trayArgs
-    $trayProc = Start-Process -FilePath $trayPy -ArgumentList $quotedTrayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -PassThru -ErrorAction Stop
-    if (-not (Wait-HubHealthReady -TargetUrl $healthProbeBaseUrl -ChildProcess $trayProc)) {
-        throw "OMNI-VOICE Tray/Hub failed to become healthy at ${healthProbeBaseUrl}health within timeout."
+    $trayProc = Start-Process -FilePath $trayPy -ArgumentList $quotedTrayArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden -RedirectStandardError $startupErrorLog -PassThru -ErrorAction Stop
+    $trayReady = $false
+    try {
+        $trayReady = Wait-HubHealthReady -TargetUrl $healthProbeBaseUrl -ChildProcess $trayProc
+    } catch {
+        $logDetail = Get-StartupErrorDetail -LogPath $startupErrorLog
+        throw "$($_.Exception.Message)$logDetail"
+    }
+    if (-not $trayReady) {
+        $logDetail = Get-StartupErrorDetail -LogPath $startupErrorLog
+        throw "OMNI-VOICE Tray/Hub failed to become healthy at ${healthProbeBaseUrl}health within timeout.$logDetail"
     }
     exit 0
 }

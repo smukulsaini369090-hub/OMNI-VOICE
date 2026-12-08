@@ -553,6 +553,59 @@ def clamp_to_work_area(
     return min(max(x, left), max_x), min(max(y, top), max_y)
 
 
+def compute_dpi_scale(dpi: int | float) -> float:
+    """Convert Win32 DPI (96 == 1.0x) into a safe scale multiplier."""
+    try:
+        val = float(dpi)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 1.0
+    return max(1.0, min(4.0, val / 96.0))
+
+
+def compute_scaled_hud_size(geom: HudGeometry, dpi_scale: float) -> tuple[int, int]:
+    """Compute physical pixel HUD surface dimensions from 1x DIP geometry."""
+    eff = float(dpi_scale) if math.isfinite(dpi_scale) and dpi_scale > 0.0 else 1.0
+    eff = max(1.0, min(4.0, eff))
+    return max(1, round(geom.width * eff)), max(1, round(geom.height * eff))
+
+
+def physical_to_logical_point(
+    lx: int | float,
+    ly: int | float,
+    dpi_scale: float,
+) -> tuple[int, int]:
+    """Convert physical client pointer coordinates into 1x logical DIP coordinates."""
+    eff = float(dpi_scale) if math.isfinite(dpi_scale) and dpi_scale > 0.0 else 1.0
+    eff = max(1.0, min(4.0, eff))
+    return round(float(lx) / eff), round(float(ly) / eff)
+
+
+def compute_dpi_changed_layout(
+    *,
+    new_dpi: int | float,
+    geom: HudGeometry,
+    anchor: str,
+    work_area: tuple[int, int, int, int],
+    suggested_rect: tuple[int, int, int, int] | None = None,
+) -> tuple[float, tuple[int, int], tuple[int, int]]:
+    """Compute updated DPI scale, physical dimensions, and origin on WM_DPICHANGED."""
+    new_scale = compute_dpi_scale(new_dpi)
+    phys_w, phys_h = compute_scaled_hud_size(geom, new_scale)
+    if anchor == "custom" and suggested_rect is not None:
+        origin = clamp_to_work_area(
+            suggested_rect[0],
+            suggested_rect[1],
+            phys_w,
+            phys_h,
+            work_area,
+        )
+    else:
+        origin = compute_anchor_origin(anchor, phys_w, phys_h, work_area)
+    return new_scale, (phys_w, phys_h), origin
+
+
 class HudLayoutStore:
     """Persistent atomic JSON store for HUD position and contrast preferences."""
 
@@ -752,12 +805,19 @@ def render_hud_surface(
     hover_action: str | None = None,
     pressed_action: str | None = None,
     scale: int = 2,
+    dpi_scale: float = 1.0,
     now_mono: float | None = None,
 ) -> tuple[Image.Image, HudGeometry]:
     """Render supersampled Spatial Dark Glassmorphism HUD surface and hit-test map."""
     now = time.monotonic() if now_mono is None else float(now_mono)
     geom = compute_hud_geometry(state)
-    s = max(1, min(3, scale))
+    eff_dpi = (
+        max(1.0, min(4.0, float(dpi_scale)))
+        if math.isfinite(dpi_scale) and dpi_scale > 0.0
+        else 1.0
+    )
+    min_super = math.ceil(eff_dpi) if eff_dpi.is_integer() else math.ceil(eff_dpi) + 1
+    s = max(1, min(4, max(scale, min_super)))
     w_px = geom.width * s
     h_px = geom.height * s
     base_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
@@ -1022,8 +1082,9 @@ def render_hud_surface(
             )
 
     img = Image.alpha_composite(Image.alpha_composite(base_img, overlay_img), fg_img)
-    if s > 1:
-        img = img.resize((geom.width, geom.height), Image.Resampling.LANCZOS)
+    target_w, target_h = compute_scaled_hud_size(geom, eff_dpi)
+    if img.size != (target_w, target_h):
+        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
     return img, geom
 
 
@@ -1064,6 +1125,7 @@ class HudHubBridge:
         bearer_token: str = "",
         ca_cert_path: Path | None = None,
         on_state_changed: Callable[[HudState], None] | None = None,
+        token_loader: Callable[[], str] | None = None,
     ) -> None:
         raw_url = hub_url.strip().rstrip("/")
         parsed = urlsplit(raw_url)
@@ -1077,6 +1139,7 @@ class HudHubBridge:
         self._hub_url = raw_url
         self._parsed_hub_url = parsed
         self._bearer_token = bearer_token.strip()
+        self._token_loader = token_loader
         self._ca_cert_path = ca_cert_path
         self._on_state_changed = on_state_changed
         self._lock = threading.Lock()
@@ -1103,6 +1166,14 @@ class HudHubBridge:
         """Return latest synchronized HudState snapshot."""
         with self._lock:
             return self._state
+
+    def _current_auth_headers(self) -> dict[str, str] | None:
+        if not self._bearer_token and self._token_loader is not None:
+            with contextlib.suppress(Exception):
+                loaded = self._token_loader().strip()
+                if loaded:
+                    self._bearer_token = loaded
+        return {"Authorization": f"Bearer {self._bearer_token}"} if self._bearer_token else None
 
     def _ws_uri(self) -> str:
         parsed = self._parsed_hub_url
@@ -1170,11 +1241,7 @@ class HudHubBridge:
             except Exception as exc:
                 _LOGGER.debug("hud.ws_send_failed", error=type(exc).__name__)
         if rest_action is not None:
-            headers = (
-                {"Authorization": f"Bearer {self._bearer_token}"}
-                if self._bearer_token
-                else {}
-            )
+            headers = self._current_auth_headers() or {}
             with contextlib.suppress(Exception):
                 self._http.post(
                     f"{self._hub_url}/admin/control",
@@ -1184,7 +1251,7 @@ class HudHubBridge:
 
     def poll_health_once(self) -> bool:
         """Fetch /health once to update HUD state immediately when WS is connecting."""
-        headers = {"Authorization": f"Bearer {self._bearer_token}"} if self._bearer_token else {}
+        headers = self._current_auth_headers() or {}
         try:
             resp = self._http.get(f"{self._hub_url}/health", headers=headers)
             if resp.status_code == 200:
@@ -1199,12 +1266,8 @@ class HudHubBridge:
     def run_loop(self) -> None:
         """Maintain persistent /ws/ui connection with exponential backoff."""
         backoff = 0.6
-        headers = (
-            {"Authorization": f"Bearer {self._bearer_token}"}
-            if self._bearer_token
-            else None
-        )
         while not self._stop_event.is_set():
+            headers = self._current_auth_headers()
             try:
                 with ws_connect(
                     self._ws_uri(),
@@ -1505,9 +1568,37 @@ def _run_win32_overlay(
     with contextlib.suppress(AttributeError):
         user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+    with contextlib.suppress(AttributeError):
+        user32.GetDpiForWindow.argtypes = [wt.HWND]
+        user32.GetDpiForWindow.restype = wt.UINT
+    with contextlib.suppress(AttributeError):
+        user32.GetDpiForSystem.argtypes = []
+        user32.GetDpiForSystem.restype = wt.UINT
+    user32.SetWindowPos.argtypes = [
+        wt.HWND,
+        wt.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wt.UINT,
+    ]
+    user32.SetWindowPos.restype = wt.BOOL
 
     with contextlib.suppress(Exception):
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+
+    def _query_window_dpi(hwnd: int) -> int:
+        if hwnd:
+            with contextlib.suppress(Exception, AttributeError):
+                win_dpi = int(user32.GetDpiForWindow(hwnd))
+                if win_dpi > 0:
+                    return win_dpi
+        with contextlib.suppress(Exception, AttributeError):
+            sys_dpi = int(user32.GetDpiForSystem())
+            if sys_dpi > 0:
+                return sys_dpi
+        return 96
 
     anim_flag = wt.BOOL(1)
     with contextlib.suppress(Exception):
@@ -1516,6 +1607,7 @@ def _run_win32_overlay(
 
     cfg = layout_store.load()
     hwnd_holder: list[int] = [0]
+    dpi_scale_ref: list[float] = [compute_dpi_scale(_query_window_dpi(0))]
     render_state_ref: list[HudState] = [
         replace(bridge.state, high_contrast=cfg.high_contrast, reduced_motion=os_reduced_motion)
     ]
@@ -1532,8 +1624,11 @@ def _run_win32_overlay(
     arrow_cursor = user32.LoadCursorW(0, ctypes.c_void_p(32512))
     hand_cursor = user32.LoadCursorW(0, ctypes.c_void_p(32649))
 
-    def _current_work_area() -> tuple[int, int, int, int]:
-        hmon = user32.MonitorFromPoint(_Point(pos_ref[0][0], pos_ref[0][1]), 2)
+    def _current_work_area(
+        ref_pt: tuple[int, int] | None = None,
+    ) -> tuple[int, int, int, int]:
+        pt = ref_pt if ref_pt is not None else pos_ref[0]
+        hmon = user32.MonitorFromPoint(_Point(pt[0], pt[1]), 2)
         mi = _MonitorInfo()
         mi.cbSize = ctypes.sizeof(_MonitorInfo)
         if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
@@ -1541,10 +1636,11 @@ def _run_win32_overlay(
             return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
         return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
 
+    init_w, init_h = compute_scaled_hud_size(geom_ref[0], dpi_scale_ref[0])
     pos_ref[0] = compute_anchor_origin(
         cfg.anchor,
-        geom_ref[0].width,
-        geom_ref[0].height,
+        init_w,
+        init_h,
         _current_work_area(),
         custom_x=cfg.x,
         custom_y=cfg.y,
@@ -1566,6 +1662,7 @@ def _run_win32_overlay(
             if cur_st.approval is not None
             else None
         )
+        dpi_scale = dpi_scale_ref[0]
         sig: tuple[Any, ...] = (
             cur_st.connected,
             cur_st.fsm_state,
@@ -1582,6 +1679,7 @@ def _run_win32_overlay(
             hover_ref[0],
             pressed_ref[0],
             pos_ref[0],
+            dpi_scale,
         )
         if not force and last_render_sig_ref[0] == sig:
             return
@@ -1592,13 +1690,15 @@ def _run_win32_overlay(
             hover_action=hover_ref[0],
             pressed_action=pressed_ref[0],
             scale=2,
+            dpi_scale=dpi_scale,
         )
+        phys_w, phys_h = img.size
         geom_ref[0] = geom
         if not dragging_ref[0]:
             pos_ref[0] = compute_anchor_origin(
                 cfg.anchor,
-                geom.width,
-                geom.height,
+                phys_w,
+                phys_h,
                 _current_work_area(),
                 custom_x=cfg.x,
                 custom_y=cfg.y,
@@ -1612,8 +1712,8 @@ def _run_win32_overlay(
         try:
             bmi = _BitmapInfo()
             bmi.bmiHeader.biSize = ctypes.sizeof(_BitmapInfoHeader)
-            bmi.bmiHeader.biWidth = geom.width
-            bmi.bmiHeader.biHeight = -geom.height
+            bmi.bmiHeader.biWidth = phys_w
+            bmi.bmiHeader.biHeight = -phys_h
             bmi.bmiHeader.biPlanes = 1
             bmi.bmiHeader.biBitCount = 32
             bmi.bmiHeader.biCompression = 0  # BI_RGB
@@ -1625,7 +1725,7 @@ def _run_win32_overlay(
             old_obj = gdi32.SelectObject(mem_dc, hbmp)
             dst_pt = _Point(pos_ref[0][0], pos_ref[0][1])
             src_pt = _Point(0, 0)
-            sz = _Size(geom.width, geom.height)
+            sz = _Size(phys_w, phys_h)
             blend = _BlendFunction(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
             user32.UpdateLayeredWindow(
                 hwnd,
@@ -1704,6 +1804,34 @@ def _run_win32_overlay(
                 return 0
             _redraw(force=False)
             return 0
+        if msg == 0x02E0:  # WM_DPICHANGED
+            new_dpi = int(wp & 0xFFFF)
+            if new_dpi <= 0:
+                new_dpi = _query_window_dpi(hwnd)
+            suggested_rect: tuple[int, int, int, int] | None = None
+            if lp:
+                rc = ctypes.cast(lp, ctypes.POINTER(wt.RECT)).contents
+                suggested_rect = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            ref_pt = (suggested_rect[0], suggested_rect[1]) if suggested_rect else None
+            new_scale, (phys_w, phys_h), new_origin = compute_dpi_changed_layout(
+                new_dpi=new_dpi,
+                geom=geom_ref[0],
+                anchor=cfg.anchor,
+                work_area=_current_work_area(ref_pt),
+                suggested_rect=suggested_rect,
+            )
+            dpi_scale_ref[0] = new_scale
+            pos_ref[0] = new_origin
+            if cfg.anchor == "custom":
+                cfg = replace(cfg, x=new_origin[0], y=new_origin[1])
+                layout_store.save(cfg)
+            with contextlib.suppress(Exception):
+                user32.SetWindowPos(
+                    hwnd, 0, new_origin[0], new_origin[1], phys_w, phys_h, 0x0014
+                )
+            last_render_sig_ref[0] = None
+            _redraw(force=True)
+            return 0
         if msg == 0x0200:  # WM_MOUSEMOVE
             lx, ly = _xy_from_lparam(lp)
             if dragging_ref[0]:
@@ -1713,12 +1841,13 @@ def _run_win32_overlay(
                 dy = abs(cur.y - drag_start_pt_ref[0][1])
                 if dx > 4 or dy > 4:
                     drag_moved_ref[0] = True
+                phys_w, phys_h = compute_scaled_hud_size(geom_ref[0], dpi_scale_ref[0])
                 nx, ny = clamp_to_work_area(
                     cur.x - drag_offset_ref[0][0],
                     cur.y - drag_offset_ref[0][1],
-                    geom_ref[0].width,
-                    geom_ref[0].height,
-                    _current_work_area(),
+                    phys_w,
+                    phys_h,
+                    _current_work_area((cur.x, cur.y)),
                 )
                 pos_ref[0] = (nx, ny)
                 _redraw()
@@ -1727,7 +1856,8 @@ def _run_win32_overlay(
                 tme = _TrackMouseEvent(ctypes.sizeof(_TrackMouseEvent), 0x00000002, hwnd, 0)
                 user32.TrackMouseEvent(ctypes.byref(tme))
                 tme_active_ref[0] = True
-            hit = hit_test_hud(geom_ref[0], lx, ly)
+            dip_x, dip_y = physical_to_logical_point(lx, ly, dpi_scale_ref[0])
+            hit = hit_test_hud(geom_ref[0], dip_x, dip_y)
             if hit != hover_ref[0]:
                 hover_ref[0] = hit
                 _redraw()
@@ -1741,7 +1871,8 @@ def _run_win32_overlay(
             return 0
         if msg == 0x0201:  # WM_LBUTTONDOWN
             lx, ly = _xy_from_lparam(lp)
-            hit = hit_test_hud(geom_ref[0], lx, ly)
+            dip_x, dip_y = physical_to_logical_point(lx, ly, dpi_scale_ref[0])
+            hit = hit_test_hud(geom_ref[0], dip_x, dip_y)
             if hit is not None:
                 pressed_ref[0] = hit
                 _redraw()
@@ -1765,14 +1896,16 @@ def _run_win32_overlay(
                 return 0
             was_pressed = pressed_ref[0]
             pressed_ref[0] = None
-            hit = hit_test_hud(geom_ref[0], lx, ly)
+            dip_x, dip_y = physical_to_logical_point(lx, ly, dpi_scale_ref[0])
+            hit = hit_test_hud(geom_ref[0], dip_x, dip_y)
             if was_pressed and hit == was_pressed:
                 bridge.send_action(hit)
             _redraw()
             return 0
         if msg == 0x0203:  # WM_LBUTTONDBLCLK
             lx, ly = _xy_from_lparam(lp)
-            if hit_test_hud(geom_ref[0], lx, ly) is None:
+            dip_x, dip_y = physical_to_logical_point(lx, ly, dpi_scale_ref[0])
+            if hit_test_hud(geom_ref[0], dip_x, dip_y) is None:
                 webbrowser.open(f"{hub_url.rstrip('/')}/")
             return 0
         if msg == 0x0205:  # WM_RBUTTONUP
@@ -1805,8 +1938,8 @@ def _run_win32_overlay(
         style,
         pos_ref[0][0],
         pos_ref[0][1],
-        geom_ref[0].width,
-        geom_ref[0].height,
+        init_w,
+        init_h,
         0,
         0,
         hinst,
@@ -1815,6 +1948,20 @@ def _run_win32_overlay(
     if not hwnd:
         return 1
     hwnd_holder[0] = int(hwnd)
+    dpi_scale_ref[0] = compute_dpi_scale(_query_window_dpi(hwnd_holder[0]))
+    actual_w, actual_h = compute_scaled_hud_size(geom_ref[0], dpi_scale_ref[0])
+    pos_ref[0] = compute_anchor_origin(
+        cfg.anchor,
+        actual_w,
+        actual_h,
+        _current_work_area(),
+        custom_x=cfg.x,
+        custom_y=cfg.y,
+    )
+    with contextlib.suppress(Exception):
+        user32.SetWindowPos(
+            hwnd, 0, pos_ref[0][0], pos_ref[0][1], actual_w, actual_h, 0x0014
+        )
 
     def _notify_redraw(_st: HudState) -> None:
         user32.PostMessageW(hwnd, 0x0401, 0, 0)
@@ -1862,6 +2009,7 @@ def main(argv: list[str] | None = None) -> int:
         hub_url=args.hub_url,
         bearer_token=bearer,
         ca_cert_path=resolved_ca,
+        token_loader=lambda: _resolve_hud_token(repo_root),
     )
     return _run_win32_overlay(
         bridge=bridge,

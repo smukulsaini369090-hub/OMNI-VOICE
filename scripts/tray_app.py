@@ -62,11 +62,11 @@ def resolve_local_tray_version(pyproject_path: Path | None = None) -> str:
                 ver = project_tbl.get("version")
                 if isinstance(ver, str) and ver.strip():
                     return ver.strip().lstrip("vV")
-    return "2.6.0"
+    return "2.7.0"
 
 
 def parse_semver_tuple(raw: str) -> tuple[int, int, int]:
-    """Parse 'v2.6.0' or '2.6.0-rc1' into comparable (major, minor, patch) ints."""
+    """Parse 'v2.7.0' or '2.7.0-rc1' into comparable (major, minor, patch) ints."""
     cleaned = raw.strip().lstrip("vV").split("-", 1)[0]
     parts: list[int] = []
     for seg in cleaned.split(".")[:3]:

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.util
 import ipaddress
 import json
+import os
 import re
 import shutil
+import socket
 import subprocess  # noqa: S404
 import sys
 from pathlib import Path
@@ -304,6 +307,135 @@ async def test_health_check_masks_keys_and_verifies_subsystems(
     assert report["ollama"]["selectedModel"] == "qwen2.5:3b"
     assert report["windowsMcpSpoke"]["ok"] is True
     assert report["windowsMcpSpoke"]["toolCount"] == 21
+
+
+def _assert_ps1_parse_file_clean(ps1_path: Path) -> None:
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps_exe is None:
+        return
+    parse_cmd = (
+        "$errs = $null; $tokens = $null; "
+        "$null = [System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{ps1_path}', [ref]$tokens, [ref]$errs); "
+        "if ($errs -and $errs.Count -gt 0) { "
+        "$errs | ForEach-Object { Write-Error $_.ToString() }; exit 1 "
+        "}"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [ps_exe, "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"Parser::ParseFile failed: {proc.stderr}\n{proc.stdout}"
+
+
+def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
+    tmp_path: Path,
+) -> None:
+    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.7.0."""
+    ps1_path = REPO_ROOT / "start_omni_voice.ps1"
+    raw_bytes = ps1_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf"), "start_omni_voice.ps1 must not have UTF-8 BOM"
+    script_text = raw_bytes.decode("utf-8")
+
+    assert "RandomNumberGenerator" not in script_text
+    assert "read_persistent_bearer_token" in script_text
+    assert "startup_error.log" in script_text
+    assert "-RedirectStandardError" in script_text
+    assert "&&" not in script_text
+    _assert_ps1_parse_file_clean(ps1_path)
+
+    tray_path = REPO_ROOT / "scripts" / "tray_app.py"
+    spec = importlib.util.spec_from_file_location("omni_tray_ops_ver_test", tray_path)
+    assert spec is not None and spec.loader is not None
+    tray_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = tray_mod
+    spec.loader.exec_module(tray_mod)
+    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.7.0"
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if sys.platform == "win32" and ps_exe is not None:
+        sandbox = tmp_path / "ps_sandbox"
+        (sandbox / ".venv" / "Scripts").mkdir(parents=True)
+        (sandbox / "data").mkdir(parents=True)
+        (sandbox / "core-hub" / "core_hub").mkdir(parents=True)
+        (sandbox / "scripts").mkdir(parents=True)
+
+        shutil.copy2(ps1_path, sandbox / "start_omni_voice.ps1")
+        shutil.copy2(REPO_ROOT / ".venv" / "pyvenv.cfg", sandbox / ".venv" / "pyvenv.cfg")
+        shutil.copy2(
+            REPO_ROOT / ".venv" / "Scripts" / "python.exe",
+            sandbox / ".venv" / "Scripts" / "python.exe",
+        )
+
+        sentinel_bytes = b"PERSISTED_PAIRING_TOKEN_BLOB_DO_NOT_OVERWRITE"
+        (sandbox / "data" / "pairing_token.bin").write_bytes(sentinel_bytes)
+
+        (sandbox / "core-hub" / "core_hub" / "__init__.py").write_text("", encoding="utf-8")
+        (sandbox / "core-hub" / "core_hub" / "secret_store.py").write_text(
+            (
+                "import sys\n"
+                "def read_persistent_bearer_token(_path):\n"
+                "    sys.stderr.write('transient read failure\\n')\n"
+                "    raise RuntimeError('transient dpapi read error')\n"
+                "def load_or_create_persistent_bearer_token(_path):\n"
+                "    raise AssertionError('must not overwrite existing pairing_token.bin')\n"
+            ),
+            encoding="utf-8",
+        )
+        (sandbox / "scripts" / "tray_app.py").write_text(
+            (
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "Path(__file__).resolve().parents[1].joinpath('observed_token.txt').write_text(\n"
+                "    os.environ.get('OMNI_MCP_BEARER_TOKEN', ''), encoding='utf-8'\n"
+                ")\n"
+                "sys.stderr.write('SIMULATED_TRAY_BOOT_FAILURE_STDERR\\n')\n"
+                "sys.stderr.flush()\n"
+                "raise SystemExit(17)\n"
+            ),
+            encoding="utf-8",
+        )
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            free_port = int(sock.getsockname()[1])
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "OMNI_MCP_BEARER_TOKEN"}
+        clean_env["OMNI_SKIP_OLLAMA_START"] = "1"
+        proc = subprocess.run(  # noqa: S603
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(sandbox / "start_omni_voice.ps1"),
+                "-Tray",
+                "-SkipHealthCheck",
+                "-NoAudio",
+                "-NoHud",
+                "-Port",
+                str(free_port),
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=25,
+        )
+        assert proc.returncode != 0
+        assert (sandbox / "data" / "pairing_token.bin").read_bytes() == sentinel_bytes
+        assert (sandbox / "observed_token.txt").read_text(encoding="utf-8") == ""
+        err_log = sandbox / "logs" / "startup_error.log"
+        assert err_log.is_file(), "logs/startup_error.log must be created on -Tray launch"
+        combined = proc.stdout + "\n" + proc.stderr
+        assert "startup_error.log" in combined
+        assert "SIMULATED_TRAY_BOOT_FAILURE_STDERR" in combined
+        assert "SIMULATED_TRAY_BOOT_FAILURE_STDERR" in err_log.read_text(encoding="utf-8")
 
 
 def test_start_omni_voice_ps1_parses_cleanly_and_references_hub() -> None:

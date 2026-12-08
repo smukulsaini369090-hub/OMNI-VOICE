@@ -5,7 +5,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 
 <p align="center">
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.6.2-0A7EA4" alt="Version v2.6.2" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.7.0-0A7EA4" alt="Version v2.7.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
@@ -26,13 +26,14 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 - **Zero-Downtime Offline Circuit Breaker & Clean Cloud Recovery:** When `LOCAL_ONLY_MODE=true`, the network drops, or sustained heartbeat RTT exceeds `1500 ms`, `OfflineCircuitBreaker` fails over automatically to a loopback-enforced local stack (**`faster-whisper` INT8** + **`Ollama`** + **`piper-tts` / Windows SAPI**), probing cloud RTT every **20 seconds** (`set_local_only(False)` closes cleanly with `force_recover=True`) while enforcing the exact same `PolicyEngine` and MCP tool bus.
 - **Smart Headphone Hot-Plug Detection & Self-Healing Audio Recovery:** `TopologyMonitor` (`audio_pipeline/device_topology.py`) detects wired/USB headsets and Bluetooth audio endpoints with `1.2 s` debounce, protects Bluetooth A2DP stereo quality without downgrading to low-bitrate HFP, offers a 20-second voice/UI confirmation without hijacking laptop speakers, pins speakers cleanly on decline until unplugged, gates click/pop settling (`400 ms`), and recovers COM WASAPI endpoint changes via stability-gated backoff.
 - **7-state FSM (`< 100 ms` Barge-In Audio Pipeline):** Deterministic `640 B` (`20 ms`) `16 kHz` capture frames pass through AEC/NS/AGC, `openWakeWord` ONNX (`< 2%` idle CPU), and `Silero VAD` ONNX. Playback runs over a lock-free SPSC `RingBufferPCM` (`24 kHz`), flushing in `< 50 ms`, halting audio output in `< 100 ms`, and cancelling in-flight `NON_BLOCKING` tools on `BidiGenerateContentToolCallCancellation`.
-- **Universal 21-Tool MCP (`2025-03-26`) Cross-Platform Spokes:** Same-host desktop spokes (`Windows`, `macOS`, `Linux`) run over local `stdio` JSON-RPC 2.0; the Android 14+ companion connects over **TLS 1.3 Streamable HTTP (`/mcp`)** with `Mcp-Session-Id` + Bearer/mTLS auth and a dedicated binary `/ws/audio` WebSocket. Legacy `/sse` is disabled and returns HTTP `410 Gone`.
+- **Universal 21-Tool MCP (`2025-03-26`) Cross-Device Reverse Mesh & 5 Built-in Hub Tools:** Same-host desktop spokes (`Windows`, `macOS`, `Linux`) run over local `stdio` JSON-RPC 2.0, while paired Android 14+ spokes connect over **TLS 1.3 Streamable HTTP (`/mcp`)** with `ReverseMcpSessionTransport` push (`device.list_spokes`, per-step `targetPlatform` routing, device-bound Tier-2 nonces, and dedicated binary `/ws/audio`). Legacy `/sse` is disabled and returns HTTP `410 Gone`.
+- **Saved Multi-Step Voice Routines (`routine.run`, `routine.manage`, `routines.py`):** Persists bilingual Hinglish/English voice routines in SQLite WAL (`targetPlatform` per step across Windows & Android) with an Operator Console Visual Routine Builder, save-time Tier-3 policy guard, and mid-routine Tier-2 voice confirmation pause/resume.
 - **Devanagari / Hinglish / English Tier-2 Confirmations & Zero-Lie Anti-Bluff Guard:** Supports multilingual spoken confirmation/cancellation for sensitive actions (`system.power`, radio kill-switches, `input.dictate(pressEnter=true)`) with `ACTION_NOT_EXECUTED_YET` tool receipt guardrails so unexecuted actions are never claimed as complete.
 - **SQLite WAL Memory, Self-Service Settings & Accessibility Mode:** `SessionResumptionConfig` handles, `memory.remember`/`memory.recall`, Operator Console **Settings & Policies** (Weather City/Coordinates, Custom HTTPS RSS Feeds, Tier-1 App Allowlist, Additive Privacy Blocklist, plus **Accessibility & Hotkeys** with High Contrast, `100%`/`115%`/`130%` scaling, Verbose Audio Readback, and live-rebound hotkeys) persist in SQLite WAL (`data/omni_voice.db`) and hot-reload without restarting the Hub.
 - **Zero-Friction Setup Wizard, Encrypted Key Vault, Tray Watchdog & QR Auto-Certs:** First-run **Setup & Diagnostics** drawer encrypts pasted Gemini keys at rest in Windows DPAPI / POSIX `0600` AES-GCM (`data/vault.bin`, `core_hub/secret_store.py`), 1-click **Pair Android** auto-mints SAN-matched ECDSA P-256 TLS certs (`core_hub/pairing.py`), and `scripts/tray_app.py` + `start_omni_voice.ps1` supervise the Hub with bounded crash recovery (`OMNI-VOICE.exe`), GitHub Release Hub auto-update checks, and hotkey collision diagnostics, backed by automated GitHub Release APK & Windows Portable ZIP workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - **Always-On-Top Floating Voice HUD & Live Vision Streaming (`hud.py`, `scripts/floating_hud.py`, `vision_stream.py`, `LiveVisionCameraStreamer.kt`):** Native desktop Dynamic Island glass overlay plus `/hud` web route render live audio reactivity, captions, 1-click Mute / Vision Share / Pause / Stop, and inline Tier-2 / Headphone approvals, alongside opt-in ~1 FPS privacy-filtered active-window screen and Android CameraX vision streaming.
 - **Android Neural TFLite Wake-Word, Quick Tile & Home Widget (`TfliteOpenWakeWordBackend.kt`, `OmniQuickTileService.kt`, `OmniVoiceWidgetProvider.kt`):** Runs on-device 3-stage LiteRT TFLite keyword spotting (`melspectrogram.tflite -> embedding_model.tflite -> hey_jarvis_v0.1.tflite` plus validated custom `.tflite` imports such as `hey_omni.tflite`) synchronized across the Notification Panel Quick Settings Tile, Dark Glassmorphism Home Widget, and persistent foreground notification.
-- **Hardened HTTP, CSP & Non-Loopback Lockdown (`core_hub/rate_limit.py`, `core_hub/app.py`):** Enforces strict SHA-256 `Content-Security-Policy` (`script-src 'self' 'sha256-...'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, non-loopback recon gating on `/`, `/hud`, `/docs`, `/openapi.json`, minimal unauthenticated LAN `/health`, sliding-window rate limits + `429 Retry-After` brute-force lockout, and header-only WebSocket Bearer authentication.
+- **Hardened HTTP, CSP & Loopback UI Capability Security (`core_hub/rate_limit.py`, `core_hub/app.py`):** Enforces strict SHA-256 `Content-Security-Policy` (`script-src 'self' 'sha256-...'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, per-boot `X-Omni-UI-Token` / `ui_token` capability auth on local `/ws/ui` and `/api/*`, non-loopback recon gating on `/`, `/hud`, `/docs`, `/openapi.json`, minimal unauthenticated LAN `/health`, sliding-window rate limits + `429 Retry-After` brute-force lockout, and cross-process advisory locking on `data/vault.bin`.
 
 ---
 
@@ -58,9 +59,9 @@ Deep architectural details, state diagrams, and per-OS permission matrices live 
 
 ---
 
-## Complete 21-Tool Matrix & Smart Capabilities
+## Complete 21-Tool Matrix & 5 Built-in Core Hub Tools
 
-All 21 universal tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Built-in Core Hub Tier-1 tools `memory.remember` and `memory.recall` (`core-hub/core_hub/hub_tools.py`) persist user preferences across restarts.
+All 21 universal OS tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Alongside the 21 universal OS MCP tools, Core Hub registers **5 built-in Tier-1 Hub Tools** in [`core-hub/core_hub/hub_tools.py`](core-hub/core_hub/hub_tools.py): `memory.remember`, `memory.recall`, `routine.run`, `routine.manage`, and `device.list_spokes`.
 
 | # | Tool Name | Default Tier | Scheduling | Purpose & Real Capabilities |
 | :-: | :--- | :---: | :---: | :--- |
@@ -252,11 +253,13 @@ uv run pytest -v
 
 ---
 
-## Future Roadmap (`v2.6 -> v3.0`)
+## Future Roadmap (`v2.7 -> v3.0`)
 
-- **`v2.7` — Timers/Routines, LiveKit WebRTC & Android TFLite Wake-Word:** Persistent alarms/timers/reminders/voice routines, WebRTC media ingress (`< 600 ms` over 4G/5G), Android TFLite keyword spotting (`WakeWordBridge.kt`), and bilingual offline Piper voice switching.
-- **`v2.8` — Signed Windows MSIX Sparse Package, Neural AEC3 & Cross-OS Hardware CI:** Unlock native WinRT `UserNotificationListener` package identity, nonlinear speaker echo cancellation, and live macOS/Linux desktop automation runners.
-- **`v3.0` — Multi-Device Mesh, Vector Memory & Voice Macros:** Simultaneous Hub-routed cross-device orchestration (e.g., *"Copy the tracking link from my phone and open it on my Windows browser"*), `sqlite-vec` semantic recall, and declarative Tier-1 voice macros.
+*(Shipped in `v2.6.2–v2.7.0`: Multi-Step Voice Routines, Android LiteRT TFLite Neural Wake-Word, and Cross-Device Reverse MCP Mesh are live today.)*
+
+- **`v2.8` — Persistent Alarms/Reminders, LiveKit WebRTC & Bilingual Offline Piper TTS:** Scheduled persistent alarms/timers/reminders, optional LiveKit WebRTC edge ingress (`< 600 ms` over 4G/5G), and bilingual Hindi/English offline Piper voice switching.
+- **`v2.9` — Signed Windows MSIX Sparse Package, Neural AEC3 & Cross-OS Hardware CI:** Unlock native WinRT `UserNotificationListener` package identity, nonlinear speaker echo cancellation, and live macOS/Linux desktop automation runners.
+- **`v3.0` — Vector Semantic Memory & Autonomous Multi-Step Macros:** `sqlite-vec` semantic memory recall and conditional/scheduled Tier-1 voice workflows.
 
 ---
 
@@ -267,5 +270,5 @@ uv run pytest -v
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
-- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.6.2`
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.7.0`
 - [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini

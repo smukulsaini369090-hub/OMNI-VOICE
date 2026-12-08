@@ -277,20 +277,51 @@ def _build_mcp_tool_output_schema(output_schema: dict[str, Any]) -> dict[str, An
     return envelope_schema
 
 
+def _default_outbound_queue() -> asyncio.Queue[str]:
+    return asyncio.Queue(maxsize=64)
+
+
 @dataclass(slots=True)
 class _McpSessionState:
     session_id: str
     created_at: float
     last_seen: float
     closed_event: asyncio.Event = field(default_factory=asyncio.Event)
-    outbound_queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
+    outbound_queue: asyncio.Queue[str] = field(default_factory=_default_outbound_queue)
     pending_outbound: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    cancelled_outbound_ids: dict[str, None] = field(default_factory=dict)
     sse_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_sse_streams: int = 0
+    sse_generation: int = 0
+    sse_abort_event: asyncio.Event | None = None
+    sse_started_event: asyncio.Event | None = None
+    sse_finished_event: asyncio.Event | None = None
     spoke_platform: OsPlatform | None = None
     device_id: str | None = None
     device_label: str | None = None
     reverse_transport: ReverseMcpSessionTransport | None = None
+
+
+def _should_drop_cancelled_outbound_payload(
+    payload: str,
+    session_state: _McpSessionState,
+) -> bool:
+    """Return True if payload is an outbound JSON-RPC request already cancelled or expired."""
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if "id" not in parsed or "method" not in parsed:
+        return False
+    out_id = parsed.get("id")
+    if not isinstance(out_id, str) or not out_id:
+        return False
+    if out_id in session_state.cancelled_outbound_ids:
+        return True
+    fut = session_state.pending_outbound.get(out_id)
+    return fut is None or fut.done()
 
 
 def _detect_spoke_identity(
@@ -332,10 +363,13 @@ class _McpSessionStore:
     def _finalize_session(self, sess: _McpSessionState) -> None:
         sess.closed_event.set()
         sess.sse_ready_event.clear()
+        if sess.sse_abort_event is not None:
+            sess.sse_abort_event.set()
         if sess.reverse_transport is not None:
             sess.reverse_transport.fail_pending("MCP session terminated")
         else:
             for req_id in list(sess.pending_outbound.keys()):
+                sess.cancelled_outbound_ids[req_id] = None
                 fut = sess.pending_outbound.pop(req_id, None)
                 if fut is not None and not fut.done():
                     fut.set_exception(ConnectionError("MCP session terminated"))
@@ -347,7 +381,7 @@ class _McpSessionStore:
         expired = [
             sid
             for sid, sess in self._sessions.items()
-            if (now - sess.last_seen) > self._ttl_seconds
+            if sess.active_sse_streams <= 0 and (now - sess.last_seen) > self._ttl_seconds
         ]
         for sid in expired:
             sess = self._sessions.pop(sid)
@@ -445,6 +479,7 @@ def create_app(
     probe_keys_on_start: bool | None = None,
     enable_mdns_on_start: bool | None = None,
     shutdown_handler: Callable[[], Any] | None = None,
+    require_ui_token: bool | None = None,
 ) -> FastAPI:
     """Create the FastAPI Core Hub exposing /, /health, /mcp, /admin/reload-keys, /ws/audio."""
     cfg = settings if settings is not None else HubSettings.from_env(dotenv_path=dotenv_path)
@@ -481,6 +516,7 @@ def create_app(
         "output": cfg.output_device,
     }
     pairing_manager = PairingWindowManager()
+    ui_session_token = secrets.token_urlsafe(32)
     shutdown_fn = shutdown_handler or _default_process_shutdown
     listener_tls_active = [
         (os.environ.get("OMNI_TLS_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -628,6 +664,16 @@ def create_app(
             or (443 if websocket.url.scheme == "wss" else 80)
         )
         return origin_port == target_port
+
+    def _is_valid_ui_token(candidate: str | None) -> bool:
+        cleaned = (candidate or "").strip()
+        return bool(cleaned) and secrets.compare_digest(cleaned, ui_session_token)
+
+    def _should_require_ui_token(client_host: str | None) -> bool:
+        if require_ui_token is not None:
+            return bool(require_ui_token)
+        normalized = (client_host or "").strip().lower()
+        return not (_allow_asgi_test_identities() and normalized == "testclient")
 
     def _hotkey_status_snapshot() -> dict[str, Any]:
         hk_inst = hotkey_holder[0]
@@ -962,6 +1008,7 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
+    app.state.ui_session_token = ui_session_token
 
     rate_limiter = SlidingWindowRateLimiter(
         lan_max_requests=cfg.lan_rate_limit_requests,
@@ -1078,7 +1125,10 @@ def create_app(
             return denied
         accept = request.headers.get("accept", "").lower()
         if "text/html" in accept:
-            return HTMLResponse(content=render_operator_console_html(), status_code=200)
+            return HTMLResponse(
+                content=render_operator_console_html(ui_token=ui_session_token),
+                status_code=200,
+            )
         return {
             "service": "OMNI-VOICE Core Hub",
             "version": "1.0.0",
@@ -1101,7 +1151,10 @@ def create_app(
         denied = await _require_same_origin_loopback(request, "/hud")
         if denied is not None:
             return denied
-        return HTMLResponse(content=render_floating_hud_html(), status_code=200)
+        return HTMLResponse(
+            content=render_floating_hud_html(ui_token=ui_session_token),
+            status_code=200,
+        )
 
     @app.get("/openapi.json", include_in_schema=False)
     async def openapi_schema(request: Request) -> JSONResponse:
@@ -1287,6 +1340,31 @@ def create_app(
                     status_code=403,
                     content={"detail": "Cross-port Origin mismatch forbidden"},
                 )
+        ui_tok_hdr = request.headers.get("x-omni-ui-token")
+        has_valid_ui_tok = _is_valid_ui_token(ui_tok_hdr)
+        if ui_tok_hdr is not None and not has_valid_ui_tok:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid UI capability token"},
+            )
+        if token is not None and not has_valid_ui_tok:
+            return JSONResponse(
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+                content={"detail": "Invalid Bearer token"},
+            )
+        is_mutating_api = endpoint.startswith("/api/") and request.method.upper() in {
+            "POST",
+            "PUT",
+            "DELETE",
+            "PATCH",
+        }
+        client_host = request.client.host.strip().lower() if request.client else ""
+        if is_mutating_api and _should_require_ui_token(client_host) and not has_valid_ui_tok:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Missing UI capability token or Bearer authorization"},
+            )
         if require_json:
             ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if ctype and ctype != "application/json":
@@ -2899,8 +2977,37 @@ def create_app(
                 content={"detail": "Unknown or expired Mcp-Session-Id"},
             )
 
+        session_state.sse_generation += 1
+        my_gen = session_state.sse_generation
+        prev_abort = session_state.sse_abort_event
+        prev_started = session_state.sse_started_event
+        prev_finished = session_state.sse_finished_event
+        my_abort = asyncio.Event()
+        my_started = asyncio.Event()
+        my_finished = asyncio.Event()
+        session_state.sse_abort_event = my_abort
+        session_state.sse_started_event = my_started
+        session_state.sse_finished_event = my_finished
         session_state.active_sse_streams += 1
+        if prev_abort is not None:
+            prev_abort.set()
+        if (
+            prev_started is not None
+            and prev_started.is_set()
+            and prev_finished is not None
+            and not prev_finished.is_set()
+        ):
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(prev_finished.wait(), timeout=0.5)
+        if session_state.closed_event.is_set() or session_state.sse_generation != my_gen:
+            session_state.active_sse_streams = max(0, session_state.active_sse_streams - 1)
+            my_finished.set()
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Unknown or expired Mcp-Session-Id"},
+            )
         session_state.sse_ready_event.set()
+        session_state.last_seen = time.monotonic()
         attached_transport: ReverseMcpSessionTransport | None = None
         if session_state.spoke_platform is not None:
             if session_state.reverse_transport is None:
@@ -2911,6 +3018,7 @@ def create_app(
                     pending_outbound=session_state.pending_outbound,
                     sse_ready_event=session_state.sse_ready_event,
                     closed_event=session_state.closed_event,
+                    cancelled_outbound_ids=session_state.cancelled_outbound_ids,
                     device_id=session_state.device_id,
                     device_label=session_state.device_label,
                 )
@@ -2928,7 +3036,7 @@ def create_app(
 
         async def _wait_http_disconnect() -> None:
             try:
-                while not session_state.closed_event.is_set():
+                while not session_state.closed_event.is_set() and not my_abort.is_set():
                     msg = await request.receive()
                     if msg.get("type") == "http.disconnect":
                         return
@@ -2936,17 +3044,31 @@ def create_app(
                 return
 
         async def _event_stream() -> AsyncIterator[str]:
+            my_started.set()
             disconnect_task = asyncio.create_task(_wait_http_disconnect())
             closed_task = asyncio.create_task(session_state.closed_event.wait())
+            abort_task = asyncio.create_task(my_abort.wait())
             try:
+                if (
+                    my_abort.is_set()
+                    or session_state.sse_generation != my_gen
+                    or session_state.closed_event.is_set()
+                ):
+                    return
+                session_state.last_seen = time.monotonic()
                 yield ": connected\n\n"
-                while not session_state.closed_event.is_set() and not disconnect_task.done():
+                while (
+                    not session_state.closed_event.is_set()
+                    and not my_abort.is_set()
+                    and session_state.sse_generation == my_gen
+                    and not disconnect_task.done()
+                ):
                     if await request.is_disconnected():
                         break
                     queue_task = asyncio.create_task(session_state.outbound_queue.get())
                     try:
                         done, _ = await asyncio.wait(
-                            {queue_task, closed_task, disconnect_task},
+                            {queue_task, closed_task, disconnect_task, abort_task},
                             timeout=15.0,
                             return_when=asyncio.FIRST_COMPLETED,
                         )
@@ -2955,22 +3077,44 @@ def create_app(
                             queue_task.cancel()
                             with contextlib.suppress(BaseException):
                                 await queue_task
+                    if (
+                        abort_task in done
+                        or my_abort.is_set()
+                        or session_state.sse_generation != my_gen
+                    ):
+                        if (
+                            queue_task in done
+                            and not queue_task.cancelled()
+                            and queue_task.exception() is None
+                            and not session_state.closed_event.is_set()
+                        ):
+                            with contextlib.suppress(asyncio.QueueFull):
+                                session_state.outbound_queue.put_nowait(queue_task.result())
+                        break
                     if closed_task in done or disconnect_task in done:
                         break
                     if not done:
+                        session_state.last_seen = time.monotonic()
                         yield ": keepalive\n\n"
                         continue
                     if queue_task in done:
                         payload = queue_task.result()
+                        if _should_drop_cancelled_outbound_payload(payload, session_state):
+                            _LOGGER.debug(
+                                "mcp.sse_dropped_cancelled_outbound",
+                                session_id=session_id,
+                            )
+                            continue
+                        session_state.last_seen = time.monotonic()
                         yield f"event: message\ndata: {payload}\n\n"
             finally:
-                for bg_task in (disconnect_task, closed_task):
+                for bg_task in (disconnect_task, closed_task, abort_task):
                     if not bg_task.done():
                         bg_task.cancel()
                         with contextlib.suppress(BaseException):
                             await bg_task
                 session_state.active_sse_streams = max(0, session_state.active_sse_streams - 1)
-                if session_state.active_sse_streams == 0:
+                if session_state.sse_generation == my_gen:
                     session_state.sse_ready_event.clear()
                     if attached_transport is not None and session_state.spoke_platform is not None:
                         attached_transport.fail_pending("Spoke SSE stream disconnected")
@@ -2984,6 +3128,7 @@ def create_app(
                                 session_state.spoke_platform
                             )
                             active_orchestrator.on_spoke_topology_changed()
+                my_finished.set()
 
         return StreamingResponse(
             _event_stream(),
@@ -3269,13 +3414,34 @@ def create_app(
         ).allowed:
             await websocket.close(code=1008, reason="Too many requests")
             return
-        if not is_lb_ws:
-            token = _extract_bearer_token(websocket.headers)
-            if not await _is_authorized_token(token, cfg, active_orchestrator):
-                if cfg.enable_rate_limiting:
-                    rate_limiter.record_auth_failure(client_ip, is_loopback=False)
-                await websocket.close(code=1008, reason="Unauthorized")
-                return
+        ws_bearer = _extract_bearer_token(websocket.headers)
+        ws_has_bearer = ws_bearer is not None and await _is_authorized_token(
+            ws_bearer, cfg, active_orchestrator
+        )
+        has_ui_param = "ui_token" in websocket.query_params
+        has_ui_hdr = "x-omni-ui-token" in websocket.headers
+        ws_ui_tok = (
+            websocket.query_params.get("ui_token")
+            if has_ui_param
+            else websocket.headers.get("x-omni-ui-token")
+        )
+        ws_has_ui_tok = _is_valid_ui_token(ws_ui_tok)
+
+        if ws_has_bearer:
+            pass
+        elif not is_lb_ws:
+            if cfg.enable_rate_limiting:
+                rate_limiter.record_auth_failure(client_ip, is_loopback=False)
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+        elif (
+            (has_ui_param or has_ui_hdr) and not ws_has_ui_tok
+        ) or (ws_bearer is not None and not ws_has_ui_tok):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+        elif _should_require_ui_token(client_ip) and not ws_has_ui_tok:
+            await websocket.close(code=1008, reason="UI capability token required")
+            return
 
         await websocket.accept()
         if cached_audio_probe[0] is None:
@@ -3283,6 +3449,17 @@ def create_app(
 
         outbound_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
         bg_tasks: set[asyncio.Task[Any]] = set()
+
+        def _on_bg_task_done(done_task: asyncio.Task[Any]) -> None:
+            bg_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                _LOGGER.warning(
+                    "ws_ui.bg_task_failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
         def _enqueue_event(ev: dict[str, Any]) -> None:
             payload = _build_enriched_ui_snapshot() if ev.get("type") == "state_snapshot" else ev
@@ -3403,7 +3580,7 @@ def create_app(
 
                     task = asyncio.create_task(_run_cmd())
                     bg_tasks.add(task)
-                    task.add_done_callback(bg_tasks.discard)
+                    task.add_done_callback(_on_bg_task_done)
                 elif ev_type == "tier2_response":
                     await active_orchestrator.resolve_tier2_from_ui(bool(event.get("approved")))
                 elif ev_type == "headphone_response":
@@ -3499,9 +3676,11 @@ def create_app(
                             )
                         )
                     else:
-                        asyncio.create_task(
+                        rt_task = asyncio.create_task(
                             active_orchestrator.run_saved_routine(rt_target, source_mode="ui")
                         )
+                        bg_tasks.add(rt_task)
+                        rt_task.add_done_callback(_on_bg_task_done)
                 elif ev_type in {"enable_pairing", "disable_pairing", "get_pairing_payload"}:
                     try:
                         if ev_type == "enable_pairing":
@@ -3512,6 +3691,32 @@ def create_app(
                         elif ev_type == "disable_pairing":
                             pairing_manager.disable()
                             active_orchestrator.emit_state_snapshot()
+                        elif ev_type == "get_pairing_payload" and (
+                            not pairing_manager.is_active() and not ws_has_bearer
+                        ):
+                            await websocket.send_text(
+                                json.dumps(
+                                    {
+                                        "type": "error",
+                                        "message": (
+                                            "Enable QR pairing or present Bearer token first."
+                                        ),
+                                    }
+                                )
+                            )
+                            continue
+                        if not pairing_manager.is_active() and not ws_has_bearer:
+                            await websocket.send_text(
+                                json.dumps(
+                                    {
+                                        "type": "pairing_bundle",
+                                        **pairing_manager.status(),
+                                        "payloadJson": "",
+                                        "qr": None,
+                                    }
+                                )
+                            )
+                            continue
                         req_port = int(websocket.url.port or 8765)
                         host_ip = str(event.get("hostIp") or "").strip() or None
                         bundle = await asyncio.to_thread(

@@ -10,6 +10,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +30,78 @@ _AES_AAD = b"omni-voice-vault-v1"
 _DPAPI_DESCRIPTION = "omni-voice-vault"
 _DPAPI_UI_FORBIDDEN = 0x1
 _MAX_VAULT_KEYS = 20
+_LOCK_TIMEOUT_SECONDS = 15.0
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_path_thread_lock(path: Path) -> threading.Lock:
+    try:
+        key = str(path.resolve())
+    except OSError:
+        key = os.path.abspath(str(path))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _vault_file_lock(
+    path: Path,
+    *,
+    thread_lock: threading.Lock | None = None,
+) -> Iterator[None]:
+    """Serialize read-modify-write vault operations across threads and OS processes."""
+    active_thread_lock = thread_lock or _get_path_thread_lock(path)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with active_thread_lock:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        _chmod_owner_only(lock_path)
+        locked = False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        if os.fstat(fd).st_size < 1:
+                            os.write(fd, b"\x00")
+                            os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for secret vault lock: {lock_path}"
+                            ) from None
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            yield
+        finally:
+            if locked:
+                with contextlib.suppress(OSError):
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +188,7 @@ class EncryptedSecretVault:
         if chosen == "dpapi" and sys.platform != "win32":
             chosen = "aesgcm"
         self._backend: VaultBackendKind = chosen
+        self._lock = _get_path_thread_lock(self._vault_path)
 
     @property
     def vault_path(self) -> Path:
@@ -213,11 +289,17 @@ class EncryptedSecretVault:
 
     def get_raw_keys(self) -> list[str]:
         """Return decrypted raw keys strictly for internal ApiKeyManager pool assembly."""
-        return [rec["apiKey"] for rec in self._read_records_locked()]
+        if not self._vault_path.parent.is_dir() and not self._vault_path.is_file():
+            return []
+        with _vault_file_lock(self._vault_path, thread_lock=self._lock):
+            return [rec["apiKey"] for rec in self._read_records_locked()]
 
     def list_entries(self) -> list[VaultKeyPreview]:
         """Return masked preview entries for UI/diagnostics without exposing raw secrets."""
-        records = self._read_records_locked()
+        if not self._vault_path.parent.is_dir() and not self._vault_path.is_file():
+            return []
+        with _vault_file_lock(self._vault_path, thread_lock=self._lock):
+            records = self._read_records_locked()
         return [
             VaultKeyPreview(
                 key_id=rec["keyId"],
@@ -233,36 +315,38 @@ class EncryptedSecretVault:
         """Encrypt and persist a validated Gemini API key cleanly."""
         repaired = _validate_api_key_value(raw_key)
         clean_lbl = _clean_label(label)
-        records = self._read_records_locked()
         key_id = _derive_key_id(repaired)
         now_utc = _utc_iso_now()
 
-        for rec in records:
-            if rec["apiKey"] == repaired or rec["keyId"] == key_id:
-                if clean_lbl:
-                    rec["label"] = clean_lbl
-                rec["createdUtc"] = rec.get("createdUtc") or now_utc
-                self._write_records_locked(records)
-                return VaultKeyPreview(
-                    key_id=rec["keyId"],
-                    masked_key=mask_api_key(repaired),
-                    label=rec.get("label", ""),
-                    created_utc=rec["createdUtc"],
-                    backend=self._backend,
-                )
+        with _vault_file_lock(self._vault_path, thread_lock=self._lock):
+            records = self._read_records_locked()
+            for rec in records:
+                if rec["apiKey"] == repaired or rec["keyId"] == key_id:
+                    if clean_lbl:
+                        rec["label"] = clean_lbl
+                    rec["createdUtc"] = rec.get("createdUtc") or now_utc
+                    self._write_records_locked(records)
+                    return VaultKeyPreview(
+                        key_id=rec["keyId"],
+                        masked_key=mask_api_key(repaired),
+                        label=rec.get("label", ""),
+                        created_utc=rec["createdUtc"],
+                        backend=self._backend,
+                    )
 
-        if len(records) >= _MAX_VAULT_KEYS:
-            raise ValueError(f"Maximum {_MAX_VAULT_KEYS} encrypted vault keys reached")
+            if len(records) >= _MAX_VAULT_KEYS:
+                raise ValueError(f"Maximum {_MAX_VAULT_KEYS} encrypted vault keys reached")
 
-        records.append(
-            {
-                "keyId": key_id,
-                "apiKey": repaired,
-                "label": clean_lbl,
-                "createdUtc": now_utc,
-            }
-        )
-        self._write_records_locked(records)
+            records.append(
+                {
+                    "keyId": key_id,
+                    "apiKey": repaired,
+                    "label": clean_lbl,
+                    "createdUtc": now_utc,
+                }
+            )
+            self._write_records_locked(records)
+
         return VaultKeyPreview(
             key_id=key_id,
             masked_key=mask_api_key(repaired),
@@ -274,14 +358,19 @@ class EncryptedSecretVault:
     def delete_key(self, key_id: str) -> bool:
         """Remove a stored key by key_id; return True if removed."""
         clean_id = key_id.strip()
-        if not clean_id or not self._vault_path.is_file():
+        if not clean_id or (
+            not self._vault_path.parent.is_dir() and not self._vault_path.is_file()
+        ):
             return False
-        records = self._read_records_locked()
-        remaining = [rec for rec in records if rec["keyId"] != clean_id]
-        if len(remaining) == len(records):
-            return False
-        self._write_records_locked(remaining)
-        return True
+        with _vault_file_lock(self._vault_path, thread_lock=self._lock):
+            if not self._vault_path.is_file():
+                return False
+            records = self._read_records_locked()
+            remaining = [rec for rec in records if rec["keyId"] != clean_id]
+            if len(remaining) == len(records):
+                return False
+            self._write_records_locked(remaining)
+            return True
 
 
 def _decrypt_envelope_json(vault: EncryptedSecretVault, path: Path) -> dict[str, Any]:
@@ -328,13 +417,11 @@ def _write_envelope_json(
     )
 
 
-def read_persistent_bearer_token(
-    token_path: Path | str,
+def _read_persistent_bearer_token_unlocked(
+    target: Path,
     *,
     backend: VaultBackendKind | None = None,
 ) -> str | None:
-    """Read encrypted persistent pairing bearer token without creating files on disk."""
-    target = Path(token_path)
     if not target.is_file():
         return None
     vault = EncryptedSecretVault(target, backend=backend)
@@ -350,6 +437,19 @@ def read_persistent_bearer_token(
     return None
 
 
+def read_persistent_bearer_token(
+    token_path: Path | str,
+    *,
+    backend: VaultBackendKind | None = None,
+) -> str | None:
+    """Read encrypted persistent pairing bearer token without creating files on disk."""
+    target = Path(token_path)
+    if not target.is_file():
+        return None
+    with _vault_file_lock(target):
+        return _read_persistent_bearer_token_unlocked(target, backend=backend)
+
+
 def load_or_create_persistent_bearer_token(
     token_path: Path | str,
     *,
@@ -359,14 +459,16 @@ def load_or_create_persistent_bearer_token(
     import secrets
 
     target = Path(token_path)
-    existing = read_persistent_bearer_token(target, backend=backend)
-    if existing is not None:
-        return existing
-    vault = EncryptedSecretVault(target, backend=backend)
-    new_token = secrets.token_urlsafe(32)
-    _write_envelope_json(
-        vault,
-        target,
-        {"bearerToken": new_token, "createdUtc": _utc_iso_now()},
-    )
-    return new_token
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with _vault_file_lock(target):
+        existing = _read_persistent_bearer_token_unlocked(target, backend=backend)
+        if existing is not None:
+            return existing
+        vault = EncryptedSecretVault(target, backend=backend)
+        new_token = secrets.token_urlsafe(32)
+        _write_envelope_json(
+            vault,
+            target,
+            {"bearerToken": new_token, "createdUtc": _utc_iso_now()},
+        )
+        return new_token

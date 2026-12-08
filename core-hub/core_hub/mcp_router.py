@@ -548,6 +548,7 @@ class ReverseMcpSessionTransport:
         pending_outbound: dict[str, asyncio.Future[dict[str, Any]]],
         sse_ready_event: asyncio.Event,
         closed_event: asyncio.Event,
+        cancelled_outbound_ids: dict[str, None] | None = None,
         device_id: str | None = None,
         device_label: str | None = None,
         handshake_grace_seconds: float = 0.3,
@@ -558,9 +559,17 @@ class ReverseMcpSessionTransport:
         self._pending_outbound = pending_outbound
         self._sse_ready_event = sse_ready_event
         self._closed_event = closed_event
+        self._cancelled_outbound_ids: dict[str, None] = (
+            cancelled_outbound_ids if cancelled_outbound_ids is not None else {}
+        )
         self._device_id = device_id
         self._device_label = device_label
         self._handshake_grace_seconds = max(0.01, float(handshake_grace_seconds))
+
+    def _mark_outbound_cancelled(self, req_id: str) -> None:
+        self._cancelled_outbound_ids[req_id] = None
+        while len(self._cancelled_outbound_ids) > 1024:
+            self._cancelled_outbound_ids.pop(next(iter(self._cancelled_outbound_ids)))
 
     @property
     def platform(self) -> OsPlatform:
@@ -590,6 +599,7 @@ class ReverseMcpSessionTransport:
     def fail_pending(self, reason: str) -> None:
         """Fail all in-flight outbound requests immediately when the SSE stream drops."""
         for req_id in list(self._pending_outbound.keys()):
+            self._mark_outbound_cancelled(req_id)
             fut = self._pending_outbound.pop(req_id, None)
             if fut is not None and not fut.done():
                 fut.set_exception(ConnectionError(reason))
@@ -624,10 +634,27 @@ class ReverseMcpSessionTransport:
             separators=(",", ":"),
         )
         try:
-            await self._outbound_queue.put(payload)
+            try:
+                self._outbound_queue.put_nowait(payload)
+            except asyncio.QueueFull as exc:
+                _LOGGER.warning(
+                    "mcp_router.reverse_outbound_queue_full",
+                    platform=self._platform.value,
+                    session_id=self._session_id,
+                    req_id=req_id,
+                    maxsize=self._outbound_queue.maxsize,
+                )
+                raise ConnectionError(
+                    f"Target spoke '{self._platform.value}' outbound SSE queue is full."
+                ) from exc
             return await fut
+        except BaseException:
+            self._mark_outbound_cancelled(req_id)
+            raise
         finally:
             self._pending_outbound.pop(req_id, None)
+            if not fut.done():
+                fut.cancel()
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """Query tools/list over the active reverse SSE stream with registry fallback."""

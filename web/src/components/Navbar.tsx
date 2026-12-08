@@ -42,7 +42,7 @@ export default function Navbar() {
             </span>
             <span>OMNI-VOICE</span>
             <span className="hidden sm:inline-block rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-mono text-slate-300">
-              v2.6.2
+              v2.7.0
             </span>
           </a>
 

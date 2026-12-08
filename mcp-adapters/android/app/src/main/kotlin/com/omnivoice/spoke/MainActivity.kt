@@ -639,7 +639,13 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().putBoolean(KEY_SHIZUKU_OPT_IN, checked).apply()
                 ShizukuControlAdapter.setOptInEnabled(checked)
                 healthStatusText.text = if (checked) {
-                    "Optional Shizuku adapter enabled (strict enum commands only)."
+                    if (!ShizukuControlAdapter.isShizukuInstalled(this@MainActivity)) {
+                        "Optional Shizuku adapter enabled (install Shizuku Manager or use Accessibility Quick Settings)."
+                    } else if (ShizukuControlAdapter.requestPermissionIfNeeded()) {
+                        "Optional Shizuku adapter enabled and authorized (strict enum commands only)."
+                    } else {
+                        "Optional Shizuku adapter enabled (grant permission in Shizuku if prompted)."
+                    }
                 } else {
                     "Shizuku adapter disabled; using Accessibility Quick Settings."
                 }

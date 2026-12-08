@@ -275,7 +275,7 @@ def test_accessibility_settings_api_hot_reload_and_readback(
 
 
 def test_release_and_ci_workflows_valid_yaml_and_version_sync() -> None:
-    """Verify .github/workflows/release.yml, ci.yml, and 2.6.0 single-source version parity."""
+    """Verify .github/workflows/release.yml, ci.yml, and 2.7.0 single-source version parity."""
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     rel_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
     assert ci_path.is_file()
@@ -284,6 +284,8 @@ def test_release_and_ci_workflows_valid_yaml_and_version_sync() -> None:
     ci_doc = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
     rel_doc = yaml.safe_load(rel_path.read_text(encoding="utf-8"))
     assert isinstance(ci_doc, dict) and "jobs" in ci_doc
+    assert "android-unit-tests" in ci_doc["jobs"]
+    assert "web-showcase-build" in ci_doc["jobs"]
     assert isinstance(rel_doc, dict) and "jobs" in rel_doc
 
     rel_text = rel_path.read_text(encoding="utf-8")
@@ -294,6 +296,6 @@ def test_release_and_ci_workflows_valid_yaml_and_version_sync() -> None:
     assert "publish-release" in rel_doc["jobs"]
 
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert str(pyproject_data["project"]["version"]) == "2.6.2"
-    assert resolve_app_version(REPO_ROOT / "pyproject.toml") == "2.6.2"
-    assert "v2.6.2" in render_operator_console_html("2.6.2")
+    assert str(pyproject_data["project"]["version"]) == "2.7.0"
+    assert resolve_app_version(REPO_ROOT / "pyproject.toml") == "2.7.0"
+    assert "v2.7.0" in render_operator_console_html("2.7.0")

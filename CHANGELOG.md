@@ -5,7 +5,7 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.7.0] - 2026-12-08
 
 ### Added
 - **Cross-Device Reverse MCP Mesh & Target Routing (`core_hub/mcp_router.py`, `app.py`, `orchestrator.py`, `hub_tools.py`, `offline_fallback.py`, `shared_contracts/parity.py`, `security_policy/nonce_manager.py`, `routines.py`, `console.py`):**
@@ -13,6 +13,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `resolve_target_platform_and_clean_args()`, optional `include_target_platform` support in `compile_live_function_declarations()` and Ollama tool schemas, and the Tier-1 `device.list_spokes` Hub tool with sanitized spoke metadata and automatic `BidiGenerateContentContextUpdate` spoke refreshes.
   - Bound `canonical_action_digest`, `NonceManager`, and `PolicyEngine` Tier-2 nonces cryptographically to resolved `OsPlatform` (with `[Target: android]` prompt tagging) and quarantined remote Android payloads (`<untrusted_os_data source="tool@android">`).
   - Added per-step `targetPlatform` (`host`, `windows`, `android`, `macos`, `linux`) support across `RoutineStepInput`, `RoutineManageStepInput`, SQLite routine persistence, cross-device `routine.run` pause/resume, and Operator Console Visual Routine Builder (`Target device` selector).
+- **CI Expansion & Single-Source `2.7.0` Version Sync (`.github/workflows/ci.yml`, `pyproject.toml`, `scripts/tray_app.py`, `mcp-adapters/android/app/build.gradle.kts`, `README.md`, `ARCHITECTURE.md`, `web/`):**
+  - Added `android-unit-tests` (Temurin JDK 17 + `./gradlew --no-daemon testDebugUnitTest`) and `web-showcase-build` (`npm ci && npx tsc --noEmit && npm run build`) GitHub Actions CI jobs, removed 4 unused `pyproject.toml` mypy overrides, and synchronized Python, Android, docs, and Next.js showcase metadata to `2.7.0`.
+
+### Security
+- **Loopback UI Capability Token & Session Hardening (`core_hub/app.py`, `console.py`, `hud.py`, `secret_store.py`):**
+  - Minted per-boot CSPRNG `X-Omni-UI-Token` / `ui_token` capability tokens injected via `<meta name="omni-ui-token">` (preserving strict SHA-256 CSP hashes), gated unauthenticated loopback `/ws/ui` and mutating `/api/*` requests, locked `get_pairing_payload` behind active pairing window or Bearer auth, tracked `ws_ui` `routine.run` tasks in `bg_tasks`, and added cross-process advisory file locking (`msvcrt` / `fcntl`) on `data/vault.bin`.
+- **Fail-Closed Vision & TOCTOU Re-Verification (`core_hub/vision_stream.py`, `omni_mcp_windows/screen_capture.py`):**
+  - Propagated explicit fail-closed redaction reasons when window overlap enumeration raises or hits the 64-window enumeration cap, and re-verified foreground window handle/bounds + overlap checks post-capture before JPEG encoding.
+
+### Fixed
+- **Reverse MCP SSE Liveness, FIFO Tier-2 Queue & Offline Routine Pause (`core_hub/app.py`, `mcp_router.py`, `orchestrator.py`, `offline_fallback.py`):**
+  - Bounded `_McpSessionState.outbound_queue` (`maxsize=64`), refreshed `last_seen` on SSE keepalives/outbound payloads, protected active SSE sessions from expiry pruning, superseded stale concurrent `GET /mcp` streams cleanly, dropped cancelled outbound RPC IDs before SSE wire write, switched `OmniOrchestrator` Tier-2 challenges to a bounded FIFO deque (`maxlen=8`), and propagated paused routine states in `offline_fallback.py`.
+- **Android Spoke Concurrency & Lifecycle (`McpStreamableHttpClient.kt`, `VoiceForegroundService.kt`, `LiveVisionCameraStreamer.kt`, `build.gradle.kts`):**
+  - Dispatched incoming SSE JSON-RPC calls off the `readLine()` loop with bounded concurrency (`Semaphore(4)`), serialized `configureHubConnection()`, switched `VisionFrameGate` to `SystemClock.elapsedRealtime()`, fixed `LiveVisionCameraStreamer` bind-generation teardown races, and resolved Shizuku runtime gating.
+- **Win32 Floating HUD High-DPI Scaling & Launcher Startup Safety (`scripts/floating_hud.py`, `start_omni_voice.ps1`):**
+  - Added Per-Monitor DPI querying (`GetDpiForWindow`) + `WM_DPICHANGED` (`0x02E0`) resize/reposition, physical-pixel layered DIB rendering, and physical-to-DIP pointer conversion in `scripts/floating_hud.py`; prevented `start_omni_voice.ps1` from overwriting `data/pairing_token.bin` or minting throwaway ephemeral tokens on transient read errors, and redirected `-Tray` stderr to `logs/startup_error.log`.
 
 ## [2.6.2] - 2026-12-07
 

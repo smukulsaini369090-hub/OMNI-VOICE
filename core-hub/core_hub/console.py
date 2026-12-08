@@ -20,6 +20,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="omni-ui-token" content="__OMNI_UI_TOKEN__">
   <title>OMNI-VOICE Live Console</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <style>
@@ -1637,6 +1638,17 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       let latestPairingBundle = null;
       let wipeConfirmArmTimer = null;
 
+      function getUiSessionToken() {
+        const meta = typeof document.querySelector === "function"
+          ? document.querySelector('meta[name="omni-ui-token"]')
+          : null;
+        if (!meta) return "";
+        const raw = typeof meta.getAttribute === "function"
+          ? meta.getAttribute("content")
+          : meta.content;
+        return String(raw || "").trim();
+      }
+
       function setDot(id, level) {
         const el = document.getElementById(id);
         if (el) el.className = "dot " + level;
@@ -2421,7 +2433,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           try { prev.close(); } catch (_) {}
         }
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(proto + "//" + window.location.host + "/ws/ui");
+        const uiTok = getUiSessionToken();
+        const wsQuery = uiTok ? ("?ui_token=" + encodeURIComponent(uiTok)) : "";
+        const ws = new WebSocket(proto + "//" + window.location.host + "/ws/ui" + wsQuery);
         uiSocket = ws;
 
         ws.onopen = () => {
@@ -2981,9 +2995,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           return;
         }
         try {
+          const reloadHdrs = { "Authorization": "Bearer " + token };
+          const uiTok = getUiSessionToken();
+          if (uiTok) reloadHdrs["X-Omni-UI-Token"] = uiTok;
           const resp = await fetch("/admin/reload-keys", {
             method: "POST",
-            headers: { "Authorization": "Bearer " + token }
+            headers: reloadHdrs
           });
           if (!resp.ok) {
             const errTxt = await resp.text();
@@ -3023,6 +3040,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       async function settingsFetch(url, options) {
         const opts = Object.assign({ method: "GET" }, options || {});
         const hdrs = Object.assign({}, opts.headers || {});
+        const uiTok = getUiSessionToken();
+        if (uiTok) hdrs["X-Omni-UI-Token"] = uiTok;
         const tokenEl = document.getElementById("bearer-input");
         const token = tokenEl ? tokenEl.value.trim() : "";
         if (token) hdrs["Authorization"] = "Bearer " + token;
@@ -4544,8 +4563,16 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 """
 
 
-def render_operator_console_html(version: str | None = None) -> str:
+def render_operator_console_html(
+    version: str | None = None,
+    ui_token: str | None = None,
+) -> str:
     """Return the self-contained dark operator console HTML with resolved app version."""
     resolved = (version if version is not None else get_app_version()).strip().lstrip("vV")
     safe_ver = html.escape(resolved or "0.0.0", quote=True)
-    return OPERATOR_CONSOLE_HTML.replace("__OMNI_VERSION__", safe_ver)
+    safe_tok = html.escape((ui_token or "").strip(), quote=True)
+    return (
+        OPERATOR_CONSOLE_HTML.replace("__OMNI_VERSION__", safe_ver).replace(
+            "__OMNI_UI_TOKEN__", safe_tok
+        )
+    )

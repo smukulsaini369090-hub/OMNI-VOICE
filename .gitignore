@@ -34,6 +34,7 @@ logs/*.jsonl
 # Scratch & superpowers agent ledger
 .superpowers/
 .geminiignore
+.antigravityignore
 
 # Android Gradle
 mcp-adapters/android/.gradle/
