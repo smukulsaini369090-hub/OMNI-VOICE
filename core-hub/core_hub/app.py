@@ -63,6 +63,13 @@ from core_hub.pairing import (
     ensure_pairing_tls_certs,
 )
 from core_hub.rate_limit import SlidingWindowRateLimiter, compute_script_csp_sources
+from core_hub.routines import (
+    DEFAULT_STARTER_ROUTINES,
+    RoutineUpsertPayload,
+    routine_tool_catalog,
+    serialize_routine_record,
+    validate_routine_steps,
+)
 from core_hub.secret_store import EncryptedSecretVault, default_vault_backend
 from core_hub.version import get_app_version
 
@@ -1356,6 +1363,17 @@ def create_app(
             {"type": "settings_updated", "updatedUtc": updated_utc}
         )
 
+    async def _serialize_routines() -> dict[str, Any]:
+        store = active_orchestrator.memory_store
+        if not store.is_initialized:
+            await store.initialize()
+        await store.seed_default_routines_if_unseeded(DEFAULT_STARTER_ROUTINES)
+        items = await store.list_routines(enabled_only=False)
+        return {
+            "routines": [serialize_routine_record(r, quarantine_for_llm=False) for r in items],
+            "catalog": routine_tool_catalog(),
+        }
+
     async def _serialize_memories() -> list[dict[str, str]]:
         store = active_orchestrator.memory_store
         if not store.is_initialized:
@@ -2107,6 +2125,158 @@ def create_app(
         payload = await _serialize_operator_settings()
         _emit_settings_updated_event(str(payload["updatedUtc"]))
         return JSONResponse(status_code=200, content=payload)
+
+    @app.get("/api/routines")
+    async def api_list_routines(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/routines")
+        if denied is not None:
+            return denied
+        return JSONResponse(status_code=200, content=await _serialize_routines())
+
+    @app.post("/api/routines")
+    async def api_upsert_routine(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/routines", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = RoutineUpsertPayload.model_validate(await request.json())
+            validated_steps = validate_routine_steps(
+                body.steps,
+                platform=cfg.host_platform,
+                policy_engine=active_orchestrator.policy_engine,
+            )
+        except Exception as exc:
+            err_txt = str(exc)
+            status = 403 if "Tier-3" in err_txt else 422
+            return JSONResponse(status_code=status, content={"detail": err_txt})
+
+        existing = (
+            await active_orchestrator.memory_store.get_routine(body.routine_id)
+            if body.routine_id
+            else None
+        )
+        saved = await active_orchestrator.memory_store.upsert_routine(
+            name=body.name,
+            trigger_phrases=body.trigger_phrases,
+            description=body.description,
+            steps=validated_steps,
+            enabled=body.enabled,
+            routine_id=existing.routine_id if existing is not None else body.routine_id,
+            is_builtin=existing.is_builtin if existing is not None else False,
+        )
+        await active_orchestrator.refresh_system_context()
+        active_orchestrator._emit_ui_event({"type": "routines_updated"})
+        return JSONResponse(
+            status_code=200,
+            content={
+                "saved": True,
+                "routine": serialize_routine_record(saved, quarantine_for_llm=False),
+                **(await _serialize_routines()),
+            },
+        )
+
+    @app.post("/api/routines/{routine_id}/toggle")
+    async def api_toggle_routine(routine_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/routines/{id}/toggle"
+        )
+        if denied is not None:
+            return denied
+        target = await active_orchestrator.memory_store.get_routine(routine_id)
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Routine '{routine_id}' not found"},
+            )
+        desired: bool | None = None
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                parsed_json = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed_json, dict) and isinstance(parsed_json.get("enabled"), bool):
+                    desired = bool(parsed_json["enabled"])
+            except Exception as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        next_enabled = (not target.enabled) if desired is None else desired
+        updated = await active_orchestrator.memory_store.set_routine_enabled(
+            target.routine_id, next_enabled
+        )
+        await active_orchestrator.refresh_system_context()
+        active_orchestrator._emit_ui_event({"type": "routines_updated"})
+        return JSONResponse(
+            status_code=200,
+            content={
+                "routine": serialize_routine_record(
+                    updated if updated is not None else target, quarantine_for_llm=False
+                ),
+                **(await _serialize_routines()),
+            },
+        )
+
+    @app.delete("/api/routines/{routine_id}")
+    async def api_delete_routine(routine_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/routines/{id}")
+        if denied is not None:
+            return denied
+        deleted = await active_orchestrator.memory_store.delete_routine(routine_id)
+        if not deleted:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Routine '{routine_id}' not found"},
+            )
+        await active_orchestrator.refresh_system_context()
+        active_orchestrator._emit_ui_event({"type": "routines_updated"})
+        return JSONResponse(
+            status_code=200,
+            content={"deleted": True, "routineId": routine_id, **(await _serialize_routines())},
+        )
+
+    @app.post("/api/routines/{routine_id}/run")
+    async def api_run_routine(routine_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/routines/{id}/run")
+        if denied is not None:
+            return denied
+        target = await active_orchestrator.memory_store.get_routine(routine_id)
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Routine '{routine_id}' not found"},
+            )
+        if not target.enabled:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": (
+                        f"Routine '{target.name}' is currently disabled. Enable it first."
+                    )
+                },
+            )
+        env = await active_orchestrator.run_saved_routine(target, source_mode="ui")
+        data_dict = dict(env.data) if isinstance(env.data, dict) else {}
+        summary = str(
+            data_dict.get("summary")
+            or (env.error.message if env.error is not None else f"Executed routine {target.name}.")
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": env.ok,
+                "routineId": target.routine_id,
+                "routineName": target.name,
+                "summary": summary,
+                "pausedTier2": env.confirmation_challenge is not None,
+                "challenge": (
+                    env.confirmation_challenge.model_dump(by_alias=True)
+                    if env.confirmation_challenge is not None
+                    else None
+                ),
+                "data": data_dict,
+                "error": env.error.model_dump(by_alias=True) if env.error is not None else None,
+                **(await _serialize_routines()),
+            },
+        )
 
     @app.api_route(
         "/sse",
@@ -2878,6 +3048,32 @@ def create_app(
                     await active_orchestrator.memory_store.clear_memories()
                     await active_orchestrator.refresh_system_context()
                     active_orchestrator._emit_ui_event({"type": "memories_list", "memories": []})
+                elif ev_type == "list_routines":
+                    await websocket.send_text(
+                        json.dumps({"type": "routines_list", **(await _serialize_routines())})
+                    )
+                elif ev_type == "run_routine":
+                    rid = str(event.get("routineId") or "").strip()
+                    rt_target = (
+                        await active_orchestrator.memory_store.get_routine(rid) if rid else None
+                    )
+                    if rt_target is None:
+                        await websocket.send_text(
+                            json.dumps({"type": "error", "message": f"Routine '{rid}' not found"})
+                        )
+                    elif not rt_target.enabled:
+                        await websocket.send_text(
+                            json.dumps(
+                                {
+                                    "type": "error",
+                                    "message": f"Routine '{rt_target.name}' is disabled.",
+                                }
+                            )
+                        )
+                    else:
+                        asyncio.create_task(
+                            active_orchestrator.run_saved_routine(rt_target, source_mode="ui")
+                        )
                 elif ev_type in {"enable_pairing", "disable_pairing", "get_pairing_payload"}:
                     try:
                         if ev_type == "enable_pairing":

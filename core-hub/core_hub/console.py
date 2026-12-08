@@ -909,6 +909,69 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
       cursor: pointer;
     }
+    .routine-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .routine-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      min-width: 0;
+      transition: border-color 150ms ease;
+    }
+    .routine-card:hover { border-color: var(--border-strong); }
+    .routine-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      min-width: 0;
+    }
+    .routine-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow-wrap: anywhere;
+    }
+    .routine-desc {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      overflow-wrap: anywhere;
+    }
+    .routine-steps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .routine-builder {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      min-width: 0;
+    }
+    .routine-builder.open { display: flex; }
+    .routine-step-row {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      min-width: 0;
+    }
     @media (pointer: coarse), (max-width: 900px) {
       .nav-item, .btn, .btn-sm, .select, .input, a.btn, .tab-btn, .check-row {
         min-height: 44px;
@@ -964,6 +1027,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <path d="M4 6h16M4 12h10M4 18h14"/>
             </svg>
             API Reference
+          </a>
+          <a class="nav-item" href="#routines-panel">
+            <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7h12M12 3l4 4-4 4M20 17H8M12 13l-4 4 4 4"/>
+            </svg>
+            Voice Routines
           </a>
           <a class="nav-item" href="#settings-panel">
             <svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -1235,6 +1305,47 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="mem-list" id="memory-list">
           <div class="panel-sub">Loading saved details...</div>
+        </div>
+      </section>
+
+      <section class="panel" id="routines-panel" aria-label="Multi-Step Voice Routines">
+        <div class="panel-head">
+          <span class="panel-title">Multi-Step Voice Routines</span>
+          <div class="actions">
+            <span class="panel-sub mono" id="routines-count">0 saved</span>
+            <button class="btn btn-primary btn-sm" id="routine-new-btn" type="button">New Routine</button>
+            <button class="btn btn-sm" id="routines-refresh-btn" type="button">Refresh Routines</button>
+          </div>
+        </div>
+        <div class="settings-feedback" id="routine-run-banner" role="status" aria-live="polite"></div>
+        <div class="settings-feedback" id="routine-feedback" role="status" aria-live="polite"></div>
+
+        <div class="routine-builder" id="routine-builder-box">
+          <div class="panel-head">
+            <span class="panel-title" id="routine-builder-title">Create Voice Routine</span>
+            <button class="btn btn-sm" id="rt-cancel-btn" type="button">Close Builder</button>
+          </div>
+          <div class="form-row">
+            <input class="input" id="rt-name-input" type="text" aria-label="Routine name"
+                   placeholder="Routine name (e.g. Night Chill)" style="flex: 1 1 180px;" autocomplete="off">
+            <input class="input" id="rt-triggers-input" type="text" aria-label="Spoken trigger phrases"
+                   placeholder="Voice triggers separated by comma (e.g. night chill, chill mode)"
+                   style="flex: 2 1 260px;" autocomplete="off">
+          </div>
+          <div class="form-row">
+            <input class="input" id="rt-desc-input" type="text" aria-label="Routine description"
+                   placeholder="Short description of what this workflow runs" style="flex: 1 1 280px;" autocomplete="off">
+          </div>
+          <div class="panel-sub">Ordered Actions (run top to bottom through PolicyEngine):</div>
+          <div class="routine-list" id="rt-steps-container"></div>
+          <div class="form-row">
+            <button class="btn btn-sm" id="rt-add-step-btn" type="button">+ Add Step</button>
+            <button class="btn btn-primary btn-sm" id="rt-save-btn" type="button">Save Routine</button>
+          </div>
+        </div>
+
+        <div class="routine-list" id="routines-list">
+          <div class="panel-sub">Loading saved voice routines...</div>
         </div>
       </section>
 
@@ -2468,6 +2579,29 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             renderMemories(msg.memories || []);
           } else if (msg.type === "memories_updated") {
             sendUiCmd({ type: "list_memories" });
+          } else if (msg.type === "routines_list") {
+            if (Array.isArray(msg.catalog)) routineCatalog = msg.catalog;
+            renderRoutines(msg.routines || []);
+          } else if (msg.type === "routines_updated") {
+            loadRoutines();
+          } else if (msg.type === "routine_started") {
+            setRoutineBanner(
+              "Running routine '" + String(msg.routineName || "") + "' (" + String(msg.totalSteps || 0) + " steps)...",
+              "ok"
+            );
+          } else if (msg.type === "routine_step") {
+            const stStatus = String(msg.status || "running");
+            const stKind = stStatus === "failed" ? "err" : "ok";
+            setRoutineBanner(
+              "Routine '" + String(msg.routineName || "") + "' step " +
+              String(msg.stepIndex || 1) + "/" + String(msg.totalSteps || 1) +
+              ": " + String(msg.label || msg.toolName || "") + " [" + stStatus + "]",
+              stKind
+            );
+          } else if (msg.type === "routine_completed") {
+            const compKind = (msg.cancelled || !msg.ok) ? "err" : "ok";
+            setRoutineBanner(String(msg.summary || "Routine finished."), compKind);
+            loadRoutines();
           } else if (msg.type === "pairing_bundle") {
             renderPairingBundle(msg);
           } else if (msg.type === "settings_updated") {
@@ -3701,8 +3835,544 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       });
 
+      let routineItems = [];
+      let routineCatalog = [];
+      let editingRoutineId = null;
+      let builderSteps = [];
+
+      function setRoutineBanner(msg, kind) {
+        const box = document.getElementById("routine-run-banner");
+        if (!box) return;
+        if (!msg) {
+          box.className = "settings-feedback";
+          box.textContent = "";
+          return;
+        }
+        box.className = "settings-feedback visible " + (kind === "err" ? "err" : "ok");
+        box.textContent = String(msg);
+      }
+
+      function setRoutineFeedback(msg, kind) {
+        const box = document.getElementById("routine-feedback");
+        if (!box) return;
+        if (!msg) {
+          box.className = "settings-feedback";
+          box.textContent = "";
+          return;
+        }
+        box.className = "settings-feedback visible " + (kind === "err" ? "err" : "ok");
+        box.textContent = String(msg);
+      }
+
+      function defaultArgsForCatalogTool(toolName) {
+        const spec = routineCatalog.find((c) => c.toolName === toolName) || routineCatalog[0];
+        const out = {};
+        if (!spec || !Array.isArray(spec.fields)) return out;
+        for (const f of spec.fields) {
+          if (f.default !== undefined) out[f.key] = f.default;
+        }
+        return out;
+      }
+
+      function createDefaultBuilderStep() {
+        const firstTool = (routineCatalog[0] && routineCatalog[0].toolName) || "app.launch";
+        return {
+          toolName: firstTool,
+          arguments: defaultArgsForCatalogTool(firstTool),
+          delayMs: 0,
+          onError: "continue",
+          label: ""
+        };
+      }
+
+      function renderBuilderSteps() {
+        const container = document.getElementById("rt-steps-container");
+        if (!container) return;
+        container.replaceChildren();
+        builderSteps.forEach((step, idx) => {
+          const row = document.createElement("div");
+          row.className = "routine-step-row";
+
+          const topRow = document.createElement("div");
+          topRow.className = "form-row";
+
+          const numBadge = document.createElement("span");
+          numBadge.className = "badge ok mono";
+          numBadge.textContent = "Step " + String(idx + 1);
+          topRow.appendChild(numBadge);
+
+          const toolSel = document.createElement("select");
+          toolSel.className = "select";
+          toolSel.setAttribute("aria-label", "Step " + String(idx + 1) + " action tool");
+          const catalogSource = routineCatalog.length > 0 ? routineCatalog : [
+            { toolName: step.toolName || "app.launch", label: step.toolName || "Open App", fields: [] }
+          ];
+          const hasCur = catalogSource.some((c) => c.toolName === step.toolName);
+          const selOptions = hasCur
+            ? catalogSource
+            : catalogSource.concat([{ toolName: step.toolName, label: step.toolName, fields: [] }]);
+          for (const c of selOptions) {
+            const opt = document.createElement("option");
+            opt.value = String(c.toolName || "");
+            opt.textContent = String(c.label || c.toolName || "");
+            toolSel.appendChild(opt);
+          }
+          toolSel.value = step.toolName;
+          toolSel.addEventListener("change", () => {
+            step.toolName = toolSel.value;
+            step.arguments = defaultArgsForCatalogTool(step.toolName);
+            renderBuilderSteps();
+          });
+          topRow.appendChild(toolSel);
+
+          const labelInp = document.createElement("input");
+          labelInp.className = "input";
+          labelInp.type = "text";
+          labelInp.placeholder = "Step label (optional)";
+          labelInp.value = String(step.label || "");
+          labelInp.style.flex = "1 1 160px";
+          labelInp.setAttribute("aria-label", "Step " + String(idx + 1) + " label");
+          labelInp.addEventListener("input", () => { step.label = labelInp.value; });
+          topRow.appendChild(labelInp);
+
+          const upBtn = document.createElement("button");
+          upBtn.className = "btn btn-sm";
+          upBtn.type = "button";
+          upBtn.textContent = "Up";
+          upBtn.disabled = idx === 0;
+          upBtn.addEventListener("click", () => {
+            if (idx <= 0) return;
+            const tmp = builderSteps[idx - 1];
+            builderSteps[idx - 1] = builderSteps[idx];
+            builderSteps[idx] = tmp;
+            renderBuilderSteps();
+          });
+          topRow.appendChild(upBtn);
+
+          const downBtn = document.createElement("button");
+          downBtn.className = "btn btn-sm";
+          downBtn.type = "button";
+          downBtn.textContent = "Down";
+          downBtn.disabled = idx === builderSteps.length - 1;
+          downBtn.addEventListener("click", () => {
+            if (idx >= builderSteps.length - 1) return;
+            const tmp = builderSteps[idx + 1];
+            builderSteps[idx + 1] = builderSteps[idx];
+            builderSteps[idx] = tmp;
+            renderBuilderSteps();
+          });
+          topRow.appendChild(downBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "btn btn-danger btn-sm";
+          delBtn.type = "button";
+          delBtn.textContent = "Remove";
+          delBtn.disabled = builderSteps.length <= 1;
+          delBtn.addEventListener("click", () => {
+            if (builderSteps.length <= 1) return;
+            builderSteps.splice(idx, 1);
+            renderBuilderSteps();
+          });
+          topRow.appendChild(delBtn);
+
+          row.appendChild(topRow);
+
+          const argsRow = document.createElement("div");
+          argsRow.className = "form-row";
+          const spec = catalogSource.find((c) => c.toolName === step.toolName);
+          const fields = (spec && Array.isArray(spec.fields)) ? spec.fields : [];
+          for (const f of fields) {
+            const pair = document.createElement("span");
+            pair.className = "field-pair";
+            const lbl = document.createElement("label");
+            lbl.className = "field-label";
+            lbl.textContent = String(f.label || f.key || "");
+            pair.appendChild(lbl);
+
+            const curVal = step.arguments && f.key in step.arguments ? step.arguments[f.key] : f.default;
+            if (f.type === "select" && Array.isArray(f.options)) {
+              const sel = document.createElement("select");
+              sel.className = "select";
+              sel.setAttribute("aria-label", String(f.label || f.key));
+              for (const o of f.options) {
+                const opt = document.createElement("option");
+                opt.value = String(o);
+                opt.textContent = String(o);
+                sel.appendChild(opt);
+              }
+              sel.value = curVal !== undefined ? String(curVal) : String(f.options[0] || "");
+              step.arguments[f.key] = sel.value;
+              sel.addEventListener("change", () => { step.arguments[f.key] = sel.value; });
+              pair.appendChild(sel);
+            } else if (f.type === "boolean") {
+              const chk = document.createElement("input");
+              chk.type = "checkbox";
+              chk.checked = Boolean(curVal);
+              chk.setAttribute("aria-label", String(f.label || f.key));
+              step.arguments[f.key] = chk.checked;
+              chk.addEventListener("change", () => { step.arguments[f.key] = chk.checked; });
+              pair.appendChild(chk);
+            } else if (f.type === "number") {
+              const numInp = document.createElement("input");
+              numInp.className = "input";
+              numInp.type = "number";
+              numInp.style.width = "100px";
+              numInp.style.flex = "0 1 110px";
+              numInp.value = String(curVal !== undefined ? curVal : 0);
+              numInp.setAttribute("aria-label", String(f.label || f.key));
+              step.arguments[f.key] = Number(numInp.value);
+              numInp.addEventListener("input", () => {
+                const n = Number(numInp.value);
+                if (Number.isFinite(n)) step.arguments[f.key] = Math.trunc(n);
+              });
+              pair.appendChild(numInp);
+            } else {
+              const txtInp = document.createElement("input");
+              txtInp.className = "input";
+              txtInp.type = "text";
+              txtInp.placeholder = String(f.placeholder || "");
+              txtInp.value = String(curVal !== undefined ? curVal : "");
+              txtInp.style.flex = "1 1 160px";
+              txtInp.setAttribute("aria-label", String(f.label || f.key));
+              step.arguments[f.key] = txtInp.value;
+              txtInp.addEventListener("input", () => { step.arguments[f.key] = txtInp.value; });
+              pair.appendChild(txtInp);
+            }
+            argsRow.appendChild(pair);
+          }
+
+          const delayPair = document.createElement("span");
+          delayPair.className = "field-pair";
+          const delayLbl = document.createElement("label");
+          delayLbl.className = "field-label";
+          delayLbl.textContent = "Delay (ms)";
+          const delayInp = document.createElement("input");
+          delayInp.className = "input";
+          delayInp.type = "number";
+          delayInp.min = "0";
+          delayInp.max = "10000";
+          delayInp.step = "100";
+          delayInp.style.width = "90px";
+          delayInp.style.flex = "0 1 95px";
+          delayInp.value = String(step.delayMs || 0);
+          delayInp.setAttribute("aria-label", "Step " + String(idx + 1) + " delay milliseconds");
+          delayInp.addEventListener("input", () => {
+            const n = Number(delayInp.value);
+            step.delayMs = Number.isFinite(n) && n >= 0 ? Math.min(10000, Math.trunc(n)) : 0;
+          });
+          delayPair.appendChild(delayLbl);
+          delayPair.appendChild(delayInp);
+          argsRow.appendChild(delayPair);
+
+          const errPair = document.createElement("span");
+          errPair.className = "field-pair";
+          const errLbl = document.createElement("label");
+          errLbl.className = "field-label";
+          errLbl.textContent = "On error";
+          const errSel = document.createElement("select");
+          errSel.className = "select";
+          errSel.setAttribute("aria-label", "Step " + String(idx + 1) + " on error behavior");
+          for (const optVal of ["continue", "stop"]) {
+            const o = document.createElement("option");
+            o.value = optVal;
+            o.textContent = optVal;
+            errSel.appendChild(o);
+          }
+          errSel.value = step.onError || "continue";
+          errSel.addEventListener("change", () => { step.onError = errSel.value; });
+          errPair.appendChild(errLbl);
+          errPair.appendChild(errSel);
+          argsRow.appendChild(errPair);
+
+          row.appendChild(argsRow);
+          container.appendChild(row);
+        });
+      }
+
+      function openRoutineBuilder(existing) {
+        const box = document.getElementById("routine-builder-box");
+        const titleEl = document.getElementById("routine-builder-title");
+        const nameEl = document.getElementById("rt-name-input");
+        const trigEl = document.getElementById("rt-triggers-input");
+        const descEl = document.getElementById("rt-desc-input");
+        setRoutineFeedback("", "");
+        if (existing) {
+          editingRoutineId = String(existing.routineId || "");
+          if (titleEl) titleEl.textContent = "Edit Routine: " + String(existing.name || "");
+          if (nameEl) nameEl.value = String(existing.name || "");
+          if (trigEl) trigEl.value = Array.isArray(existing.triggerPhrases) ? existing.triggerPhrases.join(", ") : "";
+          if (descEl) descEl.value = String(existing.description || "");
+          builderSteps = Array.isArray(existing.steps) && existing.steps.length > 0
+            ? existing.steps.map((s) => ({
+                toolName: String(s.toolName || "app.launch"),
+                arguments: Object.assign({}, s.arguments || {}),
+                delayMs: Number(s.delayMs || 0),
+                onError: String(s.onError || "continue"),
+                label: String(s.label || "")
+              }))
+            : [createDefaultBuilderStep()];
+        } else {
+          editingRoutineId = null;
+          if (titleEl) titleEl.textContent = "Create Voice Routine";
+          if (nameEl) nameEl.value = "";
+          if (trigEl) trigEl.value = "";
+          if (descEl) descEl.value = "";
+          builderSteps = [createDefaultBuilderStep()];
+        }
+        renderBuilderSteps();
+        if (box) box.classList.add("open");
+        if (nameEl) nameEl.focus();
+      }
+
+      function closeRoutineBuilder() {
+        const box = document.getElementById("routine-builder-box");
+        if (box) box.classList.remove("open");
+        editingRoutineId = null;
+      }
+
+      function renderRoutines(items) {
+        routineItems = Array.isArray(items) ? items : [];
+        const list = document.getElementById("routines-list");
+        const cntEl = document.getElementById("routines-count");
+        if (!list || !cntEl) return;
+        cntEl.textContent = routineItems.length + " saved";
+        let armedId = "";
+        list.querySelectorAll('button[data-armed="1"]').forEach((btn) => {
+          if (btn.dataset.routineId) armedId = btn.dataset.routineId;
+        });
+        list.replaceChildren();
+        if (routineItems.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "panel-sub";
+          empty.textContent = "No voice routines saved yet. Click New Routine to combine multiple actions into one voice command.";
+          list.appendChild(empty);
+          return;
+        }
+        for (const rt of routineItems) {
+          const card = document.createElement("div");
+          card.className = "routine-card";
+
+          const head = document.createElement("div");
+          head.className = "routine-head";
+
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "feed-meta";
+          const titleEl = document.createElement("span");
+          titleEl.className = "routine-title";
+          titleEl.textContent = String(rt.name || rt.slug || "Routine");
+          titleWrap.appendChild(titleEl);
+
+          const typeBadge = document.createElement("span");
+          typeBadge.className = "badge";
+          typeBadge.textContent = rt.isBuiltin ? "Built-in" : "Custom";
+          titleWrap.appendChild(typeBadge);
+
+          const stateBadge = document.createElement("span");
+          stateBadge.className = "badge " + (rt.enabled ? "ok" : "warn");
+          stateBadge.textContent = rt.enabled ? "Active" : "Paused";
+          titleWrap.appendChild(stateBadge);
+
+          const runsBadge = document.createElement("span");
+          runsBadge.className = "badge mono";
+          const runCnt = Number(rt.runCount || 0);
+          runsBadge.textContent = String(runCnt) + (runCnt === 1 ? " run" : " runs");
+          titleWrap.appendChild(runsBadge);
+
+          head.appendChild(titleWrap);
+
+          const acts = document.createElement("div");
+          acts.className = "actions";
+
+          const runBtn = document.createElement("button");
+          runBtn.className = "btn btn-primary btn-sm";
+          runBtn.type = "button";
+          runBtn.disabled = !rt.enabled;
+          runBtn.textContent = "Run Now";
+          runBtn.setAttribute("aria-label", "Run routine " + String(rt.name || ""));
+          runBtn.addEventListener("click", async () => {
+            setRoutineFeedback("", "");
+            try {
+              const res = await settingsFetch(
+                "/api/routines/" + encodeURIComponent(String(rt.routineId)) + "/run",
+                { method: "POST" }
+              );
+              setRoutineBanner(
+                String(res.summary || "Routine executed."),
+                res.ok ? "ok" : (res.pausedTier2 ? "ok" : "err")
+              );
+              if (Array.isArray(res.routines)) renderRoutines(res.routines);
+            } catch (err) {
+              setRoutineFeedback(err.message || String(err), "err");
+            }
+          });
+          acts.appendChild(runBtn);
+
+          const togBtn = document.createElement("button");
+          togBtn.className = "btn btn-sm";
+          togBtn.type = "button";
+          togBtn.textContent = rt.enabled ? "Pause" : "Enable";
+          togBtn.addEventListener("click", async () => {
+            try {
+              const res = await settingsFetch(
+                "/api/routines/" + encodeURIComponent(String(rt.routineId)) + "/toggle",
+                { method: "POST", body: JSON.stringify({ enabled: !rt.enabled }) }
+              );
+              if (Array.isArray(res.routines)) renderRoutines(res.routines);
+              setRoutineFeedback("Routine '" + String(rt.name) + "' " + (rt.enabled ? "paused." : "enabled."), "ok");
+            } catch (err) {
+              setRoutineFeedback(err.message || String(err), "err");
+            }
+          });
+          acts.appendChild(togBtn);
+
+          const editBtn = document.createElement("button");
+          editBtn.className = "btn btn-sm";
+          editBtn.type = "button";
+          editBtn.textContent = "Edit";
+          editBtn.addEventListener("click", () => openRoutineBuilder(rt));
+          acts.appendChild(editBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "btn btn-danger btn-sm";
+          delBtn.type = "button";
+          delBtn.dataset.routineId = String(rt.routineId || "");
+          if (armedId && armedId === String(rt.routineId || "")) {
+            delBtn.dataset.armed = "1";
+            delBtn.textContent = "Confirm Delete?";
+          } else {
+            delBtn.textContent = "Delete";
+          }
+          delBtn.addEventListener("click", async () => {
+            if (delBtn.dataset.armed !== "1") {
+              delBtn.dataset.armed = "1";
+              delBtn.textContent = "Confirm Delete?";
+              setTimeout(() => {
+                if (delBtn.isConnected) {
+                  delBtn.dataset.armed = "0";
+                  delBtn.textContent = "Delete";
+                }
+              }, 3500);
+              return;
+            }
+            try {
+              const res = await settingsFetch(
+                "/api/routines/" + encodeURIComponent(String(rt.routineId)),
+                { method: "DELETE" }
+              );
+              if (Array.isArray(res.routines)) renderRoutines(res.routines);
+              setRoutineFeedback("Deleted routine '" + String(rt.name) + "'.", "ok");
+            } catch (err) {
+              setRoutineFeedback(err.message || String(err), "err");
+            }
+          });
+          acts.appendChild(delBtn);
+
+          head.appendChild(acts);
+          card.appendChild(head);
+
+          if (rt.description) {
+            const descEl = document.createElement("div");
+            descEl.className = "routine-desc";
+            descEl.textContent = String(rt.description);
+            card.appendChild(descEl);
+          }
+
+          if (Array.isArray(rt.triggerPhrases) && rt.triggerPhrases.length > 0) {
+            const trigRow = document.createElement("div");
+            trigRow.className = "routine-steps";
+            const sayLbl = document.createElement("span");
+            sayLbl.className = "panel-sub";
+            sayLbl.textContent = "Say:";
+            trigRow.appendChild(sayLbl);
+            for (const tp of rt.triggerPhrases) {
+              const tBadge = document.createElement("span");
+              tBadge.className = "badge";
+              tBadge.textContent = "'" + String(tp) + "'";
+              trigRow.appendChild(tBadge);
+            }
+            card.appendChild(trigRow);
+          }
+
+          const stepRow = document.createElement("div");
+          stepRow.className = "routine-steps";
+          const stepsArr = Array.isArray(rt.steps) ? rt.steps : [];
+          stepsArr.forEach((st, idx) => {
+            const stChip = document.createElement("span");
+            stChip.className = "badge mono";
+            stChip.textContent = String(idx + 1) + ". " + String(st.label || st.toolName || "");
+            stepRow.appendChild(stChip);
+          });
+          card.appendChild(stepRow);
+          list.appendChild(card);
+        }
+      }
+
+      async function loadRoutines() {
+        try {
+          const res = await settingsFetch("/api/routines");
+          if (Array.isArray(res.catalog)) routineCatalog = res.catalog;
+          renderRoutines(res.routines || []);
+        } catch (err) {
+          setRoutineFeedback("Could not load routines: " + (err.message || String(err)), "err");
+        }
+      }
+
+      document.getElementById("routine-new-btn").addEventListener("click", () => openRoutineBuilder(null));
+      document.getElementById("routines-refresh-btn").addEventListener("click", loadRoutines);
+      document.getElementById("rt-cancel-btn").addEventListener("click", closeRoutineBuilder);
+      document.getElementById("rt-add-step-btn").addEventListener("click", () => {
+        if (builderSteps.length >= 12) {
+          setRoutineFeedback("A routine can include up to 12 steps.", "err");
+          return;
+        }
+        builderSteps.push(createDefaultBuilderStep());
+        renderBuilderSteps();
+      });
+      document.getElementById("rt-save-btn").addEventListener("click", async () => {
+        const nameVal = (document.getElementById("rt-name-input").value || "").trim();
+        const trigRaw = (document.getElementById("rt-triggers-input").value || "").trim();
+        const descVal = (document.getElementById("rt-desc-input").value || "").trim();
+        if (!nameVal) {
+          setRoutineFeedback("Please enter a routine name.", "err");
+          return;
+        }
+        const triggers = trigRaw
+          ? trigRaw.split(",").map((s) => s.trim()).filter(Boolean)
+          : [nameVal.toLowerCase()];
+        const payload = {
+          routineId: editingRoutineId || null,
+          name: nameVal,
+          triggerPhrases: triggers,
+          description: descVal,
+          enabled: true,
+          steps: builderSteps.map((s) => {
+            const out = {
+              toolName: s.toolName,
+              arguments: Object.assign({}, s.arguments || {}),
+              delayMs: Number(s.delayMs || 0),
+              onError: s.onError === "stop" ? "stop" : "continue"
+            };
+            const cleanLbl = String(s.label || "").trim();
+            if (cleanLbl) out.label = cleanLbl;
+            return out;
+          })
+        };
+        try {
+          const res = await settingsFetch("/api/routines", {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          if (Array.isArray(res.routines)) renderRoutines(res.routines);
+          closeRoutineBuilder();
+          setRoutineFeedback("Saved voice routine '" + nameVal + "'.", "ok");
+        } catch (err) {
+          setRoutineFeedback(err.message || String(err), "err");
+        }
+      });
+
       refreshHealth();
       loadOperatorSettings();
+      loadRoutines();
       loadOnboardingStatus(true);
       connectUiSocket();
     })();

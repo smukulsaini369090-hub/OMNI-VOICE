@@ -1,8 +1,9 @@
-"""Hub-built-in Tier-1 SQLite memory tools (memory.remember & memory.recall).
+"""Hub-built-in Tier-1 SQLite memory and multi-step voice routine tools.
 
 Kept separate from the 21 universal OS MCP tools in TOOL_REGISTRY so OS spokes
 (Windows/macOS/Linux/Android) preserve 100% schema parity while Core Hub exposes
-persistent conversational memory seamlessly to Gemini Live and local Ollama.
+persistent conversational memory and saved multi-step voice routines cleanly
+to Gemini Live and local Ollama.
 """
 
 from __future__ import annotations
@@ -10,12 +11,13 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from security_policy import quarantine_untrusted_text
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from security_policy import PolicyEngine, quarantine_untrusted_text
 from security_policy.audit_log import HashChainedAuditLogger
 from shared_contracts import (
     AuditRecordInput,
@@ -28,7 +30,12 @@ from shared_contracts import (
     inline_schema_defs,
 )
 
-from core_hub.memory_store import AsyncSQLiteMemoryStore, UserMemoryRecord
+from core_hub.memory_store import AsyncSQLiteMemoryStore, UserMemoryRecord, VoiceRoutineRecord
+from core_hub.routines import (
+    match_routine,
+    serialize_routine_record,
+    validate_routine_steps,
+)
 
 
 class RememberMemoryInput(BaseModel):
@@ -71,9 +78,119 @@ class RecallMemoryInput(BaseModel):
     )
 
 
+class RoutineManageStepInput(BaseModel):
+    """Gemini-Live-safe step schema for routine.manage (zero bare Type.OBJECT nodes)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    tool_name: str = Field(
+        alias="toolName",
+        min_length=1,
+        max_length=64,
+        description="Universal OMNI-VOICE MCP tool name from TOOL_REGISTRY (e.g. 'app.launch').",
+    )
+    arguments_json: str = Field(
+        default="{}",
+        alias="argumentsJson",
+        max_length=4000,
+        description=(
+            "JSON object string of arguments for toolName "
+            "(for example '{\"appIdentifier\": \"vscode\"}')."
+        ),
+    )
+    delay_ms: int = Field(
+        default=0,
+        alias="delayMs",
+        ge=0,
+        le=10_000,
+        description="Optional delay in milliseconds before executing this step (0-10000).",
+    )
+    on_error: Literal["stop", "continue"] = Field(
+        default="continue",
+        alias="onError",
+        description="Whether to continue remaining steps or stop if this step fails.",
+    )
+    label: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional concise human-readable label for this step.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_dict_arguments(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if "arguments" in data:
+            arg_val = data.pop("arguments")
+            if "argumentsJson" not in data and "arguments_json" not in data:
+                if isinstance(arg_val, dict):
+                    data["argumentsJson"] = json.dumps(arg_val, ensure_ascii=False)
+                elif isinstance(arg_val, str):
+                    data["argumentsJson"] = arg_val
+        return data
+
+
+class RunRoutineInput(BaseModel):
+    """Strict schema for running a saved multi-step voice routine."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    routine: str = Field(
+        min_length=1,
+        max_length=120,
+        description=(
+            "Saved routine name, spoken trigger phrase (for example 'Coding Mode', "
+            "'Morning Briefing', 'Focus Mode'), slug, or routineId."
+        ),
+    )
+
+
+class ManageRoutineInput(BaseModel):
+    """Strict schema for listing, creating, updating, enabling, or deleting voice routines."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    action: Literal["list", "save", "delete", "enable", "disable"] = Field(
+        description="Routine management operation: list, save, delete, enable, or disable."
+    )
+    routine_id: str | None = Field(
+        default=None,
+        alias="routineId",
+        max_length=80,
+        description="Optional routineId or slug for save, delete, enable, or disable.",
+    )
+    name: str | None = Field(
+        default=None,
+        max_length=80,
+        description="Routine display name (required when action='save').",
+    )
+    trigger_phrases: list[str] = Field(
+        default_factory=list,
+        alias="triggerPhrases",
+        max_length=12,
+        description="Spoken Hinglish or English trigger phrases for this routine.",
+    )
+    description: str = Field(
+        default="",
+        max_length=240,
+        description="Brief human summary of what the routine does.",
+    )
+    steps: list[RoutineManageStepInput] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Ordered list of MCP action steps (1-12 required when action='save').",
+    )
+    enabled: bool = Field(
+        default=True,
+        description="Whether this routine is enabled for execution.",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HubToolSpec:
-    """Specification for a Core Hub built-in Tier-1 tool."""
+    """Specification for a Core Hub built-in memory or routine tool."""
 
     name: str
     description: str
@@ -98,6 +215,23 @@ HUB_TOOL_SPECS: dict[str, HubToolSpec] = {
             "stored facts from persistent SQLite memory."
         ),
         input_model=RecallMemoryInput,
+    ),
+    "routine.run": HubToolSpec(
+        name="routine.run",
+        description=(
+            "Execute a saved multi-step voice routine by name, Hinglish/English trigger "
+            "phrase (for example 'Coding Mode', 'Morning Briefing', 'Focus Mode'), or ID. "
+            "Runs each configured MCP step sequentially through PolicyEngine."
+        ),
+        input_model=RunRoutineInput,
+    ),
+    "routine.manage": HubToolSpec(
+        name="routine.manage",
+        description=(
+            "List, save/create/update, enable, disable, or delete persistent multi-step "
+            "voice routines stored in SQLite."
+        ),
+        input_model=ManageRoutineInput,
     ),
 }
 
@@ -261,6 +395,35 @@ def _append_audit(
     )
 
 
+RoutineRunnerFn = Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]]
+
+
+def _hub_error_envelope(
+    tool_name: str,
+    *,
+    platform: OsPlatform,
+    code: ToolErrorCode,
+    message: str,
+    latency_ms: float,
+    security_tier: SecurityTier = SecurityTier.TIER_1,
+) -> ToolResultEnvelope:
+    return ToolResultEnvelope(
+        ok=False,
+        tool_name=tool_name,
+        platform=platform,
+        security_tier=security_tier,
+        scheduling=SchedulingPolicy.INTERRUPT,
+        latency_ms=round(max(0.0, latency_ms), 2),
+        quarantined=False,
+        data=None,
+        error=ToolError(
+            code=code,
+            message=message,
+            retryable=False,
+        ),
+    )
+
+
 async def execute_hub_tool(
     tool_name: str,
     arguments: dict[str, Any],
@@ -270,8 +433,10 @@ async def execute_hub_tool(
     audit_logger: HashChainedAuditLogger | None = None,
     actor: str = "system",
     session_id: str = "default",
+    policy_engine: PolicyEngine | None = None,
+    routine_runner: RoutineRunnerFn | None = None,
 ) -> ToolResultEnvelope:
-    """Validate, audit, and execute a Hub-built-in memory tool cleanly."""
+    """Validate, audit, and execute a Hub-built-in memory or voice routine tool cleanly."""
     t0 = time.perf_counter()
     spec = HUB_TOOL_SPECS.get(tool_name)
     if spec is None:
@@ -361,6 +526,237 @@ async def execute_hub_tool(
             "count": len(matches),
             "memories": [_memory_record_to_dict(item, quarantine_value=True) for item in matches],
         }
+    elif isinstance(validated, RunRoutineInput):
+        enabled_routines = await memory_store.list_routines(enabled_only=True)
+        matched = match_routine(enabled_routines, validated.routine)
+        if matched is None:
+            all_routines = await memory_store.list_routines(enabled_only=False)
+            disabled_match = match_routine(all_routines, validated.routine)
+            lat = (time.perf_counter() - t0) * 1000.0
+            if disabled_match is not None and not disabled_match.enabled:
+                msg = (
+                    f"Routine '{disabled_match.name}' is currently disabled. "
+                    f"Enable it first with routine.manage(action='enable', "
+                    f"routineId='{disabled_match.routine_id}')."
+                )
+            else:
+                names = ", ".join(r.name for r in enabled_routines) or "none saved yet"
+                msg = f"No saved routine matched '{validated.routine}'. Available: {names}."
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="TARGET_NOT_FOUND",
+                decision_kind="DENY_VALIDATION",
+                latency_ms=lat,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=ToolErrorCode.TARGET_NOT_FOUND,
+                message=msg,
+                latency_ms=lat,
+            )
+
+        if routine_runner is None:
+            lat = (time.perf_counter() - t0) * 1000.0
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="INTERNAL_ERROR",
+                decision_kind="DENY_VALIDATION",
+                latency_ms=lat,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message="Routine runner is not configured in this context.",
+                latency_ms=lat,
+            )
+
+        run_env = await routine_runner(matched)
+        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+        if run_env.latency_ms <= 0.0:
+            run_env = run_env.model_copy(update={"latency_ms": lat})
+        outcome_label = (
+            "PAUSED_TIER_2"
+            if run_env.confirmation_challenge is not None
+            else ("EXECUTED_ALLOWED" if run_env.ok else "EXECUTED_WITH_ERRORS")
+        )
+        _append_audit(
+            audit_logger,
+            tool_name=tool_name,
+            args=arguments,
+            platform=platform,
+            actor=actor,
+            session_id=session_id,
+            outcome=outcome_label,
+            decision_kind="REQUIRE_NONCE" if run_env.confirmation_challenge else "ALLOW",
+            latency_ms=lat,
+        )
+        return run_env
+    elif isinstance(validated, ManageRoutineInput):
+        all_routines = await memory_store.list_routines(enabled_only=False)
+        if validated.action == "list":
+            data = {
+                "action": "list",
+                "count": len(all_routines),
+                "routines": [
+                    serialize_routine_record(item, quarantine_for_llm=True)
+                    for item in all_routines
+                ],
+            }
+        elif validated.action == "save":
+            clean_name = (validated.name or "").strip()
+            if not clean_name or not validated.steps:
+                lat = (time.perf_counter() - t0) * 1000.0
+                msg = "action='save' requires both non-empty 'name' and at least 1 step."
+                _append_audit(
+                    audit_logger,
+                    tool_name=tool_name,
+                    args=arguments,
+                    platform=platform,
+                    actor=actor,
+                    session_id=session_id,
+                    outcome="VALIDATION_ERROR",
+                    decision_kind="DENY_VALIDATION",
+                    latency_ms=lat,
+                )
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.VALIDATION_ERROR,
+                    message=msg,
+                    latency_ms=lat,
+                )
+
+            raw_steps: list[dict[str, Any]] = []
+            try:
+                for idx, st in enumerate(validated.steps, start=1):
+                    parsed_args = json.loads(st.arguments_json or "{}")
+                    if not isinstance(parsed_args, dict):
+                        raise ValueError(
+                            f"Step {idx}: argumentsJson must decode to a JSON object."
+                        )
+                    raw_steps.append(
+                        {
+                            "toolName": st.tool_name,
+                            "arguments": parsed_args,
+                            "delayMs": st.delay_ms,
+                            "onError": st.on_error,
+                            "label": st.label,
+                        }
+                    )
+                validated_steps = validate_routine_steps(
+                    raw_steps,
+                    platform=platform,
+                    policy_engine=policy_engine,
+                )
+            except (json.JSONDecodeError, ValueError) as exc:
+                lat = (time.perf_counter() - t0) * 1000.0
+                err_txt = str(exc)
+                is_t3 = "Tier-3" in err_txt
+                _append_audit(
+                    audit_logger,
+                    tool_name=tool_name,
+                    args=arguments,
+                    platform=platform,
+                    actor=actor,
+                    session_id=session_id,
+                    outcome="DENY_TIER_3" if is_t3 else "VALIDATION_ERROR",
+                    decision_kind="DENY_TIER_3" if is_t3 else "DENY_VALIDATION",
+                    latency_ms=lat,
+                )
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=(
+                        ToolErrorCode.POLICY_TIER_3_BLOCKED
+                        if is_t3
+                        else ToolErrorCode.VALIDATION_ERROR
+                    ),
+                    message=err_txt,
+                    latency_ms=lat,
+                    security_tier=SecurityTier.TIER_3 if is_t3 else SecurityTier.TIER_1,
+                )
+
+            existing_match = None
+            if validated.routine_id:
+                existing_match = await memory_store.get_routine(validated.routine_id)
+            if existing_match is None:
+                existing_match = match_routine(all_routines, clean_name)
+
+            saved_rec = await memory_store.upsert_routine(
+                name=clean_name,
+                trigger_phrases=validated.trigger_phrases,
+                description=validated.description,
+                steps=validated_steps,
+                enabled=validated.enabled,
+                routine_id=(
+                    existing_match.routine_id
+                    if existing_match is not None
+                    else validated.routine_id
+                ),
+                is_builtin=existing_match.is_builtin if existing_match is not None else False,
+            )
+            data = {
+                "action": "save",
+                "saved": True,
+                "routine": serialize_routine_record(saved_rec, quarantine_for_llm=False),
+            }
+        else:
+            lookup_key = (validated.routine_id or validated.name or "").strip()
+            target = (
+                (await memory_store.get_routine(lookup_key)) if lookup_key else None
+            ) or match_routine(all_routines, lookup_key)
+            if target is None:
+                lat = (time.perf_counter() - t0) * 1000.0
+                msg = f"No saved routine matched '{lookup_key}'."
+                _append_audit(
+                    audit_logger,
+                    tool_name=tool_name,
+                    args=arguments,
+                    platform=platform,
+                    actor=actor,
+                    session_id=session_id,
+                    outcome="TARGET_NOT_FOUND",
+                    decision_kind="DENY_VALIDATION",
+                    latency_ms=lat,
+                )
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.TARGET_NOT_FOUND,
+                    message=msg,
+                    latency_ms=lat,
+                )
+            if validated.action == "delete":
+                deleted = await memory_store.delete_routine(target.routine_id)
+                data = {
+                    "action": "delete",
+                    "deleted": deleted,
+                    "routineId": target.routine_id,
+                    "name": target.name,
+                }
+            else:
+                want_enabled = validated.action == "enable"
+                updated = await memory_store.set_routine_enabled(target.routine_id, want_enabled)
+                data = {
+                    "action": validated.action,
+                    "routine": (
+                        serialize_routine_record(updated, quarantine_for_llm=False)
+                        if updated is not None
+                        else serialize_routine_record(target, quarantine_for_llm=False)
+                    ),
+                }
     else:
         data = {}
 

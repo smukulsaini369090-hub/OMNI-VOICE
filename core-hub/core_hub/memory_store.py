@@ -72,6 +72,35 @@ class UserMemoryRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class VoiceRoutineStepData:
+    """Persisted step inside a multi-step voice routine."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+    delay_ms: int = 0
+    on_error: Literal["stop", "continue"] = "continue"
+    label: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceRoutineRecord:
+    """Persisted multi-step voice routine stored in SQLite."""
+
+    routine_id: str
+    slug: str
+    name: str
+    trigger_phrases: tuple[str, ...]
+    description: str
+    steps: tuple[VoiceRoutineStepData, ...]
+    enabled: bool = True
+    is_builtin: bool = False
+    run_count: int = 0
+    last_run_utc: str | None = None
+    created_utc: str = ""
+    updated_utc: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class WeatherSettingsRecord:
     """Persisted custom Open-Meteo weather location & unit preferences."""
 
@@ -263,6 +292,30 @@ class AsyncSQLiteMemoryStore:
                     value_json TEXT NOT NULL,
                     updated_utc TEXT NOT NULL
                 );
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS voice_routines (
+                    routine_id TEXT PRIMARY KEY,
+                    slug TEXT UNIQUE NOT NULL,
+                    name TEXT NOT NULL,
+                    trigger_phrases_json TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    steps_json TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    is_builtin INTEGER NOT NULL DEFAULT 0,
+                    run_count INTEGER NOT NULL DEFAULT 0,
+                    last_run_utc TEXT,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_voice_routines_enabled
+                ON voice_routines (enabled, updated_utc DESC);
                 """
             )
             await conn.commit()
@@ -1025,6 +1078,361 @@ class AsyncSQLiteMemoryStore:
                 )
             await conn.commit()
         return await self.get_operator_settings()
+
+    @staticmethod
+    def _slugify_routine_name(name: str) -> str:
+        raw = "".join(ch.lower() if ch.isalnum() else "_" for ch in name.strip())
+        parts = [p for p in raw.split("_") if p]
+        slug = "_".join(parts)[:64]
+        return slug or f"routine_{secrets.token_hex(4)}"
+
+    @staticmethod
+    def _row_to_routine_record(row: aiosqlite.Row) -> VoiceRoutineRecord:
+        triggers_raw = json.loads(str(row["trigger_phrases_json"]))
+        triggers = tuple(
+            sanitize_plain_text(str(item), max_chars=120)
+            for item in triggers_raw
+            if isinstance(item, str) and sanitize_plain_text(item, max_chars=120)
+        )
+        steps_raw = json.loads(str(row["steps_json"]))
+        steps: list[VoiceRoutineStepData] = []
+        if isinstance(steps_raw, list):
+            for st in steps_raw:
+                if not isinstance(st, Mapping):
+                    continue
+                on_err_raw = str(st.get("onError") or st.get("on_error") or "continue")
+                on_err: Literal["stop", "continue"] = (
+                    "stop" if on_err_raw == "stop" else "continue"
+                )
+                raw_args = st.get("arguments")
+                args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+                raw_label = st.get("label")
+                clean_label = (
+                    sanitize_plain_text(str(raw_label), max_chars=120) or None
+                    if isinstance(raw_label, str) and raw_label.strip()
+                    else None
+                )
+                steps.append(
+                    VoiceRoutineStepData(
+                        tool_name=str(st.get("toolName") or st.get("tool_name") or ""),
+                        arguments=args_dict,
+                        delay_ms=max(
+                            0, min(10_000, int(st.get("delayMs", st.get("delay_ms", 0)) or 0))
+                        ),
+                        on_error=on_err,
+                        label=clean_label,
+                    )
+                )
+        return VoiceRoutineRecord(
+            routine_id=str(row["routine_id"]),
+            slug=str(row["slug"]),
+            name=str(row["name"]),
+            trigger_phrases=triggers,
+            description=str(row["description"]),
+            steps=tuple(steps),
+            enabled=bool(int(row["enabled"])),
+            is_builtin=bool(int(row["is_builtin"])),
+            run_count=int(row["run_count"]),
+            last_run_utc=str(row["last_run_utc"]) if row["last_run_utc"] is not None else None,
+            created_utc=str(row["created_utc"]),
+            updated_utc=str(row["updated_utc"]),
+        )
+
+    async def list_routines(self, *, enabled_only: bool = False) -> list[VoiceRoutineRecord]:
+        """List saved voice routines ordered by built-in/recent order."""
+        async with self._lock:
+            conn = self._require_conn()
+            if enabled_only:
+                async with conn.execute(
+                    """
+                    SELECT routine_id, slug, name, trigger_phrases_json, description, steps_json,
+                           enabled, is_builtin, run_count, last_run_utc, created_utc, updated_utc
+                    FROM voice_routines
+                    WHERE enabled = 1
+                    ORDER BY updated_utc DESC, name ASC;
+                    """
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            else:
+                async with conn.execute(
+                    """
+                    SELECT routine_id, slug, name, trigger_phrases_json, description, steps_json,
+                           enabled, is_builtin, run_count, last_run_utc, created_utc, updated_utc
+                    FROM voice_routines
+                    ORDER BY updated_utc DESC, name ASC;
+                    """
+                ) as cursor:
+                    rows = await cursor.fetchall()
+        return [self._row_to_routine_record(row) for row in rows]
+
+    async def get_routine(self, routine_id_or_slug: str) -> VoiceRoutineRecord | None:
+        """Fetch a saved voice routine by routine_id or slug."""
+        key = routine_id_or_slug.strip()
+        if not key:
+            return None
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT routine_id, slug, name, trigger_phrases_json, description, steps_json,
+                       enabled, is_builtin, run_count, last_run_utc, created_utc, updated_utc
+                FROM voice_routines
+                WHERE routine_id = ? OR LOWER(slug) = LOWER(?)
+                LIMIT 1;
+                """,
+                (key, key),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return self._row_to_routine_record(row) if row is not None else None
+
+    async def upsert_routine(
+        self,
+        *,
+        name: str,
+        trigger_phrases: tuple[str, ...] | list[str],
+        steps: tuple[VoiceRoutineStepData, ...] | list[VoiceRoutineStepData],
+        description: str = "",
+        enabled: bool = True,
+        routine_id: str | None = None,
+        is_builtin: bool = False,
+    ) -> VoiceRoutineRecord:
+        """Create or update a persisted voice routine in SQLite WAL."""
+        clean_name = sanitize_plain_text(name, max_chars=80)
+        if not clean_name:
+            raise ValueError("Routine name must not be empty")
+        clean_desc = sanitize_plain_text(description, max_chars=240)
+        clean_triggers: list[str] = []
+        seen_t: set[str] = set()
+        for raw_t in trigger_phrases:
+            ct = sanitize_plain_text(raw_t, max_chars=120)
+            if ct and ct.lower() not in seen_t:
+                seen_t.add(ct.lower())
+                clean_triggers.append(ct)
+        if not clean_triggers:
+            clean_triggers.append(clean_name.lower())
+        if not steps:
+            raise ValueError("Routine must contain at least one step")
+
+        base_slug = self._slugify_routine_name(clean_name)
+        steps_payload = [
+            {
+                "toolName": st.tool_name,
+                "arguments": dict(st.arguments),
+                "delayMs": int(st.delay_ms),
+                "onError": st.on_error,
+                **({"label": sanitize_plain_text(st.label, max_chars=120)} if st.label else {}),
+            }
+            for st in steps
+        ]
+        triggers_json = json.dumps(clean_triggers, ensure_ascii=True)
+        steps_json = json.dumps(steps_payload, ensure_ascii=True)
+        now_utc = _utc_iso_now()
+
+        conn = self._require_conn()
+        async with self._lock:
+            existing_row: aiosqlite.Row | None = None
+            target_id = (routine_id or "").strip()
+            if target_id:
+                async with conn.execute(
+                    "SELECT * FROM voice_routines WHERE routine_id = ? LIMIT 1;",
+                    (target_id,),
+                ) as cursor:
+                    existing_row = await cursor.fetchone()
+            else:
+                async with conn.execute(
+                    "SELECT * FROM voice_routines WHERE LOWER(slug) = LOWER(?) LIMIT 1;",
+                    (base_slug,),
+                ) as cursor:
+                    existing_row = await cursor.fetchone()
+
+            if existing_row is not None:
+                final_id = str(existing_row["routine_id"])
+                final_slug = str(existing_row["slug"])
+                created_utc = str(existing_row["created_utc"])
+                run_count = int(existing_row["run_count"])
+                last_run_utc = (
+                    str(existing_row["last_run_utc"])
+                    if existing_row["last_run_utc"] is not None
+                    else None
+                )
+                await conn.execute(
+                    """
+                    UPDATE voice_routines
+                    SET name = ?, trigger_phrases_json = ?, description = ?, steps_json = ?,
+                        enabled = ?, is_builtin = ?, updated_utc = ?
+                    WHERE routine_id = ?;
+                    """,
+                    (
+                        clean_name,
+                        triggers_json,
+                        clean_desc,
+                        steps_json,
+                        1 if enabled else 0,
+                        1 if is_builtin else int(existing_row["is_builtin"]),
+                        now_utc,
+                        final_id,
+                    ),
+                )
+            else:
+                final_id = target_id or f"rtn_{secrets.token_hex(6)}"
+                final_slug = base_slug
+                async with conn.execute(
+                    "SELECT 1 FROM voice_routines WHERE LOWER(slug) = LOWER(?) LIMIT 1;",
+                    (final_slug,),
+                ) as cursor:
+                    if await cursor.fetchone() is not None:
+                        final_slug = f"{base_slug[:55]}_{secrets.token_hex(3)}"
+                created_utc = now_utc
+                run_count = 0
+                last_run_utc = None
+                await conn.execute(
+                    """
+                    INSERT INTO voice_routines (
+                        routine_id, slug, name, trigger_phrases_json, description, steps_json,
+                        enabled, is_builtin, run_count, last_run_utc, created_utc, updated_utc
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?);
+                    """,
+                    (
+                        final_id,
+                        final_slug,
+                        clean_name,
+                        triggers_json,
+                        clean_desc,
+                        steps_json,
+                        1 if enabled else 0,
+                        1 if is_builtin else 0,
+                        created_utc,
+                        now_utc,
+                    ),
+                )
+            await conn.commit()
+
+        return VoiceRoutineRecord(
+            routine_id=final_id,
+            slug=final_slug,
+            name=clean_name,
+            trigger_phrases=tuple(clean_triggers),
+            description=clean_desc,
+            steps=tuple(steps),
+            enabled=enabled,
+            is_builtin=is_builtin,
+            run_count=run_count,
+            last_run_utc=last_run_utc,
+            created_utc=created_utc,
+            updated_utc=now_utc,
+        )
+
+    async def set_routine_enabled(
+        self, routine_id: str, enabled: bool
+    ) -> VoiceRoutineRecord | None:
+        """Toggle a saved routine's enabled flag."""
+        clean_id = routine_id.strip()
+        if not clean_id:
+            return None
+        now_utc = _utc_iso_now()
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                """
+                UPDATE voice_routines
+                SET enabled = ?, updated_utc = ?
+                WHERE routine_id = ? OR LOWER(slug) = LOWER(?);
+                """,
+                (1 if enabled else 0, now_utc, clean_id, clean_id),
+            )
+            await conn.commit()
+            if (cur.rowcount or 0) <= 0:
+                return None
+        return await self.get_routine(clean_id)
+
+    async def record_routine_run(self, routine_id: str) -> VoiceRoutineRecord | None:
+        """Increment execution counter and timestamp for a routine."""
+        clean_id = routine_id.strip()
+        if not clean_id:
+            return None
+        now_utc = _utc_iso_now()
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                """
+                UPDATE voice_routines
+                SET run_count = run_count + 1, last_run_utc = ?
+                WHERE routine_id = ?;
+                """,
+                (now_utc, clean_id),
+            )
+            await conn.commit()
+            if (cur.rowcount or 0) <= 0:
+                return None
+        return await self.get_routine(clean_id)
+
+    async def delete_routine(self, routine_id: str) -> bool:
+        """Delete a saved routine by routine_id or slug."""
+        clean_id = routine_id.strip()
+        if not clean_id:
+            return False
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                "DELETE FROM voice_routines WHERE routine_id = ? OR LOWER(slug) = LOWER(?);",
+                (clean_id, clean_id),
+            )
+            await conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def seed_default_routines_if_unseeded(
+        self,
+        starters: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+    ) -> bool:
+        """Seed starter voice routines once cleanly without resurrecting user-deleted routines."""
+        conn = self._require_conn()
+        async with self._lock:
+            async with conn.execute(
+                "SELECT value_json FROM operator_settings WHERE setting_key = ?;",
+                ("routines_seeded_v1",),
+            ) as cursor:
+                if await cursor.fetchone() is not None:
+                    return False
+            async with conn.execute("SELECT COUNT(*) FROM voice_routines;") as cursor:
+                row = await cursor.fetchone()
+                existing_count = int(row[0]) if row is not None else 0
+            now_utc = _utc_iso_now()
+            await conn.execute(
+                """
+                INSERT INTO operator_settings (setting_key, value_json, updated_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO NOTHING;
+                """,
+                ("routines_seeded_v1", json.dumps({"seeded": True}), now_utc),
+            )
+            await conn.commit()
+
+        if existing_count > 0:
+            return False
+        for item in starters:
+            raw_steps = [
+                VoiceRoutineStepData(
+                    tool_name=str(s["toolName"]),
+                    arguments=dict(s.get("arguments") or {}),
+                    delay_ms=int(s.get("delayMs") or 0),
+                    on_error=(
+                        "stop" if str(s.get("onError") or "continue") == "stop" else "continue"
+                    ),
+                    label=str(s["label"]) if s.get("label") else None,
+                )
+                for s in item.get("steps", ())
+            ]
+            await self.upsert_routine(
+                name=str(item["name"]),
+                trigger_phrases=list(item.get("triggerPhrases") or ()),
+                description=str(item.get("description") or ""),
+                steps=raw_steps,
+                enabled=bool(item.get("enabled", True)),
+                routine_id=str(item.get("routineId") or "") or None,
+                is_builtin=True,
+            )
+        return True
 
     async def close(self) -> None:
         """Close the SQLite connection cleanly."""

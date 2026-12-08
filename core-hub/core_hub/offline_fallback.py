@@ -43,11 +43,16 @@ from shared_contracts import (
 from core_hub.config import HubSettings
 from core_hub.hub_tools import build_hub_ollama_tools, execute_hub_tool, is_hub_tool
 from core_hub.mcp_router import McpRouter
+from core_hub.routines import (
+    RoutineExecutor,
+    match_routine,
+    normalize_routine_query,
+)
 
 if TYPE_CHECKING:
     from security_policy.engine import PolicyEngine
 
-    from core_hub.memory_store import AsyncSQLiteMemoryStore
+    from core_hub.memory_store import AsyncSQLiteMemoryStore, VoiceRoutineRecord
 
 _LOGGER = structlog.get_logger(__name__)
 
@@ -241,6 +246,34 @@ def format_tool_result_for_speech(
         mems = data.get("memories")
         cnt = len(mems) if isinstance(mems, list) else int(data.get("count") or 0)
         return f"Recalled {cnt} saved memor{'y' if cnt == 1 else 'ies'}."
+
+    if tool_name == "routine.run":
+        summary = sanitize_speech_first_reply(str(data.get("summary") or ""))
+        if summary:
+            return summary
+        rname = sanitize_speech_first_reply(str(data.get("routineName") or "routine"))
+        return f"Executed routine {rname}."
+
+    if tool_name == "routine.manage":
+        action = str(data.get("action") or "")
+        if action == "list":
+            cnt = int(data.get("count") or 0)
+            return f"You have {cnt} saved voice routine{'s' if cnt != 1 else ''}."
+        if action == "delete":
+            rname = sanitize_speech_first_reply(str(data.get("name") or "routine"))
+            return f"Deleted routine {rname}."
+        rt = data.get("routine")
+        rname = (
+            sanitize_speech_first_reply(str(rt.get("name") or "routine"))
+            if isinstance(rt, dict)
+            else "routine"
+        )
+        if action == "save":
+            return f"Saved routine {rname}."
+        if action in {"enable", "disable"}:
+            state_word = "enabled" if action == "enable" else "disabled"
+            return f"Routine {rname} {state_word}."
+        return "Updated voice routines."
 
     if tool_name == "clipboard.manage":
         return "Clipboard updated."
@@ -598,8 +631,11 @@ class OllamaLlmBackend:
                         "Fluently understand and reply in "
                         "natural Hinglish or English matching the user (e.g. 'volume kam kar', "
                         "'notepad khol', 'Open camera' -> app.launch(appIdentifier='camera'), "
-                        "'scroll down kar', 'left side snap kar'). Use MCP or "
-                        "memory.* tool calls when appropriate (screen.find_text to find/click "
+                        "'scroll down kar', 'left side snap kar'). Use MCP, "
+                        "memory.*, or routine.* tool calls when appropriate (routine.run to launch "
+                        "saved multi-step routines like 'Coding Mode', 'Morning Briefing', "
+                        "'Focus Mode'; routine.manage to save/list/toggle routines; "
+                        "screen.find_text to find/click "
                         "words on screen, ui.search to search inside active app/screen, "
                         "system.control_center for Wi-Fi/Bluetooth/Airplane mode/Hotspot/"
                         "Night Light/Battery Saver/DND/Settings including offline recovery, "
@@ -951,6 +987,10 @@ class OfflineCircuitBreaker:
         if isinstance(self._llm_backend, OllamaLlmBackend):
             self._llm_backend.update_model(model_name)
 
+    async def synthesize_offline_speech(self, text: str) -> bytes:
+        """Synthesize 24 kHz PCM notice locally via configured Piper/SAPI TTS backend."""
+        return await self._tts_backend.synthesize(sanitize_speech_first_reply(text) or "Done.")
+
     async def execute_offline_turn(
         self,
         *,
@@ -966,6 +1006,7 @@ class OfflineCircuitBreaker:
         confirmation_origin: ConfirmationOrigin = ConfirmationOrigin.SYSTEM,
         system_prompt: str | None = None,
         memory_store: AsyncSQLiteMemoryStore | None = None,
+        routine_runner: Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]] | None = None,
     ) -> OfflineTurnResult:
         """Run offline STT -> Ollama -> PolicyEngine -> McpRouter -> Piper TTS turn."""
         if transcript_override is not None:
@@ -979,6 +1020,10 @@ class OfflineCircuitBreaker:
             self._llm_backend.model_name
             if isinstance(self._llm_backend, OllamaLlmBackend)
             else "local-ollama"
+        )
+        _META_ROUTINE_QUERY_RE = re.compile(
+            r"\b(?:delete|remove|disable|enable|create|save|edit|update|list|show|how|why|what|kya|kaise|band|hatao|banao)\b",
+            re.IGNORECASE,
         )
         if _is_model_switch_intent(transcript):
             decision = OfflineLlmDecision(
@@ -1000,11 +1045,105 @@ class OfflineCircuitBreaker:
                     spoken_reply=_build_offline_model_switch_reply(model_actor),
                     raw_response=decision.raw_response,
                 )
+            elif (
+                decision.tool_name is None
+                and memory_store is not None
+                and memory_store.is_initialized
+                and not _META_ROUTINE_QUERY_RE.search(transcript)
+            ):
+                norm_q = normalize_routine_query(transcript)
+                enabled_rt = await memory_store.list_routines(enabled_only=True)
+                exact_rt = match_routine(enabled_rt, transcript)
+                if exact_rt is not None and norm_q:
+                    candidates = [
+                        normalize_routine_query(c)
+                        for c in [
+                            exact_rt.name,
+                            exact_rt.slug.replace("_", " "),
+                            *exact_rt.trigger_phrases,
+                        ]
+                    ]
+                    if any(
+                        c == norm_q
+                        or (c and norm_q.startswith(c))
+                        for c in candidates
+                    ):
+                        decision = OfflineLlmDecision(
+                            tool_name="routine.run",
+                            arguments={"routine": exact_rt.routine_id},
+                            spoken_reply="",
+                            raw_response=decision.raw_response,
+                        )
         tool_result: ToolResultEnvelope | None = None
         reply_text = decision.spoken_reply
 
         if decision.tool_name is not None:
             if is_hub_tool(decision.tool_name):
+                effective_routine_runner = routine_runner
+                if effective_routine_runner is None and memory_store is not None:
+                    standalone_executor = RoutineExecutor(memory_store)
+
+                    async def _standalone_runner(rec: VoiceRoutineRecord) -> ToolResultEnvelope:
+                        async def _dispatch_standalone(
+                            step_call_id: str,
+                            s_tool: str,
+                            s_args: dict[str, Any],
+                        ) -> ToolResultEnvelope:
+                            p_req = PolicyEvaluationRequest(
+                                tool_name=s_tool,
+                                args=s_args,
+                                platform=platform,
+                                session_id=session_id,
+                                actor=f"ollama:{model_actor}",
+                                confirmation_nonce=confirmation_nonce,
+                                confirmation_origin=confirmation_origin,
+                                foreground_process=foreground_process,
+                                foreground_window_title=foreground_window_title,
+                            )
+                            p_dec = policy_engine.evaluate(p_req)
+                            if not p_dec.allowed:
+                                err_code = ToolErrorCode(
+                                    p_dec.error_code or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
+                                )
+                                return ToolResultEnvelope(
+                                    ok=False,
+                                    tool_name=s_tool,
+                                    platform=platform,
+                                    security_tier=p_dec.tier,
+                                    scheduling=SchedulingPolicy.INTERRUPT,
+                                    latency_ms=0.0,
+                                    quarantined=False,
+                                    data=None,
+                                    error=ToolError(
+                                        code=err_code,
+                                        message=p_dec.reason,
+                                        retryable=p_dec.challenge is not None,
+                                    ),
+                                    confirmation_challenge=p_dec.challenge,
+                                )
+                            spec = TOOL_REGISTRY.get(s_tool)
+                            return await mcp_router.dispatch(
+                                call_id=step_call_id,
+                                platform=platform,
+                                tool_name=s_tool,
+                                arguments=s_args,
+                                scheduling=(
+                                    spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
+                                ),
+                            )
+
+                        env, _paused = await standalone_executor.execute_routine(
+                            rec,
+                            call_id=f"offline_rtn_{int(time.time() * 1000)}",
+                            source_mode="offline",
+                            dispatch_step=_dispatch_standalone,
+                            emit_ui=lambda _ev: None,
+                            platform=platform,
+                        )
+                        return env
+
+                    effective_routine_runner = _standalone_runner
+
                 tool_result = await execute_hub_tool(
                     decision.tool_name,
                     decision.arguments,
@@ -1013,6 +1152,8 @@ class OfflineCircuitBreaker:
                     audit_logger=policy_engine.audit_logger,
                     actor=f"ollama:{model_actor}",
                     session_id=session_id,
+                    policy_engine=policy_engine,
+                    routine_runner=effective_routine_runner,
                 )
             else:
                 policy_req = PolicyEvaluationRequest(

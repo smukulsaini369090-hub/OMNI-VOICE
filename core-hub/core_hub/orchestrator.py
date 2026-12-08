@@ -74,13 +74,23 @@ from core_hub.hub_tools import (
 from core_hub.key_manager import ApiKeyManager, KeyHealthSnapshot
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import McpRouter
-from core_hub.memory_store import AccessibilitySettingsRecord, AsyncSQLiteMemoryStore
+from core_hub.memory_store import (
+    AccessibilitySettingsRecord,
+    AsyncSQLiteMemoryStore,
+    VoiceRoutineRecord,
+)
 from core_hub.model_router import AdaptiveModelRouter
 from core_hub.offline_fallback import (
     CircuitState,
     OfflineCircuitBreaker,
     OfflineTurnResult,
     format_tool_result_for_speech,
+)
+from core_hub.routines import (
+    DEFAULT_STARTER_ROUTINES,
+    PausedRoutineState,
+    RoutineExecutor,
+    RoutineStepExecutionRecord,
 )
 from core_hub.secret_store import EncryptedSecretVault
 from core_hub.session_manager import SessionResilienceManager, compose_system_instruction
@@ -316,7 +326,7 @@ class PendingTier2Challenge:
     resolved_target_label: str | None
     target_app_allowlisted: bool
     target_may_have_unsaved_state: bool
-    source_mode: Literal["live", "offline"] = "live"
+    source_mode: Literal["live", "offline", "ui"] = "live"
 
 
 def _format_tool_reply_summary(tool_result: ToolResultEnvelope | None) -> str:
@@ -469,6 +479,9 @@ class OmniOrchestrator:
         self._playback_ref_queue: deque[bytes] = deque(maxlen=24)
         self._offline_utterance_buffer = bytearray()
         self._android_utterance_buffer = bytearray()
+        self._routine_executor = RoutineExecutor(self._memory_store)
+        self._paused_routine: PausedRoutineState | None = None
+        self._routine_cancelled: bool = False
         self._seen_notification_keys: dict[tuple[str, str], None] = {}
         self._ui_subscribers: list[UiEventCallback] = []
         self._recent_transcripts: deque[dict[str, Any]] = deque(maxlen=40)
@@ -537,6 +550,11 @@ class OmniOrchestrator:
     def memory_store(self) -> AsyncSQLiteMemoryStore:
         """Return attached AsyncSQLiteMemoryStore."""
         return self._memory_store
+
+    @property
+    def routine_executor(self) -> RoutineExecutor:
+        """Return attached RoutineExecutor for multi-step voice routines."""
+        return self._routine_executor
 
     @property
     def policy_engine(self) -> PolicyEngine:
@@ -1934,6 +1952,24 @@ class OmniOrchestrator:
             if t_lines:
                 sections.append("Recent Conversation Context:\n" + "\n".join(t_lines))
 
+        routines = await self._memory_store.list_routines(enabled_only=True)
+        if routines:
+            r_lines: list[str] = []
+            for rt in routines[:20]:
+                trig = ", ".join(rt.trigger_phrases) if rt.trigger_phrases else rt.slug
+                step_desc = " -> ".join(st.label or st.tool_name for st in rt.steps[:6])
+                r_lines.append(
+                    "- "
+                    + quarantine_untrusted_text(
+                        f"routine:{rt.slug}",
+                        f"{rt.name} (id={rt.routine_id}; triggers={trig}; steps={step_desc})",
+                        max_chars=260,
+                    )
+                )
+            sections.append(
+                "Saved Multi-Step Voice Routines (call routine.run):\n" + "\n".join(r_lines)
+            )
+
         return "\n\n".join(sections)
 
     async def refresh_system_context(self) -> None:
@@ -2020,6 +2056,7 @@ class OmniOrchestrator:
         self._closing = False
         if not self._memory_store.is_initialized:
             await self._memory_store.initialize()
+        await self._memory_store.seed_default_routines_if_unseeded(DEFAULT_STARTER_ROUTINES)
         await self.reload_operator_settings()
 
         if not self._recent_transcripts:
@@ -2488,8 +2525,180 @@ class OmniOrchestrator:
         with contextlib.suppress(Exception):
             await self._flush_pending_live_assistant_turn()
 
+    def _clear_paused_routine(self, *, cancelled: bool = True) -> None:
+        paused = self._paused_routine
+        if paused is None:
+            return
+        self._paused_routine = None
+        if cancelled:
+            summary = RoutineExecutor.build_summary_text(
+                paused.routine.name,
+                paused.completed_steps,
+                total_steps=len(paused.routine.steps),
+                cancelled=True,
+            )
+            self._emit_ui_event(
+                {
+                    "type": "routine_completed",
+                    "routineId": paused.routine.routine_id,
+                    "routineName": paused.routine.name,
+                    "ok": False,
+                    "succeededCount": sum(1 for r in paused.completed_steps if r.ok),
+                    "failedCount": sum(1 for r in paused.completed_steps if not r.ok),
+                    "totalSteps": len(paused.routine.steps),
+                    "cancelled": True,
+                    "summary": summary,
+                }
+            )
+
+    def _routine_step_dispatcher(
+        self,
+        routine: VoiceRoutineRecord,
+        *,
+        source_mode: Literal["live", "offline", "ui"],
+    ) -> Callable[[str, str, dict[str, Any]], Awaitable[ToolResultEnvelope]]:
+        async def _dispatch_step(
+            step_call_id: str,
+            tool_name: str,
+            step_args: dict[str, Any],
+        ) -> ToolResultEnvelope:
+            await self._refresh_foreground_metadata_if_needed(tool_name)
+            actor = (
+                f"routine:{routine.slug}"
+                if source_mode == "ui"
+                else (
+                    f"ollama:{self._model_router.select_ollama_model()}"
+                    if source_mode == "offline"
+                    else self._live_client.active_model
+                )
+            )
+            return await self.evaluate_and_dispatch(
+                tool_name=tool_name,
+                args=step_args,
+                platform=self._settings.host_platform,
+                actor=actor,
+                session_id=self._session_id,
+                call_id=step_call_id,
+                source_mode=source_mode,
+            )
+
+        return _dispatch_step
+
+    async def run_saved_routine(
+        self,
+        routine: VoiceRoutineRecord,
+        *,
+        call_id: str | None = None,
+        source_mode: Literal["live", "offline", "ui"] = "live",
+    ) -> ToolResultEnvelope:
+        """Execute a saved VoiceRoutineRecord step-by-step via PolicyEngine and McpRouter."""
+        self._routine_cancelled = False
+        eff_call_id = call_id or f"rtn_call_{uuid.uuid4().hex[:10]}"
+        env, paused_state = await self._routine_executor.execute_routine(
+            routine,
+            call_id=eff_call_id,
+            source_mode=source_mode,
+            dispatch_step=self._routine_step_dispatcher(routine, source_mode=source_mode),
+            emit_ui=self._emit_ui_event,
+            is_cancelled=lambda: (
+                self._routine_cancelled or eff_call_id in self._cancelled_call_ids
+            ),
+            platform=self._settings.host_platform,
+        )
+        if paused_state is not None:
+            self._paused_routine = paused_state
+        return env
+
+    async def _resume_paused_routine_after_tier2(
+        self,
+        paused: PausedRoutineState,
+        *,
+        confirmed_envelope: ToolResultEnvelope,
+    ) -> ToolResultEnvelope:
+        """Continue executing remaining steps of a routine once Tier-2 step resolves."""
+        step_idx = paused.paused_step_index
+        paused_step = paused.routine.steps[step_idx]
+        resolved_rec = RoutineStepExecutionRecord(
+            step_index=step_idx + 1,
+            tool_name=paused_step.tool_name,
+            label=paused_step.label,
+            ok=confirmed_envelope.ok,
+            paused_for_tier2=False,
+            error_code=confirmed_envelope.error.code.value if confirmed_envelope.error else None,
+            error_message=(
+                confirmed_envelope.error.message if confirmed_envelope.error else None
+            ),
+            data=dict(confirmed_envelope.data)
+            if isinstance(confirmed_envelope.data, dict)
+            else None,
+        )
+        prior = [*paused.completed_steps[:-1], resolved_rec]
+        self._emit_ui_event(
+            {
+                "type": "routine_step",
+                "routineId": paused.routine.routine_id,
+                "routineName": paused.routine.name,
+                "stepIndex": step_idx + 1,
+                "totalSteps": len(paused.routine.steps),
+                "toolName": paused_step.tool_name,
+                "label": paused_step.label or paused_step.tool_name,
+                "status": "ok" if confirmed_envelope.ok else "failed",
+                "error": resolved_rec.error_message,
+            }
+        )
+        next_start = (
+            len(paused.routine.steps)
+            if (not confirmed_envelope.ok and paused_step.on_error == "stop")
+            else step_idx + 1
+        )
+        mode: Literal["live", "offline", "ui"] = (
+            "offline"
+            if paused.source_mode == "offline"
+            else ("ui" if paused.source_mode == "ui" else "live")
+        )
+        final_env, next_paused = await self._routine_executor.execute_routine(
+            paused.routine,
+            call_id=paused.call_id,
+            source_mode=mode,
+            dispatch_step=self._routine_step_dispatcher(paused.routine, source_mode=mode),
+            emit_ui=self._emit_ui_event,
+            is_cancelled=lambda: (
+                self._routine_cancelled or paused.call_id in self._cancelled_call_ids
+            ),
+            start_index=next_start,
+            prior_results=prior,
+            platform=self._settings.host_platform,
+        )
+        if next_paused is not None:
+            self._paused_routine = next_paused
+        summary = (
+            str(final_env.data.get("summary") or "")
+            if isinstance(final_env.data, dict)
+            else ""
+        ) or format_tool_result_for_speech("routine.run", final_env)
+        if mode == "offline":
+            self._emit_ui_event(
+                {
+                    "type": "transcript",
+                    "role": "assistant",
+                    "text": summary,
+                    "source": "routine",
+                }
+            )
+            tts_pcm = await self._circuit_breaker.synthesize_offline_speech(summary)
+            if tts_pcm:
+                self._ring_buffer.write(tts_pcm)
+                self._notify_output_audio_waiters()
+        else:
+            await self._speak_routing_notice(
+                live_prompt=f"System notice (summarize concisely in user language): {summary}",
+                display_text=summary,
+            )
+        return final_env
+
     async def trigger_manual_barge_in(self) -> bool:
         """Immediately halt playback and notify Gemini Live when active speech/tools exist."""
+        self._routine_cancelled = True
         self._echo_safe_streak = 0
         self._playback_ref_queue.clear()
         barge_metrics = self._fsm.trigger_barge_in_if_active(reason="explicit_barge_in")
@@ -2799,6 +3008,7 @@ class OmniOrchestrator:
         async with self._challenge_lock:
             if origin in _TRUSTED_MIC_ORIGINS and self._wake_word.matches_sleep_phrase(transcript):
                 self._pending_challenge = None
+                self._clear_paused_routine(cancelled=True)
                 self._fsm.handle_sleep_phrase()
                 self.emit_state_snapshot()
                 return True
@@ -2866,6 +3076,7 @@ class OmniOrchestrator:
                 or now_ms > pending.challenge.expires_at_epoch_ms
             ):
                 self._pending_challenge = None
+                self._clear_paused_routine(cancelled=True)
                 self._emit_ui_event(
                     {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
                 )
@@ -2874,6 +3085,7 @@ class OmniOrchestrator:
 
             if self._matches_tier2_negative(transcript) and origin in _TRUSTED_MIC_ORIGINS:
                 self._pending_challenge = None
+                self._clear_paused_routine(cancelled=True)
                 self._emit_ui_event(
                     {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
                 )
@@ -2934,6 +3146,7 @@ class OmniOrchestrator:
             )
             self._pending_challenge = None
             if not decision.allowed or pending.call_id in self._cancelled_call_ids:
+                self._clear_paused_routine(cancelled=True)
                 self._emit_ui_event(
                     {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
                 )
@@ -2966,12 +3179,24 @@ class OmniOrchestrator:
         )
         self.emit_state_snapshot()
         if pending.call_id in self._cancelled_call_ids:
+            self._clear_paused_routine(cancelled=True)
             _LOGGER.info(
                 "orchestrator.suppressed_cancelled_tier2_response",
                 call_id=pending.call_id,
                 tool_name=pending.tool_name,
             )
             return False
+        if (
+            self._paused_routine is not None
+            and self._paused_routine.challenge_call_id == pending.call_id
+        ):
+            paused_rt = self._paused_routine
+            self._paused_routine = None
+            await self._resume_paused_routine_after_tier2(
+                paused_rt,
+                confirmed_envelope=envelope,
+            )
+            return envelope.ok
         if (
             pending.source_mode == "live"
             and self._live_client.connected
@@ -3009,6 +3234,7 @@ class OmniOrchestrator:
         now_ms = self._wall_clock_ms()
         if pending is not None and now_ms > pending.challenge.expires_at_epoch_ms:
             self._pending_challenge = None
+            self._clear_paused_routine(cancelled=True)
             self._emit_ui_event(
                 {"type": "tier2_resolved", "approved": False, "toolName": pending.tool_name}
             )
@@ -3079,12 +3305,18 @@ class OmniOrchestrator:
         foreground_process: str | None = None,
         foreground_window_title: str | None = None,
         resolved_target_label: str | None = None,
+        source_mode: Literal["live", "offline", "ui"] | None = None,
     ) -> ToolResultEnvelope:
         """Synchronously enforce PolicyEngine BEFORE dispatching any tool via McpRouter."""
         target_platform = platform or self._settings.host_platform
         effective_session = session_id or self._session_id
         effective_actor = actor or self._live_client.active_model
         effective_call_id = call_id or f"call_{uuid.uuid4().hex[:12]}"
+        effective_source_mode: Literal["live", "offline", "ui"] = source_mode or (
+            "offline"
+            if effective_actor.startswith("ollama:")
+            else ("ui" if effective_actor.startswith("routine:") else "live")
+        )
         fg_proc = (
             foreground_process if foreground_process is not None else self._foreground_process
         )
@@ -3108,6 +3340,12 @@ class OmniOrchestrator:
                 audit_logger=self._policy_engine.audit_logger,
                 actor=effective_actor,
                 session_id=effective_session,
+                policy_engine=self._policy_engine,
+                routine_runner=lambda rec: self.run_saved_routine(
+                    rec,
+                    call_id=effective_call_id,
+                    source_mode=effective_source_mode,
+                ),
             )
             self._emit_ui_event(
                 {
@@ -3121,6 +3359,14 @@ class OmniOrchestrator:
             )
             if hub_env.ok and tool_name == "memory.remember":
                 self._emit_ui_event({"type": "memories_updated"})
+                with contextlib.suppress(RuntimeError):
+                    self._track_aux_awaitable(self.refresh_system_context())
+            elif (
+                hub_env.ok
+                and tool_name == "routine.manage"
+                and str(args.get("action") or "").strip().lower() != "list"
+            ):
+                self._emit_ui_event({"type": "routines_updated"})
                 with contextlib.suppress(RuntimeError):
                     self._track_aux_awaitable(self.refresh_system_context())
             return hub_env
@@ -3204,6 +3450,7 @@ class OmniOrchestrator:
                 resolved_target_label=target_label,
                 target_app_allowlisted=self._target_app_allowlisted,
                 target_may_have_unsaved_state=self._target_may_have_unsaved_state,
+                source_mode=effective_source_mode,
             )
             self._emit_tier2_challenge_event(tool_name, decision.challenge)
             self.emit_state_snapshot()
@@ -3516,6 +3763,12 @@ class OmniOrchestrator:
                 and self._pending_challenge.call_id == cid
             ):
                 self._pending_challenge = None
+            if (
+                self._paused_routine is not None
+                and cid in {self._paused_routine.call_id, self._paused_routine.challenge_call_id}
+            ):
+                self._routine_cancelled = True
+                self._clear_paused_routine(cancelled=True)
             task = self._tool_tasks.get(cid)
             if task is not None and not task.done():
                 task.cancel()
@@ -3713,6 +3966,9 @@ class OmniOrchestrator:
             "Use system.control_center for Wi-Fi, Bluetooth, Airplane mode, Hotspot, Night Light, "
             "Battery Saver, DND, Dark Theme, Location, Flashlight, or Control Panel status—"
             "including offline connectivity recovery ('wifi on kar', 'airplane mode band kar'). "
+            "Use routine.run(routine=...) whenever the user asks to start a saved multi-step voice "
+            "routine/mode (e.g. 'Coding Mode', 'Morning Briefing', 'Focus Mode'), and "
+            "routine.manage(...) to list, save, toggle, or delete routines. "
             "NEVER call ui.search or OS tools when asked to switch AI models (Gemini/Ollama/JV9); "
             "briefly explain you are running Local Ollama offline fallback and switching uses "
             "the Operator Console engine toggle. "
@@ -3743,6 +3999,11 @@ class OmniOrchestrator:
                 off_kwargs["system_prompt"] = offline_sys_prompt
             if "memory_store" in cb_sig.parameters or cb_var_kw:
                 off_kwargs["memory_store"] = self._memory_store
+            if "routine_runner" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["routine_runner"] = lambda rec: self.run_saved_routine(
+                    rec,
+                    source_mode="offline",
+                )
             result = await self._circuit_breaker.execute_offline_turn(**off_kwargs)
         except (ValueError, TypeError):
             result = await self._circuit_breaker.execute_offline_turn(
@@ -3776,7 +4037,13 @@ class OmniOrchestrator:
             tr = result.tool_result
             if tr.ok and tr.tool_name == "memory.remember":
                 self._emit_ui_event({"type": "memories_updated"})
-            if tr.confirmation_challenge is not None:
+            elif (
+                tr.ok
+                and tr.tool_name == "routine.manage"
+                and str(result.decision.arguments.get("action") or "").strip().lower() != "list"
+            ):
+                self._emit_ui_event({"type": "routines_updated"})
+            if tr.confirmation_challenge is not None and tr.tool_name != "routine.run":
                 async with self._challenge_lock:
                     self._pending_challenge = PendingTier2Challenge(
                         challenge=tr.confirmation_challenge,
