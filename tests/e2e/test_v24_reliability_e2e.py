@@ -2395,9 +2395,9 @@ async def test_t1_r5_04_real_short_confirmations_never_suppressed(
 def test_t1_r5_05_version_v240_sync_across_pyproject_health_and_console(
     tmp_path: Path,
 ) -> None:
-    """T1-R5-05: pyproject.toml, /health, GET / #brand-version, and WS snapshot sync at 2.7.0."""
+    """T1-R5-05: pyproject.toml, /health, GET / #brand-version, and WS snapshot sync at 2.7.1."""
     parsed = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-    assert parsed["project"]["version"] == "2.7.0"
+    assert parsed["project"]["version"] == "2.7.1"
     get_app_version.cache_clear()
     harness = ReliabilityE2EHarness(tmp_path=tmp_path)
     try:
@@ -2405,17 +2405,17 @@ def test_t1_r5_05_version_v240_sync_across_pyproject_health_and_console(
             health = client.get("/health")
             assert health.status_code == 200
             h_json = health.json()
-            assert h_json["version"] == "2.7.0"
+            assert h_json["version"] == "2.7.1"
             assert h_json["toolCount"] == 21
             assert len(TOOL_REGISTRY) == 21
 
             html = client.get("/", headers={"Accept": "text/html"})
             assert html.status_code == 200
-            assert 'id="brand-version">v2.7.0<' in html.text
+            assert 'id="brand-version">v2.7.1<' in html.text
 
             with client.websocket_connect("/ws/ui") as ws:
                 snap = json.loads(ws.receive_text())
-                assert snap["version"] == "2.7.0"
+                assert snap["version"] == "2.7.1"
     finally:
         asyncio.run(harness.close())
 
@@ -2427,7 +2427,7 @@ async def test_t1_r5_06_console_headphone_banner_dom_rendering(tmp_path: Path) -
         events = [
             {
                 "type": "state_snapshot",
-                "version": "2.7.0",
+                "version": "2.7.1",
                 "fsmState": "IDLE_WAKEWORD",
                 "listeningMode": "direct_talk",
                 "audioProfile": "laptop_echo_safe",
@@ -2447,7 +2447,7 @@ async def test_t1_r5_06_console_headphone_banner_dom_rendering(tmp_path: Path) -
         assert 'id="headphone-decline-btn"' in html
         assert "Switch to Headphones" in html
         assert "Keep Laptop Speakers" in html
-        assert dom["brandVersionText"] == "v2.7.0"
+        assert dom["brandVersionText"] == "v2.7.1"
         banner_state = dom["bannerStatesAfterEvents"][0]
         assert _is_banner_visible(banner_state)
         assert "Sony WH-1000XM5" in (banner_state["summaryText"] or banner_state["text"])
@@ -3918,7 +3918,7 @@ async def test_t4_03_console_ws_health_banner_and_transcript_export_journey(
         ws_events: list[dict[str, Any]] = [
             {
                 "type": "state_snapshot",
-                "version": "2.7.0",
+                "version": "2.7.1",
                 "fsmState": "IDLE_WAKEWORD",
                 "listeningMode": "direct_talk",
                 "audioProfile": "laptop_echo_safe",
@@ -3945,9 +3945,9 @@ async def test_t4_03_console_ws_health_banner_and_transcript_export_journey(
         html, dom = await _run_console_dom_e2e(
             harness.app, ws_events, click_ids=["headphone-approve-btn"]
         )
-        assert 'id="brand-version">v2.7.0<' in html
+        assert 'id="brand-version">v2.7.1<' in html
         assert 'id="headphone-banner"' in html
-        assert dom["brandVersionText"] == "v2.7.0"
+        assert dom["brandVersionText"] == "v2.7.1"
         assert _is_banner_visible(dom["bannerStatesAfterEvents"][0])
         exported = dom["exported"]
         assert isinstance(exported, dict)

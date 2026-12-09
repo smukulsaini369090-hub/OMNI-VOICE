@@ -150,7 +150,29 @@ jobs:
           & .\scripts\build_windows_launcher.ps1 -RepoRoot $PWD.Path
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package Windows Portable ZIP
+      - name: Install Inno Setup compiler (ISCC.exe)
+        shell: pwsh
+        run: |
+          $isccCandidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $isccPath = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $isccPath) {
+            winget install --id JRSoftware.InnoSetup -e --source winget --accept-package-agreements --accept-source-agreements --silent
+            $isccPath = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          if (-not $isccPath -and (Get-Command choco -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y
+            $isccPath = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          if (-not $isccPath) {
+            throw "Inno Setup compiler (ISCC.exe) could not be installed on runner."
+          }
+          (Split-Path -Path $isccPath -Parent) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Package Windows Portable ZIP & Setup EXE Installer
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
@@ -195,27 +217,41 @@ jobs:
           }
 
           $installNotes = @(
-            "OMNI-VOICE Windows Portable Bundle (v$env:RELEASE_VERSION)",
-            "=====================================================",
+            "OMNI-VOICE Windows Bundle (v$env:RELEASE_VERSION)",
+            "=========================================",
+            "Quickest 1-Step Bootstrap (installs uv, Python 3.12, dependencies & voice models):",
+            "  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1",
+            "",
+            "Manual Setup:",
             "1. Install uv once (https://docs.astral.sh/uv/) and Python 3.12.",
             "2. In this extracted folder run once:",
-            "     uv sync --locked --all-groups",
+            "     uv sync --locked --no-dev",
             "     uv run --no-sync python scripts/setup_models.py",
             "3. Double-click OMNI-VOICE.exe (or run .\start_omni_voice.ps1 -Tray).",
             "4. Complete API key & audio setup inside the Operator Console Setup Wizard."
           ) -join "`r`n"
           [System.IO.File]::WriteAllText((Join-Path $stage "INSTALL_WINDOWS.txt"), $installNotes)
 
-          New-Item -ItemType Directory -Path (Join-Path $PWD.Path "dist") -Force | Out-Null
-          $zipPath = Join-Path $PWD.Path "dist/omni-voice-windows-portable-$env:RELEASE_VERSION.zip"
+          $distDir = Join-Path $PWD.Path "dist"
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          $zipPath = Join-Path $distDir "omni-voice-windows-portable-$env:RELEASE_VERSION.zip"
           if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force -LiteralPath $zipPath }
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
 
-      - name: Upload Windows Portable ZIP artifact
+          $setupExe = Join-Path $distDir "omni-voice-windows-setup-$env:RELEASE_VERSION.exe"
+          if (Test-Path -LiteralPath $setupExe) { Remove-Item -Force -LiteralPath $setupExe }
+          & ISCC.exe "/DMyAppVersion=$env:RELEASE_VERSION" "/DStageDir=$stage" "/DOutputDir=$distDir" (Join-Path $PWD.Path "installer\omni-voice-setup.iss")
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+            throw "ISCC.exe failed to produce '$setupExe' (exit code $LASTEXITCODE)."
+          }
+
+      - name: Upload Windows Portable ZIP & Setup EXE artifacts
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: windows-portable
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.exe
           if-no-files-found: error
 
   publish-release:
@@ -251,5 +287,6 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/*.apk
+            release-assets/*.exe
             release-assets/*.zip
             release-assets/SHA256SUMS.txt

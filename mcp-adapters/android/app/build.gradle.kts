@@ -22,7 +22,7 @@ val omniVersionName: String = (
     ?.trim()
     ?.trimStart('v', 'V')
     ?.takeIf { it.isNotEmpty() }
-    ?: "2.7.0"
+    ?: "2.7.1"
 
 val omniVersionCode: Int = (
     (project.findProperty("OMNI_VERSION_CODE") as? String)

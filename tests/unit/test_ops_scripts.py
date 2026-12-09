@@ -334,7 +334,7 @@ def _assert_ps1_parse_file_clean(ps1_path: Path) -> None:
 def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
     tmp_path: Path,
 ) -> None:
-    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.7.0."""
+    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.7.1."""
     ps1_path = REPO_ROOT / "start_omni_voice.ps1"
     raw_bytes = ps1_path.read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf"), "start_omni_voice.ps1 must not have UTF-8 BOM"
@@ -353,7 +353,7 @@ def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
     tray_mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = tray_mod
     spec.loader.exec_module(tray_mod)
-    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.7.0"
+    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.7.1"
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if sys.platform == "win32" and ps_exe is not None:
@@ -480,4 +480,161 @@ async def test_build_windows_launcher_ps1_and_exe_self_check() -> None:
         assert chk.returncode == 0, (
             f"OMNI-VOICE.exe --check failed: {stderr_b.decode()} {stdout_b.decode()}"
         )
+
+
+def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Path) -> None:
+    """Inno Setup .iss and PowerShell 5.1 bootstrapper maintain safe zero-admin install parity."""
+    iss_path = REPO_ROOT / "installer" / "omni-voice-setup.iss"
+    bootstrap_path = REPO_ROOT / "scripts" / "bootstrap_windows_install.ps1"
+    assert iss_path.is_file(), "installer/omni-voice-setup.iss must exist"
+    assert bootstrap_path.is_file(), "scripts/bootstrap_windows_install.ps1 must exist"
+
+    iss_text = iss_path.read_text(encoding="utf-8")
+    for required_directive in (
+        "PrivilegesRequired=lowest",
+        "x64compatible",
+        "OutputBaseFilename=omni-voice-windows-setup-",
+        "bootstrap_windows_install.ps1",
+        "OMNI-VOICE.exe",
+        "install_windows_task.ps1",
+        "[UninstallDelete]",
+    ):
+        assert required_directive in iss_text, f"Missing '{required_directive}' in .iss"
+
+    raw_bytes = bootstrap_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf"), (
+        "bootstrap_windows_install.ps1 must not contain UTF-8 BOM"
+    )
+    boot_text = raw_bytes.decode("utf-8")
+    assert "Invoke-Expression" not in boot_text
+    assert "-EncodedCommand" not in boot_text
+    assert "&&" not in boot_text
+    assert "uv-x86_64-pc-windows-msvc.zip" in boot_text
+    assert "setup_models.py" in boot_text
+    for pattern in _SECRET_PATTERNS:
+        assert not pattern.search(boot_text)
+
+    _assert_ps1_parses_cleanly(bootstrap_path, required=False)
+    _assert_ps1_parse_file_clean(bootstrap_path)
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if sys.platform == "win32" and ps_exe is not None:
+        sandbox = tmp_path / "installer_sandbox"
+        (sandbox / "scripts").mkdir(parents=True)
+        (sandbox / "logs").mkdir(parents=True)
+        (sandbox / ".venv" / "Scripts").mkdir(parents=True)
+        (sandbox / "models" / "openwakeword").mkdir(parents=True)
+
+        shutil.copy2(bootstrap_path, sandbox / "scripts" / "bootstrap_windows_install.ps1")
+        shutil.copy2(
+            REPO_ROOT / ".venv" / "Scripts" / "python.exe",
+            sandbox / ".venv" / "Scripts" / "python.exe",
+        )
+        shutil.copy2(REPO_ROOT / ".venv" / "pyvenv.cfg", sandbox / ".venv" / "pyvenv.cfg")
+        (sandbox / ".env.example").write_text(
+            "GEMINI_API_KEY=\nLOCAL_ONLY_MODE=false\n",
+            encoding="utf-8",
+        )
+        (sandbox / "scripts" / "setup_models.py").write_text(
+            "import json\nprint(json.dumps({'ready': True}))\n",
+            encoding="utf-8",
+        )
+        (sandbox / "uv.bat").write_text(
+            (
+                "@echo off\n"
+                "echo UV_CALL %* >> \"%~dp0uv_calls.log\"\n"
+                "exit /b 0\n"
+            ),
+            encoding="utf-8",
+        )
+
+        # Preserve existing .env when already populated; seed cleanly when absent.
+        proc = subprocess.run(  # noqa: S603
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(sandbox / "scripts" / "bootstrap_windows_install.ps1"),
+                "-RepoRoot",
+                str(sandbox),
+                "-UvExecutable",
+                str(sandbox / "uv.bat"),
+                "-SkipModels",
+                "-NoLaunch",
+                "-NonInteractive",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=25,
+        )
+        assert proc.returncode == 0, f"Bootstrap sandbox failed: {proc.stdout}\n{proc.stderr}"
+        assert (sandbox / ".env").read_text(encoding="utf-8") == (
+            "GEMINI_API_KEY=\nLOCAL_ONLY_MODE=false\n"
+        )
+        uv_log = (sandbox / "uv_calls.log").read_text(encoding="utf-8")
+        assert "python install 3.12" in uv_log
+        assert "sync --locked --no-dev" in uv_log
+        assert (sandbox / "logs" / "installer_bootstrap.log").is_file()
+
+        # Verify existing .env is NEVER overwritten on repair / upgrade run
+        (sandbox / ".env").write_text(
+            "GEMINI_API_KEY=USER_SAVED_DO_NOT_OVERWRITE\n",
+            encoding="utf-8",
+        )
+        proc2 = subprocess.run(  # noqa: S603
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(sandbox / "scripts" / "bootstrap_windows_install.ps1"),
+                "-RepoRoot",
+                str(sandbox),
+                "-UvExecutable",
+                str(sandbox / "uv.bat"),
+                "-SkipModels",
+                "-NoLaunch",
+                "-NonInteractive",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=25,
+        )
+        assert proc2.returncode == 0
+        assert (sandbox / ".env").read_text(encoding="utf-8") == (
+            "GEMINI_API_KEY=USER_SAVED_DO_NOT_OVERWRITE\n"
+        )
+
+        # Reject non-GitHub untrusted uv download URL
+        proc_bad_url = subprocess.run(  # noqa: S603
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(sandbox / "scripts" / "bootstrap_windows_install.ps1"),
+                "-RepoRoot",
+                str(sandbox),
+                "-UvZipUrl",
+                "http://evil.example.com/uv.zip",
+                "-SkipModels",
+                "-NoLaunch",
+                "-NonInteractive",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        assert proc_bad_url.returncode != 0
+
 

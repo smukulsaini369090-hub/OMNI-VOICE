@@ -62,7 +62,7 @@ def resolve_local_tray_version(pyproject_path: Path | None = None) -> str:
                 ver = project_tbl.get("version")
                 if isinstance(ver, str) and ver.strip():
                     return ver.strip().lstrip("vV")
-    return "2.7.0"
+    return "2.7.1"
 
 
 def parse_semver_tuple(raw: str) -> tuple[int, int, int]:
@@ -117,8 +117,10 @@ def parse_github_release_update(
     release_url = (
         html_raw if is_allowed_github_update_url(html_raw) else DEFAULT_GITHUB_RELEASES_PAGE
     )
-    asset_name: str | None = None
-    asset_url: str | None = None
+    exe_name: str | None = None
+    exe_url: str | None = None
+    zip_name: str | None = None
+    zip_url: str | None = None
     raw_assets = payload.get("assets")
     if isinstance(raw_assets, list):
         for item in raw_assets:
@@ -128,15 +130,21 @@ def parse_github_release_update(
             dl_url = str(item.get("browser_download_url") or "").strip()
             low = name.lower()
             if (
-                name
-                and ("windows" in low or low.endswith(".zip") or low.endswith(".exe"))
-                and not low.endswith(".apk")
-                and "sha256" not in low
-                and is_allowed_github_update_url(dl_url)
+                not name
+                or low.endswith(".apk")
+                or "sha256" in low
+                or not is_allowed_github_update_url(dl_url)
             ):
-                asset_name = name
-                asset_url = dl_url
-                break
+                continue
+            if low.endswith(".exe") and ("windows" in low or "setup" in low or "omni-voice" in low):
+                if exe_name is None:
+                    exe_name = name
+                    exe_url = dl_url
+            elif ("windows" in low or low.endswith(".zip")) and zip_name is None:
+                zip_name = name
+                zip_url = dl_url
+    asset_name = exe_name if exe_name is not None else zip_name
+    asset_url = exe_url if exe_url is not None else zip_url
 
     if tag_name and parse_semver_tuple(latest_ver) > parse_semver_tuple(installed_version):
         return HubUpdateCheckResult(

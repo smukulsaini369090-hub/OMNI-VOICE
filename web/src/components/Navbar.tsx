@@ -42,7 +42,7 @@ export default function Navbar() {
             </span>
             <span>OMNI-VOICE</span>
             <span className="hidden sm:inline-block rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-mono text-slate-300">
-              v2.7.0
+              v2.7.1
             </span>
           </a>
 
@@ -63,7 +63,7 @@ export default function Navbar() {
               href="#quickstart"
               className="hidden sm:inline-flex items-center rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-slate-950 transition-opacity hover:opacity-90 cta-touch"
             >
-              Run Locally (₹0)
+              Download (v2.7.1)
             </a>
             <button
               ref={triggerRef}
@@ -123,7 +123,7 @@ export default function Navbar() {
               onClick={() => setOpen(false)}
               className="mt-2 inline-flex items-center justify-center rounded-full bg-white px-4 py-2.5 text-sm font-semibold text-slate-950 cta-touch"
             >
-              Run Locally (₹0)
+              Download (v2.7.1)
             </a>
           </div>
         </div>

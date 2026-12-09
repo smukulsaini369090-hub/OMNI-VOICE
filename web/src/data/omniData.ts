@@ -380,3 +380,21 @@ export const SECURITY_EXAMPLES: SecurityRuleExample[] = [
     reason: "Aborts capture before touching pixels when foreground title/process matches sensitive filters.",
   },
 ];
+
+export const RELEASE_VERSION = "2.7.1";
+const RELEASE_TAG = `v${RELEASE_VERSION}`;
+const RELEASE_BASE = `https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/${RELEASE_TAG}`;
+
+export const RELEASE_LINKS = {
+  version: RELEASE_VERSION,
+  tag: RELEASE_TAG,
+  releasesPage: `https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/${RELEASE_TAG}`,
+  latestPage: "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/latest",
+  windowsSetupExe: `${RELEASE_BASE}/omni-voice-windows-setup-${RELEASE_VERSION}.exe`,
+  windowsSetupFilename: `omni-voice-windows-setup-${RELEASE_VERSION}.exe`,
+  windowsPortableZip: `${RELEASE_BASE}/omni-voice-windows-portable-${RELEASE_VERSION}.zip`,
+  androidApk: `${RELEASE_BASE}/omni-voice-android-spoke-${RELEASE_VERSION}.apk`,
+  checksums: `${RELEASE_BASE}/SHA256SUMS.txt`,
+  smartScreenNote:
+    "Unsigned open-source installer: if Windows SmartScreen prompts once, choose More info -> Run anyway, or verify against SHA256SUMS.txt.",
+} as const;

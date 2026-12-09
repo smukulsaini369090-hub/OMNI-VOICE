@@ -1,14 +1,14 @@
 "use client";
 
 import React, { useState } from "react";
-import { ArrowRight, Github } from "lucide-react";
+import { ArrowRight, Download, Github } from "lucide-react";
 import EcosystemSection from "@/components/EcosystemSection";
 import HubConnector from "@/components/HubConnector";
 import Navbar from "@/components/Navbar";
 import OmniSpatialStage from "@/components/OmniSpatialStage";
 import RoutineSimulator from "@/components/RoutineSimulator";
 import SecurityExplorer from "@/components/SecurityExplorer";
-import type { VoiceModeId } from "@/data/omniData";
+import { RELEASE_LINKS, type VoiceModeId } from "@/data/omniData";
 
 export default function HomePage() {
   const [voiceMode, setVoiceMode] = useState<VoiceModeId>("listening");
@@ -25,7 +25,7 @@ export default function HomePage() {
         >
           <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.04] px-4 py-1.5 text-xs font-mono text-slate-300">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            <span>v2.7.0 · 21 MCP + 5 Hub Tools · &lt; 800 ms Turn SLA (Simulated Cloud RTT) · ₹0 Local Offline Stack</span>
+            <span>v{RELEASE_LINKS.version} · 21 MCP + 5 Hub Tools · &lt; 800 ms Turn SLA (Simulated Cloud RTT) · ₹0 Local Offline Stack</span>
           </div>
 
           <h1 className="mt-6 max-w-4xl text-4xl sm:text-6xl lg:text-7xl font-semibold apple-display">
@@ -39,8 +39,16 @@ export default function HomePage() {
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
             <a
-              href="#routines"
+              href={RELEASE_LINKS.windowsSetupExe}
+              download={RELEASE_LINKS.windowsSetupFilename}
               className="inline-flex items-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-semibold text-slate-950 transition-opacity hover:opacity-90 cta-touch"
+            >
+              <Download className="h-4 w-4" aria-hidden="true" />
+              <span>Download Windows (.exe)</span>
+            </a>
+            <a
+              href="#routines"
+              className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/5 px-6 py-3 text-sm font-medium text-white transition-colors hover:bg-white/10 cta-touch"
             >
               <span>Explore Voice Routines</span>
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
@@ -89,7 +97,7 @@ export default function HomePage() {
       <footer className="border-t border-white/10 bg-black/80 py-10">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
           <div>
-            OMNI-VOICE v2.7.0 · MIT License · Crafted by Mukul Saini
+            OMNI-VOICE v{RELEASE_LINKS.version} · MIT License · Crafted by Mukul Saini
           </div>
           <div className="flex flex-wrap items-center gap-5">
             <a

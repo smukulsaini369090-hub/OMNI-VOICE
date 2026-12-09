@@ -5,6 +5,19 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.1] - 2026-12-09
+
+### Added
+- **One-Click Windows Setup Installer & Bootstrapper (`installer/omni-voice-setup.iss`, `scripts/bootstrap_windows_install.ps1`, `.github/workflows/release.yml`):**
+  - Added a per-user (`PrivilegesRequired=lowest`, `x64compatible`) Inno Setup installer (`omni-voice-windows-setup-<version>.exe`) published alongside the portable ZIP, Android APK, and `SHA256SUMS.txt` on tagged GitHub Releases.
+  - Added an idempotent PowerShell 5.1 bootstrapper (`scripts/bootstrap_windows_install.ps1`) that safely installs `uv` (via `winget` or HTTPS-verified official Astral GitHub ZIP), provisions Python 3.12, runs `uv sync --locked --no-dev`, downloads ONNX voice models (`setup_models.py` with graceful `--skip-piper` fallback), preserves existing `.env` secrets, verifies `OMNI-VOICE.exe --check`, and launches the Operator Console Setup Wizard automatically.
+- **Direct Installer Download Cards & Links (`web/`, `README.md`):**
+  - Added 1-click `.exe`, `.zip`, `.apk`, and `SHA256SUMS.txt` download links across the Next.js showcase (`https://omni-voice-seven.vercel.app`) and `README.md`, with transparent unsigned SmartScreen verification guidance.
+
+### Fixed
+- **Windows Tray Updater `.exe` Priority & Dynamic Launcher Badge (`scripts/tray_app.py`, `scripts/OmniVoiceLauncher.cs`):**
+  - Updated `parse_github_release_update()` to prefer `omni-voice-windows-setup-*.exe` installers over `.zip` bundles when both are present, and replaced the static launcher splash version label with dynamic `pyproject.toml` resolution (`ResolveLauncherVersionBadge`).
+
 ## [2.7.0] - 2026-12-08
 
 ### Added

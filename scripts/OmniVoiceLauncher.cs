@@ -60,7 +60,7 @@ namespace OmniVoiceLauncher
                 {
                     MessageBox.Show(
                         "OMNI-VOICE runtime (.venv) is missing.\n" +
-                        "Run 'uv sync --all-groups' once in the project folder.",
+                        "Run 'scripts\\bootstrap_windows_install.ps1' (or 'uv sync --locked') in the project folder.",
                         "OMNI-VOICE Launcher",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Warning
@@ -198,6 +198,29 @@ namespace OmniVoiceLauncher
                 }
             }
             return string.Empty;
+        }
+
+        internal static string ResolveLauncherVersionBadge(string repoRoot)
+        {
+            try
+            {
+                string pyproj = Path.Combine(repoRoot, "pyproject.toml");
+                if (File.Exists(pyproj))
+                {
+                    string raw = File.ReadAllText(pyproj, Encoding.UTF8);
+                    Match m = Regex.Match(raw, "(?m)^\\s*version\\s*=\\s*\"([^\"]+)\"");
+                    if (m.Success)
+                    {
+                        string ver = m.Groups[1].Value.Trim().TrimStart('v', 'V');
+                        if (!string.IsNullOrEmpty(ver))
+                        {
+                            return "v" + ver;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "v2.7.1";
         }
 
         private static string QuoteArg(string value)
@@ -359,12 +382,12 @@ namespace OmniVoiceLauncher
 
             _versionBadge = new Label
             {
-                Text = "v2.5",
+                Text = Program.ResolveLauncherVersionBadge(_repoRoot),
                 Font = new Font("Consolas", 9f, FontStyle.Bold),
                 ForeColor = AccentCyan,
                 BackColor = SurfaceCard,
                 Location = new Point(214, 29),
-                Size = new Size(42, 20),
+                Size = new Size(54, 20),
                 TextAlign = ContentAlignment.MiddleCenter
             };
 
@@ -808,6 +831,29 @@ namespace OmniVoiceLauncher
                 catch { }
             }
             return string.Empty;
+        }
+
+        internal static string ResolveLauncherVersionBadge(string repoRoot)
+        {
+            try
+            {
+                string pyproj = Path.Combine(repoRoot, "pyproject.toml");
+                if (File.Exists(pyproj))
+                {
+                    string raw = File.ReadAllText(pyproj, Encoding.UTF8);
+                    Match m = Regex.Match(raw, "(?m)^\\s*version\\s*=\\s*\"([^\"]+)\"");
+                    if (m.Success)
+                    {
+                        string ver = m.Groups[1].Value.Trim().TrimStart('v', 'V');
+                        if (!string.IsNullOrEmpty(ver))
+                        {
+                            return "v" + ver;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "v2.7.1";
         }
 
         private void OnOpenLogsClick(object sender, EventArgs e)

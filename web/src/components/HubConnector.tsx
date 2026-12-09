@@ -2,7 +2,19 @@
 
 import React, { useState } from "react";
 import Image from "next/image";
-import { Check, Copy, ExternalLink, Monitor, RefreshCw, Smartphone, Terminal } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Monitor,
+  Package,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Terminal,
+} from "lucide-react";
+import { RELEASE_LINKS } from "@/data/omniData";
 
 const INSTALL_SNIPPET = `git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
 cd OMNI-VOICE
@@ -108,8 +120,130 @@ export default function HubConnector() {
         </div>
       </div>
 
-      {/* Local Hub Bridge + 5-Minute ₹0 Setup */}
-      <div id="quickstart" className="grid gap-6 lg:grid-cols-2">
+      {/* One-Click Direct Installers */}
+      <div id="quickstart" className="rounded-3xl p-6 sm:p-8 apple-glass space-y-6">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-[0.16em] text-sky-300">
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              One-Click Install · v{RELEASE_LINKS.version}
+            </div>
+            <h3 className="mt-2 text-2xl sm:text-3xl font-semibold text-white">
+              Install OMNI-VOICE on Windows or Android
+            </h3>
+            <p className="mt-2 max-w-2xl text-sm text-slate-300 leading-relaxed">
+              The Windows Setup installer automatically configures <code className="text-slate-100">uv</code>,
+              Python 3.12, locked dependencies, Silero VAD / openWakeWord / Piper ONNX voice models,
+              and Start Menu shortcuts without administrator privileges.
+            </p>
+          </div>
+          <a
+            href={RELEASE_LINKS.checksums}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-4 py-2 text-xs font-mono text-slate-200 hover:bg-white/10 cta-touch self-start"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+            <span>Verify SHA256SUMS.txt</span>
+          </a>
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-3">
+          <a
+            href={RELEASE_LINKS.windowsSetupExe}
+            download={RELEASE_LINKS.windowsSetupFilename}
+            className="rounded-2xl border border-sky-400/35 bg-sky-400/10 p-5 flex flex-col justify-between gap-4 hover:bg-sky-400/15 transition-colors cta-touch"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono uppercase tracking-wider text-sky-300">
+                  <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
+                  Recommended
+                </span>
+                <span className="rounded-full bg-white text-slate-950 px-2.5 py-0.5 text-[11px] font-semibold">
+                  .EXE
+                </span>
+              </div>
+              <div className="text-lg font-semibold text-white">Windows Setup Installer</div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Full automatic setup on Windows 10/11 (x64) with Setup Wizard auto-launch.
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-2 text-xs font-semibold text-sky-200">
+              <Download className="h-4 w-4" aria-hidden="true" />
+              <span>Download {RELEASE_LINKS.windowsSetupFilename}</span>
+            </div>
+          </a>
+
+          <a
+            href={RELEASE_LINKS.windowsPortableZip}
+            download={`omni-voice-windows-portable-${RELEASE_LINKS.version}.zip`}
+            className="rounded-2xl border border-white/15 bg-black/45 p-5 flex flex-col justify-between gap-4 hover:bg-white/[0.06] transition-colors cta-touch"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono uppercase tracking-wider text-slate-300">
+                  <Package className="h-3.5 w-3.5" aria-hidden="true" />
+                  Portable Bundle
+                </span>
+                <span className="rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[11px] font-mono text-slate-200">
+                  .ZIP
+                </span>
+              </div>
+              <div className="text-lg font-semibold text-white">Windows Portable Archive</div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Extract anywhere and run <code className="text-slate-100">bootstrap_windows_install.ps1</code> or <code className="text-slate-100">OMNI-VOICE.exe</code>.
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200">
+              <Download className="h-4 w-4" aria-hidden="true" />
+              <span>Download Portable .zip</span>
+            </div>
+          </a>
+
+          <a
+            href={RELEASE_LINKS.androidApk}
+            download={`omni-voice-android-spoke-${RELEASE_LINKS.version}.apk`}
+            className="rounded-2xl border border-white/15 bg-black/45 p-5 flex flex-col justify-between gap-4 hover:bg-white/[0.06] transition-colors cta-touch"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono uppercase tracking-wider text-emerald-300">
+                  <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                  Companion Spoke
+                </span>
+                <span className="rounded-full border border-emerald-400/30 bg-emerald-400/15 px-2.5 py-0.5 text-[11px] font-mono text-emerald-200">
+                  .APK
+                </span>
+              </div>
+              <div className="text-lg font-semibold text-white">Android 14+ Spoke</div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                LiteRT TFLite wake-word, Quick Tile, Home Widget, CameraX &amp; TLS 1.3 QR pairing.
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-200">
+              <Download className="h-4 w-4" aria-hidden="true" />
+              <span>Download Companion .apk</span>
+            </div>
+          </a>
+        </div>
+
+        <p className="text-xs text-slate-400 leading-relaxed">
+          {RELEASE_LINKS.smartScreenNote}{" "}
+          <a
+            href={RELEASE_LINKS.releasesPage}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-sky-300 hover:text-sky-200 underline underline-offset-2"
+          >
+            View v{RELEASE_LINKS.version} release notes
+          </a>
+          .
+        </p>
+      </div>
+
+      {/* Local Hub Bridge + 5-Minute ₹0 Developer Setup */}
+      <div className="grid gap-6 lg:grid-cols-2">
         <div className="rounded-3xl p-6 sm:p-8 apple-glass flex flex-col justify-between gap-6 min-w-0">
           <div>
             <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-[0.16em] text-sky-300">

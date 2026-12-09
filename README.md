@@ -5,7 +5,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 
 <p align="center">
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.7.0-0A7EA4" alt="Version v2.7.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.7.1-0A7EA4" alt="Version v2.7.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
@@ -153,7 +153,23 @@ Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchm
 
 ---
 
-## 5-Minute Fresh-Clone Quickstart
+## One-Click Download & Install (Windows & Android)
+
+No Git clone or manual SDK toolchain setup required for everyday Windows users:
+
+| Platform | Direct Download (`v2.7.1`) | What It Does |
+| :--- | :--- | :--- |
+| **Windows 10 / 11 (x64) — Recommended** | **[Download `omni-voice-windows-setup-2.7.1.exe`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/omni-voice-windows-setup-2.7.1.exe)** | Per-user installer (zero admin UAC). Extracts OMNI-VOICE to `%LOCALAPPDATA%\OMNI-VOICE`, installs `uv` + Python `3.12`, runs `uv sync --locked --no-dev`, downloads Silero VAD / openWakeWord / Piper ONNX models, creates Desktop + Start Menu shortcuts, and launches the Operator Console Setup Wizard. |
+| **Windows Portable Bundle** | **[Download `omni-voice-windows-portable-2.7.1.zip`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/omni-voice-windows-portable-2.7.1.zip)** | Extract to any writable folder and run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1` (or `OMNI-VOICE.exe`). |
+| **Android 14+ Companion Spoke** | **[Download `omni-voice-android-spoke-2.7.1.apk`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/omni-voice-android-spoke-2.7.1.apk)** | Companion app with LiteRT TFLite wake-word, Quick Tile, Home Widget, CameraX Vision, and 1-tap QR pairing with your PC Hub. |
+| **Release Integrity & Checksums** | **[`v2.7.1` Release Notes](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.7.1)** · **[`SHA256SUMS.txt`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/SHA256SUMS.txt)** | Verify SHA-256 digests (`Get-FileHash <file> -Algorithm SHA256`) before running. |
+
+> [!NOTE]
+> **Windows SmartScreen (`₹0` Open-Source Build):** Because OMNI-VOICE ships cleanly at ₹0 without a paid EV Authenticode certificate, Windows SmartScreen may show *"Windows protected your PC"* once on first launch of `omni-voice-windows-setup-2.7.1.exe`. Verify the hash against `SHA256SUMS.txt`, click **More info -> Run anyway**, complete setup, and paste a free Gemini API key (or enable `LOCAL_ONLY_MODE=true` with Ollama) in the Operator Console Setup Wizard.
+
+---
+
+## 5-Minute Fresh-Clone Developer Quickstart
 
 ### Prerequisites
 - **Python `3.11+`** (target runtime `3.12`) and [`uv`](https://docs.astral.sh/uv/)
@@ -270,5 +286,5 @@ uv run pytest -v
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
-- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.7.0`
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.7.1`
 - [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini

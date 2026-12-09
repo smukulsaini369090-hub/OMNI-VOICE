@@ -37,21 +37,21 @@ def _load_tray_module() -> Any:
 
 
 def test_python_and_android_versions_synced_260() -> None:
-    """pyproject.toml, tray resolver, Hub resolver, and Android default align at 2.7.0."""
+    """pyproject.toml, tray resolver, Hub resolver, and Android default align at 2.7.1."""
     tray = _load_tray_module()
     pyproject_ver = str(
         tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
             "version"
         ]
     )
-    assert pyproject_ver == "2.7.0"
-    assert get_app_version() == "2.7.0"
-    assert tray.resolve_local_tray_version(REPO_ROOT / "pyproject.toml") == "2.7.0"
+    assert pyproject_ver == "2.7.1"
+    assert get_app_version() == "2.7.1"
+    assert tray.resolve_local_tray_version(REPO_ROOT / "pyproject.toml") == "2.7.1"
 
     gradle_txt = (
         REPO_ROOT / "mcp-adapters" / "android" / "app" / "build.gradle.kts"
     ).read_text(encoding="utf-8")
-    assert '?: "2.7.0"' in gradle_txt
+    assert '?: "2.7.1"' in gradle_txt
 
 
 def test_pick_suggested_hotkey_fallback_avoids_used_and_blocked() -> None:
@@ -206,6 +206,35 @@ def test_tray_github_update_checker_and_host_security(monkeypatch: Any) -> None:
     assert res_new.status == "update_available"
     assert res_new.tag_name == "v2.7.0"
     assert res_new.asset_name == "omni-voice-windows-portable-2.7.0.zip"
+
+    # Prefer Windows .exe Setup installer over portable .zip when both are present
+    res_exe_pref = tray.parse_github_release_update(
+        {
+            "tag_name": "v2.7.1",
+            "html_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.7.1",
+            "assets": [
+                {
+                    "name": "omni-voice-android-spoke-2.7.1.apk",
+                    "browser_download_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/app.apk",
+                },
+                {
+                    "name": "omni-voice-windows-portable-2.7.1.zip",
+                    "browser_download_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/win.zip",
+                },
+                {
+                    "name": "omni-voice-windows-setup-2.7.1.exe",
+                    "browser_download_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/setup.exe",
+                },
+            ],
+        },
+        installed_version="2.7.0",
+    )
+    assert res_exe_pref.status == "update_available"
+    assert res_exe_pref.asset_name == "omni-voice-windows-setup-2.7.1.exe"
+    assert (
+        res_exe_pref.asset_download_url
+        == "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.1/setup.exe"
+    )
 
     # 2. Same version v2.6.0 -> up_to_date
     res_same = tray.parse_github_release_update(

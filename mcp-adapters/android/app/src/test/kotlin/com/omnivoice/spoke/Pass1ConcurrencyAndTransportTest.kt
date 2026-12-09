@@ -153,9 +153,9 @@ class Pass1ConcurrencyAndTransportTest {
     }
 
     @Test
-    fun `C3 android buildConfig and mcp client align at version 2_7_0`() = runBlocking {
-        assertEquals("2.7.0", BuildConfig.VERSION_NAME)
-        assertEquals(20700, BuildConfig.VERSION_CODE)
+    fun `C3 android buildConfig and mcp client align at version 2_7_1`() = runBlocking {
+        assertEquals("2.7.1", BuildConfig.VERSION_NAME)
+        assertEquals(20701, BuildConfig.VERSION_CODE)
 
         val capturedHeaders = Collections.synchronizedList(mutableListOf<Pair<String?, String>>())
         val interceptor = Interceptor { chain ->
@@ -184,11 +184,11 @@ class Pass1ConcurrencyAndTransportTest {
             mcp.initialize()
             assertTrue(capturedHeaders.isNotEmpty())
             val initUserAgent = capturedHeaders.first().first
-            assertEquals("OmniVoice-AndroidSpoke/2.7.0", initUserAgent)
+            assertEquals("OmniVoice-AndroidSpoke/2.7.1", initUserAgent)
 
             val initBody = Json.parseToJsonElement(capturedHeaders.first().second).jsonObject
             val clientInfoVer = initBody["params"]!!.jsonObject["clientInfo"]!!.jsonObject["version"]!!.jsonPrimitive.content
-            assertEquals("2.7.0", clientInfoVer)
+            assertEquals("2.7.1", clientInfoVer)
 
             val serverInitResp = Json.parseToJsonElement(
                 mcp.handleIncomingServerCall(
@@ -197,7 +197,7 @@ class Pass1ConcurrencyAndTransportTest {
                 ),
             ).jsonObject
             val serverInfoVer = serverInitResp["result"]!!.jsonObject["serverInfo"]!!.jsonObject["version"]!!.jsonPrimitive.content
-            assertEquals("2.7.0", serverInfoVer)
+            assertEquals("2.7.1", serverInfoVer)
         } finally {
             mcp.close(shutdownClient = true)
         }
