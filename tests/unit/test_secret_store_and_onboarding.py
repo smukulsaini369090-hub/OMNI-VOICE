@@ -248,7 +248,11 @@ def test_onboarding_api_validate_save_delete_and_audio_defaults(
 
     assert "onboarding-drawer" in OPERATOR_CONSOLE_HTML
     assert "onboarding-open-btn" in OPERATOR_CONSOLE_HTML
-    assert "onboarding-drawer" in render_operator_console_html("2.5.0")
+    assert "https://aistudio.google.com/apikey" in OPERATOR_CONSOLE_HTML
+    assert "ob-use-offline-btn" in OPERATOR_CONSOLE_HTML
+    assert "https://ollama.com/download" in OPERATOR_CONSOLE_HTML
+    assert "ob-activate-offline-btn" in OPERATOR_CONSOLE_HTML
+    assert "onboarding-drawer" in render_operator_console_html("2.7.1")
 
 
 def test_persistent_bearer_token_encryption_and_readonly_behavior(tmp_path: Path) -> None:

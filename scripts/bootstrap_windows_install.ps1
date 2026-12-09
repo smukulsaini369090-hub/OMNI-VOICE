@@ -13,6 +13,7 @@ param(
     [string]$UvExecutable = "",
     [string]$UvZipUrl = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip",
     [switch]$SkipModels,
+    [switch]$SkipCertTrust,
     [switch]$NoLaunch,
     [switch]$NonInteractive
 )
@@ -228,6 +229,34 @@ try {
         Write-BootstrapLog "[5/6] Preserving existing '.env' configuration."
     }
 
+    $launchExtraArgs = @()
+    $certsDir = Join-Path $RepoRoot "certs"
+    $caCertPath = Join-Path $certsDir "ca.crt"
+    $serverCertPath = Join-Path $certsDir "server.crt"
+    $genCertsScript = Join-Path $RepoRoot "scripts\generate_dev_certs.py"
+    if ((-not (Test-Path -LiteralPath $caCertPath -PathType Leaf) -or -not (Test-Path -LiteralPath $serverCertPath -PathType Leaf)) -and (Test-Path -LiteralPath $genCertsScript -PathType Leaf)) {
+        Write-BootstrapLog "[5/6] Generating local TLS certificates for secure browser & Android access..."
+        & $venvPython $genCertsScript --out-dir $certsDir | Out-Null
+    }
+    if (-not $SkipCertTrust -and -not $NonInteractive -and (Test-Path -LiteralPath $caCertPath -PathType Leaf)) {
+        $certutilCmd = Get-Command certutil.exe -ErrorAction SilentlyContinue
+        if ($null -ne $certutilCmd) {
+            Write-BootstrapLog "Trusting OMNI-VOICE local CA certificate for browser padlock (click Yes if Windows prompts)..."
+            $prevErrPrefCert = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $certutilCmd.Source -user -addstore Root $caCertPath
+                $certRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevErrPrefCert
+            }
+            if ($certRc -ne 0) {
+                Write-BootstrapLog "Skipped local CA trust prompt; switching default launch to browser-friendly HTTP (--loopback-only --no-tls)."
+                $launchExtraArgs = @("--loopback-only", "--no-tls")
+            }
+        }
+    }
+
     $launcherExe = Join-Path $RepoRoot "OMNI-VOICE.exe"
     if (Test-Path -LiteralPath $launcherExe -PathType Leaf) {
         Write-BootstrapLog "[6/6] Verifying OMNI-VOICE.exe launcher..."
@@ -237,7 +266,11 @@ try {
         }
         if (-not $NoLaunch) {
             Write-BootstrapLog "Launching OMNI-VOICE System Tray & Setup Wizard..."
-            Start-Process -FilePath $launcherExe -WorkingDirectory $RepoRoot -ErrorAction Stop
+            if ($launchExtraArgs.Count -gt 0) {
+                Start-Process -FilePath $launcherExe -ArgumentList $launchExtraArgs -WorkingDirectory $RepoRoot -ErrorAction Stop
+            } else {
+                Start-Process -FilePath $launcherExe -WorkingDirectory $RepoRoot -ErrorAction Stop
+            }
         }
     } elseif (-not $NoLaunch) {
         Write-BootstrapLog "[6/6] OMNI-VOICE.exe not present; starting Core Hub via start_omni_voice.ps1 -Tray..."

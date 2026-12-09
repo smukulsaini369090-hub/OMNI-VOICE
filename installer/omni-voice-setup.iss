@@ -51,17 +51,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional icons:"
 Name: "runbootstrap"; Description: "Install Python 3.12 runtime, voice models, and launch OMNI-VOICE now"; GroupDescription: "Setup actions:"
+Name: "autostart"; Description: "Start OMNI-VOICE automatically when signing in to &Windows (System Tray)"; GroupDescription: "Setup actions:"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\assets\omni_voice.ico"; Comment: "Launch OMNI-VOICE System Tray & Operator Console"
+Name: "{autoprograms}\{#MyAppName}\OMNI-VOICE (Local HTTP - Zero Certs)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--loopback-only --no-tls"; WorkingDir: "{app}"; IconFilename: "{app}\assets\omni_voice.ico"; Comment: "Launch OMNI-VOICE in local HTTP mode without HTTPS certificates"
 Name: "{autoprograms}\{#MyAppName}\Repair or Reinstall Environment"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\bootstrap_windows_install.ps1"" -RepoRoot ""{app}"""; WorkingDir: "{app}"; IconFilename: "{app}\assets\omni_voice.ico"
 Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\assets\omni_voice.ico"; Tasks: desktopicon; Comment: "Launch OMNI-VOICE Hands-Free Voice OS Controller"
 
 [Run]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install_windows_task.ps1"" -RepoRoot ""{app}"" -Tray -InstallStartMenu"; WorkingDir: "{app}"; StatusMsg: "Registering OMNI-VOICE Windows startup task..."; Flags: runhidden; Tasks: autostart
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\bootstrap_windows_install.ps1"" -RepoRoot ""{app}"""; WorkingDir: "{app}"; StatusMsg: "Installing Python 3.12 runtime and ONNX voice models..."; Description: "Complete Python/model setup and launch OMNI-VOICE"; Tasks: runbootstrap; Flags: postinstall waituntilterminated
 
 [UninstallRun]

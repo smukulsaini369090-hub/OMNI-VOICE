@@ -466,6 +466,10 @@ async def test_build_windows_launcher_ps1_and_exe_self_check() -> None:
     for pattern in _SECRET_PATTERNS:
         assert not pattern.search(script_text)
 
+    cs_text = cs_path.read_text(encoding="utf-8")
+    assert "bootstrap_windows_install.ps1" in cs_text
+    assert "MessageBoxButtons.YesNo" in cs_text
+
     _assert_ps1_parses_cleanly(ps1_path, required=False)
 
     launcher_exe = REPO_ROOT / "OMNI-VOICE.exe"
@@ -497,6 +501,8 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
         "bootstrap_windows_install.ps1",
         "OMNI-VOICE.exe",
         "install_windows_task.ps1",
+        'Name: "autostart"',
+        "--loopback-only --no-tls",
         "[UninstallDelete]",
     ):
         assert required_directive in iss_text, f"Missing '{required_directive}' in .iss"
@@ -511,6 +517,10 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
     assert "&&" not in boot_text
     assert "uv-x86_64-pc-windows-msvc.zip" in boot_text
     assert "setup_models.py" in boot_text
+    assert "generate_dev_certs.py" in boot_text
+    assert "--loopback-only" in boot_text
+    assert "--no-tls" in boot_text
+    assert "SkipCertTrust" in boot_text
     for pattern in _SECRET_PATTERNS:
         assert not pattern.search(boot_text)
 
@@ -563,6 +573,7 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
                 "-UvExecutable",
                 str(sandbox / "uv.bat"),
                 "-SkipModels",
+                "-SkipCertTrust",
                 "-NoLaunch",
                 "-NonInteractive",
             ],
@@ -599,6 +610,7 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
                 "-UvExecutable",
                 str(sandbox / "uv.bat"),
                 "-SkipModels",
+                "-SkipCertTrust",
                 "-NoLaunch",
                 "-NonInteractive",
             ],
@@ -627,6 +639,7 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
                 "-UvZipUrl",
                 "http://evil.example.com/uv.zip",
                 "-SkipModels",
+                "-SkipCertTrust",
                 "-NoLaunch",
                 "-NonInteractive",
             ],

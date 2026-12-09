@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added 1-click `.exe`, `.zip`, `.apk`, and `SHA256SUMS.txt` download links across the Next.js showcase (`https://omni-voice-seven.vercel.app`) and `README.md`, with transparent unsigned SmartScreen verification guidance.
 
 ### Fixed
-- **Windows Tray Updater `.exe` Priority & Dynamic Launcher Badge (`scripts/tray_app.py`, `scripts/OmniVoiceLauncher.cs`):**
+- **Self-Healing Launcher, Zero-Warning Browser Cert Flow & Guided Setup Wizard (`scripts/OmniVoiceLauncher.cs`, `scripts/bootstrap_windows_install.ps1`, `installer/omni-voice-setup.iss`, `core-hub/core_hub/console.py`, `scripts/tray_app.py`):**
+  - Updated `OMNI-VOICE.exe` to offer 1-click automatic environment bootstrap when `.venv` is missing, added CurrentUser CA trust with seamless `--loopback-only --no-tls` HTTP fallback in `bootstrap_windows_install.ps1` plus an optional Windows autostart task and Local HTTP shortcut in `omni-voice-setup.iss`, and added direct Google AI Studio key creation links + 1-click Offline Ollama mode switching inside the Operator Console Setup Wizard.
   - Updated `parse_github_release_update()` to prefer `omni-voice-windows-setup-*.exe` installers over `.zip` bundles when both are present, and replaced the static launcher splash version label with dynamic `pyproject.toml` resolution (`ResolveLauncherVersionBadge`).
 
 ## [2.7.0] - 2026-12-08

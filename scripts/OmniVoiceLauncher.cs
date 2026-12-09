@@ -58,13 +58,59 @@ namespace OmniVoiceLauncher
             {
                 if (!opts.CheckOnly)
                 {
-                    MessageBox.Show(
-                        "OMNI-VOICE runtime (.venv) is missing.\n" +
-                        "Run 'scripts\\bootstrap_windows_install.ps1' (or 'uv sync --locked') in the project folder.",
-                        "OMNI-VOICE Launcher",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning
-                    );
+                    string bootstrapPs1 = Path.Combine(repoRoot, "scripts", "bootstrap_windows_install.ps1");
+                    if (File.Exists(bootstrapPs1))
+                    {
+                        DialogResult choice = MessageBox.Show(
+                            "OMNI-VOICE runtime (.venv) is not set up in this folder yet.\n\n" +
+                            "Run automatic 1-click setup now? (Installs Python 3.12, dependencies & voice models, then launches OMNI-VOICE.)",
+                            "OMNI-VOICE First-Time Setup",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question
+                        );
+                        if (choice == DialogResult.Yes)
+                        {
+                            try
+                            {
+                                Process.Start(new ProcessStartInfo
+                                {
+                                    FileName = "powershell.exe",
+                                    Arguments = JoinQuotedArgs(new[]
+                                    {
+                                        "-NoProfile",
+                                        "-ExecutionPolicy",
+                                        "Bypass",
+                                        "-File",
+                                        bootstrapPs1,
+                                        "-RepoRoot",
+                                        repoRoot
+                                    }),
+                                    WorkingDirectory = repoRoot,
+                                    UseShellExecute = true
+                                });
+                                return 0;
+                            }
+                            catch (Exception ex)
+                            {
+                                MessageBox.Show(
+                                    "Could not launch automatic setup:\n" + ex.Message,
+                                    "OMNI-VOICE Launcher",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Error
+                                );
+                            }
+                        }
+                    }
+                    else
+                    {
+                        MessageBox.Show(
+                            "OMNI-VOICE runtime (.venv) is missing.\n" +
+                            "Run 'scripts\\bootstrap_windows_install.ps1' (or 'uv sync --locked') in the project folder.",
+                            "OMNI-VOICE Launcher",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning
+                        );
+                    }
                 }
                 return 3;
             }

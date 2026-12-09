@@ -1540,6 +1540,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <span class="badge ok mono" id="ob-vault-backend">DPAPI Vault</span>
         </div>
         <div class="form-row">
+          <a class="btn btn-sm" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get Free Gemini API Key &rarr;</a>
+          <button class="btn btn-sm" id="ob-use-offline-btn" type="button">Use Free Offline Mode (Ollama) Instead</button>
+        </div>
+        <div class="form-row">
           <input class="input" id="ob-key-input" type="password" aria-label="Gemini API Key"
                  placeholder="Paste Gemini API key (AIza...)" autocomplete="off">
           <input class="input" id="ob-key-label-input" type="text" aria-label="Optional key label"
@@ -1569,6 +1573,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="log-box" id="ob-local-ai-summary">Checking local Ollama AI, voice detection, and desktop controls...</div>
         <div class="form-row">
           <button class="btn" id="ob-refresh-diag-btn" type="button">Refresh Diagnostics</button>
+          <a class="btn" href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">Download Free Ollama</a>
+          <button class="btn btn-primary" id="ob-activate-offline-btn" type="button">Activate Offline Mode Now</button>
         </div>
       </div>
 
@@ -3765,6 +3771,22 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       if (obCloseBtn) obCloseBtn.addEventListener("click", closeOnboardingDrawer);
       const obFinishBtn = document.getElementById("ob-finish-btn");
       if (obFinishBtn) obFinishBtn.addEventListener("click", closeOnboardingDrawer);
+      const obUseOfflineBtn = document.getElementById("ob-use-offline-btn");
+      if (obUseOfflineBtn) {
+        obUseOfflineBtn.addEventListener("click", () => {
+          activateOnboardingStep(3);
+          loadOnboardingStatus(false);
+        });
+      }
+      const obActivateOfflineBtn = document.getElementById("ob-activate-offline-btn");
+      if (obActivateOfflineBtn) {
+        obActivateOfflineBtn.addEventListener("click", () => {
+          sendUiCmd({ type: "set_local_only", localOnly: true }, "switch to local offline mode");
+          setOnboardingFeedback("Switched to Offline Mode (Ollama + Whisper + Piper TTS).", "ok");
+          closeOnboardingDrawer();
+          refreshHealth();
+        });
+      }
       if (onboardingDrawer) {
         onboardingDrawer.addEventListener("click", (e) => {
           if (e.target === onboardingDrawer) closeOnboardingDrawer();
