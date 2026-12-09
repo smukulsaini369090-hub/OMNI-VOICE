@@ -3372,7 +3372,7 @@ async def test_t3_02_f2_f5_youtube_close_with_midstream_snapshot_and_tool_export
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t3_02", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="YouTube tab band ")
         )
@@ -3988,7 +3988,7 @@ async def test_t4_07_zero_trust_privacy_fail_closed_and_audit_chain_journey(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_zt_yt", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=2)
 
         assert harness.captured_regions == []
         assert _extract_jpeg_blobs_from_session(session) == []
