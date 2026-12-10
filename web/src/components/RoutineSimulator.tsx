@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, PauseCircle, Play, ShieldAlert, Square } from "lucide-react";
-import { ROUTINE_SCENARIOS, type RoutineScenarioSpec } from "@/data/omniData";
+import { useEffect, useRef, useState } from "react";
 import type { VoiceModeId } from "@/data/omniData";
+import { ROUTINE_SCENARIOS, type RoutineScenarioSpec } from "@/data/omniData";
 
 type StepStatus = "pending" | "running" | "done" | "paused_tier2" | "cancelled";
 
@@ -14,8 +14,12 @@ interface RoutineSimulatorProps {
 export default function RoutineSimulator({ onVoiceStateSync }: RoutineSimulatorProps) {
   const [selectedId, setSelectedId] = useState<string>(ROUTINE_SCENARIOS[0].id);
   const [statuses, setStatuses] = useState<Record<string, StepStatus>>({});
-  const [phase, setPhase] = useState<"idle" | "running" | "paused_tier2" | "completed" | "cancelled">("idle");
-  const [statusLine, setStatusLine] = useState<string>("Select a saved routine and run it step-by-step.");
+  const [phase, setPhase] = useState<
+    "idle" | "running" | "paused_tier2" | "completed" | "cancelled"
+  >("idle");
+  const [statusLine, setStatusLine] = useState<string>(
+    "Select a saved routine and run it step-by-step.",
+  );
   const runTokenRef = useRef(0);
   const timerRef = useRef<number | null>(null);
 
@@ -29,7 +33,14 @@ export default function RoutineSimulator({ onVoiceStateSync }: RoutineSimulatorP
     }
   };
 
-  useEffect(() => () => clearTimer(), []);
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   const resetScenario = (nextId?: string) => {
     clearTimer();
@@ -41,13 +52,19 @@ export default function RoutineSimulator({ onVoiceStateSync }: RoutineSimulatorP
     onVoiceStateSync?.("standby");
   };
 
-  const executeFromIndex = (startIndex: number, token: number, initialMap: Record<string, StepStatus>) => {
+  const executeFromIndex = (
+    startIndex: number,
+    token: number,
+    initialMap: Record<string, StepStatus>,
+  ) => {
     const map = { ...initialMap };
     const stepNext = (idx: number) => {
       if (runTokenRef.current !== token) return;
       if (idx >= scenario.steps.length) {
         setPhase("completed");
-        setStatusLine(`Completed '${scenario.name}' (${scenario.steps.length} of ${scenario.steps.length} steps verified).`);
+        setStatusLine(
+          `Completed '${scenario.name}' (${scenario.steps.length} of ${scenario.steps.length} steps verified).`,
+        );
         onVoiceStateSync?.("speaking");
         return;
       }
@@ -62,7 +79,9 @@ export default function RoutineSimulator({ onVoiceStateSync }: RoutineSimulatorP
           map[st.id] = "paused_tier2";
           setStatuses({ ...map });
           setPhase("paused_tier2");
-          setStatusLine(`Paused at Step ${idx + 1}: Speak "Haan" or click Confirm Nonce to execute ${st.toolName}.`);
+          setStatusLine(
+            `Paused at Step ${idx + 1}: Speak "Haan" or click Confirm Nonce to execute ${st.toolName}.`,
+          );
           onVoiceStateSync?.("tier2");
         }, st.delayMs);
         return;
@@ -130,7 +149,8 @@ export default function RoutineSimulator({ onVoiceStateSync }: RoutineSimulatorP
         </h2>
         <p className="mt-4 text-base sm:text-lg text-slate-300 leading-relaxed">
           Chain any combination of OMNI-VOICE MCP tools under natural Hinglish or English triggers.
-          Each step evaluates PolicyEngine live—pausing mid-workflow for Tier-2 voice nonces and halting cleanly on barge-in.
+          Each step evaluates PolicyEngine live—pausing mid-workflow for Tier-2 voice nonces and
+          halting cleanly on barge-in.
         </p>
       </div>
 
@@ -248,8 +268,18 @@ export default function RoutineSimulator({ onVoiceStateSync }: RoutineSimulatorP
                           {step.tier}
                         </span>
                         <span className="text-xs font-mono text-slate-300 flex items-center gap-1">
-                          {isDone && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />}
-                          {isPaused && <PauseCircle className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />}
+                          {isDone && (
+                            <CheckCircle2
+                              className="h-3.5 w-3.5 text-emerald-400"
+                              aria-hidden="true"
+                            />
+                          )}
+                          {isPaused && (
+                            <PauseCircle
+                              className="h-3.5 w-3.5 text-amber-400"
+                              aria-hidden="true"
+                            />
+                          )}
                           {st}
                         </span>
                       </div>

@@ -35,6 +35,14 @@ logs/*.jsonl
 .superpowers/
 .geminiignore
 .antigravityignore
+.agents/HANDOFF.md
+.agents/_legacy_archive/
+*.onnx
+*.bin
+*.pt
+cache/
+playwright-report/
+test-results/
 
 # Android Gradle
 mcp-adapters/android/.gradle/

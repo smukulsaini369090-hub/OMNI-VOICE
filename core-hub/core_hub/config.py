@@ -158,6 +158,17 @@ def _discover_default_model_file(candidate: Path) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _discover_default_model_dir(candidate: Path) -> Path | None:
+    return candidate if candidate.is_dir() else None
+
+
+def _discover_first_existing_file(*candidates: Path) -> Path | None:
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 class HubSettings(BaseModel):
     """Strict configuration for the OMNI-VOICE FastAPI Core Hub and Live sessions."""
 
@@ -189,6 +200,13 @@ class HubSettings(BaseModel):
     ollama_model: str = Field(default="llama3.2", min_length=1)
     whisper_model_size: str = Field(default="small", min_length=1)
     piper_model_path: Path | None = Field(default=None)
+    kokoro_model_path: Path | None = Field(default=None)
+    kokoro_voices_path: Path | None = Field(default=None)
+    kokoro_voice: str = Field(default="af_heart", min_length=1, max_length=64)
+    sherpa_stt_dir: Path | None = Field(default=None)
+    sherpa_tts_dir: Path | None = Field(default=None)
+    offline_stt_provider: str = Field(default="auto", min_length=1, max_length=16)
+    offline_tts_provider: str = Field(default="auto", min_length=1, max_length=16)
     silero_vad_model_path: Path | None = Field(default=None)
     wake_word_model_paths: tuple[Path, ...] = Field(default=())
     ca_cert_path: Path | None = Field(default=None)
@@ -223,6 +241,16 @@ class HubSettings(BaseModel):
     enable_rate_limiting: bool = Field(default=True)
     lan_rate_limit_requests: int = Field(default=120, ge=10, le=5000)
     max_auth_failures_per_minute: int = Field(default=15, ge=3, le=200)
+
+    @field_validator("offline_stt_provider", "offline_tts_provider")
+    @classmethod
+    def _validate_offline_provider(cls, value: str) -> str:
+        norm = value.strip().lower()
+        if norm not in {"auto", "cpu", "cuda"}:
+            raise ValueError(
+                f"Unsupported offline ONNX provider {value!r}; expected auto|cpu|cuda"
+            )
+        return norm
 
     @field_validator("default_browser")
     @classmethod
@@ -297,6 +325,39 @@ class HubSettings(BaseModel):
             if piper_raw
             else _discover_default_model_file(Path("models/en_US-lessac-medium.onnx"))
         )
+        kokoro_model_raw = (os.environ.get("OMNI_KOKORO_MODEL_PATH") or "").strip()
+        kokoro_model_path = (
+            Path(kokoro_model_raw)
+            if kokoro_model_raw
+            else _discover_first_existing_file(
+                Path("models/kokoro/kokoro-v1.0.onnx"),
+                Path("models/kokoro-v1.0.onnx"),
+            )
+        )
+        kokoro_voices_raw = (os.environ.get("OMNI_KOKORO_VOICES_PATH") or "").strip()
+        kokoro_voices_path = (
+            Path(kokoro_voices_raw)
+            if kokoro_voices_raw
+            else _discover_first_existing_file(
+                Path("models/kokoro/voices-v1.0.bin"),
+                Path("models/voices-v1.0.bin"),
+            )
+        )
+        kokoro_voice = _env_or_default("OMNI_KOKORO_VOICE", "af_heart")
+        sherpa_stt_raw = (os.environ.get("OMNI_SHERPA_STT_DIR") or "").strip()
+        sherpa_stt_dir = (
+            Path(sherpa_stt_raw)
+            if sherpa_stt_raw
+            else _discover_default_model_dir(Path("models/sherpa-onnx/stt"))
+        )
+        sherpa_tts_raw = (os.environ.get("OMNI_SHERPA_TTS_DIR") or "").strip()
+        sherpa_tts_dir = (
+            Path(sherpa_tts_raw)
+            if sherpa_tts_raw
+            else _discover_default_model_dir(Path("models/sherpa-onnx/tts"))
+        )
+        offline_stt_provider = _env_or_default("OMNI_OFFLINE_STT_PROVIDER", "auto").lower()
+        offline_tts_provider = _env_or_default("OMNI_OFFLINE_TTS_PROVIDER", "auto").lower()
         silero_raw = (os.environ.get("OMNI_SILERO_VAD_MODEL_PATH") or "").strip()
         silero_path = (
             Path(silero_raw)
@@ -372,6 +433,13 @@ class HubSettings(BaseModel):
             ollama_model=ollama_model,
             whisper_model_size=whisper_size,
             piper_model_path=piper_path,
+            kokoro_model_path=kokoro_model_path,
+            kokoro_voices_path=kokoro_voices_path,
+            kokoro_voice=kokoro_voice,
+            sherpa_stt_dir=sherpa_stt_dir,
+            sherpa_tts_dir=sherpa_tts_dir,
+            offline_stt_provider=offline_stt_provider,
+            offline_tts_provider=offline_tts_provider,
             silero_vad_model_path=silero_path,
             wake_word_model_paths=wake_raw,
             ca_cert_path=ca_path,

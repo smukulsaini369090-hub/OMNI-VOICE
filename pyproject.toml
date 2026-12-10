@@ -62,6 +62,11 @@ audio-extra = [
     "webrtcvad-wheels>=2.0.14",
     "faster-whisper>=1.1.0",
 ]
+offline-voice = [
+    "kokoro-onnx>=0.6.1",
+    "sherpa-onnx>=2.0.3",
+    "soundfile>=0.14.0",
+]
 macos = [
     "pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'",
     "pyobjc-framework-ApplicationServices>=10.3; sys_platform == 'darwin'",

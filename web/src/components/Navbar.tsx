@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
 import { Menu, Mic, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 const NAV_LINKS = [
   { href: "#overview", label: "Overview" },
@@ -46,13 +46,12 @@ export default function Navbar() {
             </span>
           </a>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm text-slate-300" aria-label="Primary">
+          <nav
+            className="hidden md:flex items-center gap-6 text-sm text-slate-300"
+            aria-label="Primary"
+          >
             {NAV_LINKS.map((item) => (
-              <a
-                key={item.href}
-                href={item.href}
-                className="transition-colors hover:text-white"
-              >
+              <a key={item.href} href={item.href} className="transition-colors hover:text-white">
                 {item.label}
               </a>
             ))}
@@ -81,18 +80,22 @@ export default function Navbar() {
 
       {open && (
         <div
-          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md md:hidden flex justify-end"
+          className="fixed inset-0 z-50 md:hidden flex justify-end"
           role="dialog"
           aria-modal="true"
           aria-label="Navigation menu"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
+        >
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Close navigation menu backdrop"
+            onClick={() => {
               setOpen(false);
               triggerRef.current?.focus();
-            }
-          }}
-        >
-          <div className="w-72 max-w-[85vw] h-full bg-[#060911] border-l border-white/15 p-5 flex flex-col gap-3 shadow-2xl">
+            }}
+            className="fixed inset-0 bg-black/85 backdrop-blur-md cursor-default"
+          />
+          <div className="relative z-10 w-72 max-w-[85vw] h-full bg-[#060911] border-l border-white/15 p-5 flex flex-col gap-3 shadow-2xl">
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <span className="text-sm font-semibold text-white">OMNI-VOICE</span>
               <button
@@ -118,13 +121,16 @@ export default function Navbar() {
                 {item.label}
               </a>
             ))}
-            <a
-              href="#quickstart"
-              onClick={() => setOpen(false)}
-              className="mt-2 inline-flex items-center justify-center rounded-full bg-white px-4 py-2.5 text-sm font-semibold text-slate-950 cta-touch"
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                window.location.hash = "quickstart";
+              }}
+              className="mt-2 inline-flex items-center justify-center rounded-full bg-white px-4 py-2.5 text-sm font-semibold text-slate-950 cta-touch cursor-pointer"
             >
               Download (v2.7.1)
-            </a>
+            </button>
           </div>
         </div>
       )}

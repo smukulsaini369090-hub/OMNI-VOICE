@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
 import { Activity, Cpu, Layers } from "lucide-react";
+import { useState } from "react";
 import { BENCHMARKS, OS_SPOKES, type OsSpokeSpec } from "@/data/omniData";
 
 export default function EcosystemSection() {
@@ -22,7 +22,11 @@ export default function EcosystemSection() {
             </h2>
           </div>
 
-          <div className="flex flex-wrap gap-2" role="tablist" aria-label="Target operating systems">
+          <div
+            className="flex flex-wrap gap-2"
+            role="tablist"
+            aria-label="Target operating systems"
+          >
             {OS_SPOKES.map((spoke) => {
               const selected = spoke.id === activeOs;
               return (
