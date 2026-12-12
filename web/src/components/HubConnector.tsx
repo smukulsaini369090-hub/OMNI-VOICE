@@ -228,8 +228,36 @@ export default function HubConnector() {
           </a>
         </div>
 
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="rounded-2xl border border-sky-400/25 bg-black/45 p-4 space-y-2 text-xs text-slate-300 leading-relaxed">
+            <div className="font-mono uppercase tracking-wider text-sky-300">
+              Windows SmartScreen &amp; Root-CA Trust
+            </div>
+            <p>
+              {RELEASE_LINKS.smartScreenNote}{" "}
+              First-run setup also prompts to trust your self-generated local CA certificate (<code className="text-slate-100">certutil -user</code>) for a green padlock on <code className="text-slate-100">https://127.0.0.1:8765</code>—approve it once or skip to run local HTTP mode (<code className="text-slate-100">--loopback-only --no-tls</code>).
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-emerald-400/25 bg-black/45 p-4 space-y-2 text-xs text-slate-300 leading-relaxed">
+            <div className="font-mono uppercase tracking-wider text-emerald-300">
+              Android Companion · 3-Step Setup
+            </div>
+            <ol className="list-decimal list-inside space-y-1">
+              <li>
+                <strong className="text-white">Enable Unknown Apps:</strong> Allow browser/Files installs (Android 13–15+: App Info <code className="text-slate-100">⋮</code> -&gt; Allow restricted settings).
+              </li>
+              <li>
+                <strong className="text-white">Install APK:</strong> Open <code className="text-slate-100">omni-voice-android-spoke-{RELEASE_LINKS.version}.apk</code> and verify <code className="text-slate-100">SHA256SUMS.txt</code>.
+              </li>
+              <li>
+                <strong className="text-white">Scan Hub QR:</strong> In Windows Console click <strong className="text-white">Pair Android</strong> and scan the QR code over LAN or Tailscale.
+              </li>
+            </ol>
+          </div>
+        </div>
+
         <p className="text-xs text-slate-400 leading-relaxed">
-          {RELEASE_LINKS.smartScreenNote}{" "}
           <a
             href={RELEASE_LINKS.releasesPage}
             target="_blank"
@@ -238,7 +266,7 @@ export default function HubConnector() {
           >
             View v{RELEASE_LINKS.version} release notes
           </a>
-          .
+          {" "}· All installers &amp; APKs are published cleanly via GitHub Releases CI.
         </p>
       </div>
 

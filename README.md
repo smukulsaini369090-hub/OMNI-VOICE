@@ -4,6 +4,7 @@
 Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol (`2025-03-26`)** spokes spanning **Windows 11, Android 14+, macOS 14+, and Linux (Wayland & X11)**.
 
 <p align="center">
+  <a href="https://omni-voice-seven.vercel.app/"><img src="https://img.shields.io/badge/Live%20Portal-omni--voice--seven.vercel.app-0A7EA4?style=for-the-badge&logo=vercel&logoColor=white" alt="Live Portal" /></a>
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.7.1-0A7EA4" alt="Version v2.7.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
@@ -154,6 +155,8 @@ Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchm
 ---
 
 ## One-Click Download & Install (Windows & Android)
+
+> **Official Website & Download Portal:** **[omni-voice-seven.vercel.app](https://omni-voice-seven.vercel.app/)** — interactive 3D showcase, direct `.exe` / `.zip` / `.apk` downloads, SHA-256 verification, and 3-step Android QR pairing guide.
 
 No Git clone or manual SDK toolchain setup required for everyday Windows users:
 
