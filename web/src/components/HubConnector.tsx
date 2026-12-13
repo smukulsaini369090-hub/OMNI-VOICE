@@ -1,7 +1,5 @@
 "use client";
 
-import React, { useState } from "react";
-import Image from "next/image";
 import {
   Check,
   Copy,
@@ -14,7 +12,10 @@ import {
   Smartphone,
   Terminal,
 } from "lucide-react";
+import Image from "next/image";
+import { useState } from "react";
 import { RELEASE_LINKS } from "@/data/omniData";
+import { HubHealthPayloadSchema } from "@/lib/mcpContracts";
 
 const INSTALL_SNIPPET = `git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
 cd OMNI-VOICE
@@ -24,7 +25,9 @@ Copy-Item .env.example .env
 .\\start_omni_voice.ps1 -Tray`;
 
 export default function HubConnector() {
-  const [hubStatus, setHubStatus] = useState<string>("Not checked yet. Start Core Hub locally on port 8765.");
+  const [hubStatus, setHubStatus] = useState<string>(
+    "Not checked yet. Start Core Hub locally on port 8765.",
+  );
   const [hubReachable, setHubReachable] = useState<boolean | null>(null);
   const [checking, setChecking] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -42,18 +45,24 @@ export default function HubConnector() {
       window.clearTimeout(t);
       if (!resp.ok) {
         setHubReachable(false);
-        setHubStatus(`Local Core Hub responded HTTP ${resp.status}. Open http://127.0.0.1:8765/ directly.`);
+        setHubStatus(
+          `Local Core Hub responded HTTP ${resp.status}. Open http://127.0.0.1:8765/ directly.`,
+        );
         return;
       }
-      const data = await resp.json();
+      const rawPayload: unknown = await resp.json();
+      const parsed = HubHealthPayloadSchema.safeParse(rawPayload);
       setHubReachable(true);
-      const stateLabel = String(data.fsmState || "READY");
-      const modeLabel = data.localOnly ? "Local Ollama" : String(data.activeModel || "Gemini Live");
+      const health = parsed.success ? parsed.data : {};
+      const stateLabel = String(health.fsmState || "READY");
+      const modeLabel = health.localOnly
+        ? "Local Ollama"
+        : String(health.activeModel || "Gemini Live");
       setHubStatus(`Connected to local Hub · ${modeLabel} · FSM: ${stateLabel}`);
     } catch {
       setHubReachable(false);
       setHubStatus(
-        "No active Hub reachable from browser (start Core Hub locally or open http://127.0.0.1:8765 directly if your browser blocks HTTPS -> HTTP loopback calls)."
+        "No active Hub reachable from browser (start Core Hub locally or open http://127.0.0.1:8765 directly if your browser blocks HTTPS -> HTTP loopback calls).",
       );
     } finally {
       setChecking(false);
@@ -82,8 +91,8 @@ export default function HubConnector() {
             Mission Control on desktop and mobile.
           </h2>
           <p className="mt-3 text-base text-slate-300 leading-relaxed">
-            Built with zero external CDNs, SHA-256 CSP headers, live WebSocket RMS metering,
-            Visual Routine Builder, and 1-click QR TLS Android pairing.
+            Built with zero external CDNs, SHA-256 CSP headers, live WebSocket RMS metering, Visual
+            Routine Builder, and 1-click QR TLS Android pairing.
           </p>
         </div>
 
@@ -132,9 +141,10 @@ export default function HubConnector() {
               Install OMNI-VOICE on Windows or Android
             </h3>
             <p className="mt-2 max-w-2xl text-sm text-slate-300 leading-relaxed">
-              The Windows Setup installer automatically configures <code className="text-slate-100">uv</code>,
-              Python 3.12, locked dependencies, Silero VAD / openWakeWord / Piper ONNX voice models,
-              and Start Menu shortcuts without administrator privileges.
+              The Windows Setup installer automatically configures{" "}
+              <code className="text-slate-100">uv</code>, Python 3.12, locked dependencies, Silero
+              VAD / openWakeWord / Piper ONNX voice models, and Start Menu shortcuts without
+              administrator privileges.
             </p>
           </div>
           <a
@@ -192,7 +202,9 @@ export default function HubConnector() {
               </div>
               <div className="text-lg font-semibold text-white">Windows Portable Archive</div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Extract anywhere and run <code className="text-slate-100">bootstrap_windows_install.ps1</code> or <code className="text-slate-100">OMNI-VOICE.exe</code>.
+                Extract anywhere and run{" "}
+                <code className="text-slate-100">bootstrap_windows_install.ps1</code> or{" "}
+                <code className="text-slate-100">OMNI-VOICE.exe</code>.
               </p>
             </div>
             <div className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200">
@@ -282,8 +294,9 @@ export default function HubConnector() {
               Connect this portal to your PC
             </h3>
             <p className="mt-3 text-sm text-slate-300 leading-relaxed">
-              Your Core Hub runs locally on your computer to control OS hardware securely without cloud relay fees.
-              Check whether your local daemon is awake on port <code className="font-mono text-sky-300">8765</code>.
+              Your Core Hub runs locally on your computer to control OS hardware securely without
+              cloud relay fees. Check whether your local daemon is awake on port{" "}
+              <code className="font-mono text-sky-300">8765</code>.
             </p>
           </div>
 
@@ -309,7 +322,10 @@ export default function HubConnector() {
                 disabled={checking}
                 className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs sm:text-sm font-semibold text-slate-950 hover:opacity-90 disabled:opacity-60 cursor-pointer"
               >
-                <RefreshCw className={`h-4 w-4 ${checking ? "animate-spin" : ""}`} aria-hidden="true" />
+                <RefreshCw
+                  className={`h-4 w-4 ${checking ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
                 <span>{checking ? "Checking..." : "Check Local Hub"}</span>
               </button>
               <a
@@ -339,7 +355,11 @@ export default function HubConnector() {
               onClick={handleCopy}
               className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-mono text-slate-200 hover:bg-white/10 cursor-pointer"
             >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
               <span>{copied ? "Copied" : "Copy Script"}</span>
             </button>
           </div>
@@ -349,7 +369,10 @@ export default function HubConnector() {
           </pre>
 
           <p className="text-xs text-slate-400 leading-relaxed">
-            Runs free on Gemini API free tier or 100% offline with local <code className="text-slate-200">faster-whisper</code> + <code className="text-slate-200">Ollama</code> + <code className="text-slate-200">Piper TTS</code>.
+            Runs free on Gemini API free tier or 100% offline with local{" "}
+            <code className="text-slate-200">Sherpa-ONNX / faster-whisper</code> +{" "}
+            <code className="text-slate-200">Ollama</code> +{" "}
+            <code className="text-slate-200">Kokoro-ONNX / Piper TTS</code>.
           </p>
         </div>
       </div>

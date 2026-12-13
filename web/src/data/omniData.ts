@@ -1,9 +1,4 @@
-export type VoiceModeId =
-  | "standby"
-  | "listening"
-  | "speaking"
-  | "barge_in"
-  | "tier2";
+export type VoiceModeId = "standby" | "listening" | "speaking" | "barge_in" | "tier2";
 
 export interface VoiceModeSpec {
   id: VoiceModeId;
@@ -52,7 +47,8 @@ export const VOICE_MODES: VoiceModeSpec[] = [
     label: "Barge-In Flush",
     fsmState: "BARGE_IN_FLUSH",
     badgeText: "0.0285 ms max halt",
-    description: "Flushes lock-free SPSC PCM buffer and cancels in-flight tool futures immediately.",
+    description:
+      "Flushes lock-free SPSC PCM buffer and cancels in-flight tool futures immediately.",
     accentHex: "#F87171",
     energy: 1.35,
     ringSpeed: 1.4,
@@ -62,7 +58,8 @@ export const VOICE_MODES: VoiceModeSpec[] = [
     label: "Tier-2 Challenge",
     fsmState: "ASYNC_TOOL_RUNNING",
     badgeText: "15 s CSPRNG Nonce",
-    description: "Pauses sensitive actions until a fresh spoken confirmation matches the SHA-256 digest.",
+    description:
+      "Pauses sensitive actions until a fresh spoken confirmation matches the SHA-256 digest.",
     accentHex: "#FBBF24",
     energy: 0.62,
     ringSpeed: 0.45,
@@ -307,7 +304,8 @@ export const ROUTINE_SCENARIOS: RoutineScenarioSpec[] = [
     id: "rtn_cross_device_mesh",
     name: "Cross-Device Mesh (PC + Phone)",
     triggers: ["Presentation mesh", "Phone aur PC sync kar"],
-    summary: "Coordinates Windows desktop tools with paired Android spokes via Reverse Streamable HTTP /mcp.",
+    summary:
+      "Coordinates Windows desktop tools with paired Android spokes via Reverse Streamable HTTP /mcp.",
     steps: [
       {
         id: "x1",
@@ -353,7 +351,8 @@ export const SECURITY_EXAMPLES: SecurityRuleExample[] = [
     title: "Safe Hardware & Read-Only Tools",
     command: "system.volume_brightness(target='brightness', mode='set', value=45)",
     outcome: "ALLOW (< 3 ms PolicyEngine)",
-    reason: "Deterministic allowlisted parameters execute right away without interrupting voice flow.",
+    reason:
+      "Deterministic allowlisted parameters execute right away without interrupting voice flow.",
   },
   {
     tier: "TIER_2",
@@ -361,7 +360,8 @@ export const SECURITY_EXAMPLES: SecurityRuleExample[] = [
     title: "Radio Kill-Switch or Send/Enter",
     command: "system.control_center(target='wifi', action='off')",
     outcome: "REQUIRE_NONCE (15 s TTL, SHA-256 Digest)",
-    reason: "Halts pending action until a verified USER_MIC or ANDROID_MIC turn speaks 'haan' / 'confirm'.",
+    reason:
+      "Halts pending action until a verified USER_MIC or ANDROID_MIC turn speaks 'haan' / 'confirm'.",
   },
   {
     tier: "TIER_3",
@@ -369,7 +369,8 @@ export const SECURITY_EXAMPLES: SecurityRuleExample[] = [
     title: "Destructive Shells, Registry & Save Guard",
     command: "input.dictate(text='Remove-Item -Recurse C:\\\\data')",
     outcome: "DENY_TIER_3 (POLICY_TIER_3_BLOCKED)",
-    reason: "Blocked both live and at Voice Routine save-time (HTTP 403) before any MCP spoke is touched.",
+    reason:
+      "Blocked both live and at Voice Routine save-time (HTTP 403) before any MCP spoke is touched.",
   },
   {
     tier: "PRIVACY",
@@ -377,7 +378,8 @@ export const SECURITY_EXAMPLES: SecurityRuleExample[] = [
     title: "Sensitive Windows & Banking Protection",
     command: "screen.capture_safe() while 1Password or Private Tab active",
     outcome: "PRIVACY_REDACTED (Zero pixels read)",
-    reason: "Aborts capture before touching pixels when foreground title/process matches sensitive filters.",
+    reason:
+      "Aborts capture before touching pixels when foreground title/process matches sensitive filters.",
   },
 ];
 

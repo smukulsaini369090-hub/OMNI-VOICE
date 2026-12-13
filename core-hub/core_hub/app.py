@@ -151,7 +151,7 @@ class _OnboardingAudioDefaultsRequest(BaseModel):
 
 
 def _inspect_local_models_status() -> dict[str, Any]:
-    """Perform fast non-blocking inspection of local ONNX VAD, wake-word, and Piper assets."""
+    """Perform fast non-blocking inspection of local ONNX VAD, wake-word, and voice assets."""
     models_dir = Path("models")
     silero_ok = (models_dir / "silero_vad.onnx").is_file()
     wake_dir = models_dir / "openwakeword"
@@ -159,6 +159,17 @@ def _inspect_local_models_status() -> dict[str, Any]:
     piper_ok = (models_dir / "en_US-lessac-medium.onnx").is_file() or any(
         models_dir.glob("*.onnx")
     )
+    kokoro_ok = (
+        (models_dir / "kokoro" / "kokoro-v1.0.onnx").is_file()
+        and (models_dir / "kokoro" / "voices-v1.0.bin").is_file()
+    ) or (
+        (models_dir / "kokoro-v1.0.onnx").is_file()
+        and (models_dir / "voices-v1.0.bin").is_file()
+    )
+    sherpa_stt_dir = models_dir / "sherpa-onnx" / "stt"
+    sherpa_tts_dir = models_dir / "sherpa-onnx" / "tts"
+    sherpa_stt_ok = sherpa_stt_dir.is_dir() and any(sherpa_stt_dir.glob("*.onnx"))
+    sherpa_tts_ok = sherpa_tts_dir.is_dir() and any(sherpa_tts_dir.glob("*.onnx"))
     items = [
         {"name": "Silero VAD", "path": "models/silero_vad.onnx", "ready": silero_ok},
         {"name": "OpenWakeWord", "path": "models/openwakeword", "ready": wake_ok},
@@ -169,6 +180,9 @@ def _inspect_local_models_status() -> dict[str, Any]:
         "modelsReady": silero_ok,
         "missingModelsCount": missing_count,
         "artifacts": items,
+        "kokoroTtsReady": kokoro_ok,
+        "sherpaSttReady": sherpa_stt_ok,
+        "sherpaTtsReady": sherpa_tts_ok,
     }
 
 

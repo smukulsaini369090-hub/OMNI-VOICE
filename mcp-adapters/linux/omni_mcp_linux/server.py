@@ -260,7 +260,7 @@ class LinuxMcpServer:
         )
 
     async def list_tools(self) -> list[dict[str, Any]]:
-        """Return MCP tool descriptors for all 16 canonical OMNI-VOICE tools."""
+        """Return MCP tool descriptors for all 21 canonical OMNI-VOICE tools."""
         result: list[dict[str, Any]] = []
         for spec in TOOL_REGISTRY.values():
             result.append(

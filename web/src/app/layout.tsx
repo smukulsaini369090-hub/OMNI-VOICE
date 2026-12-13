@@ -35,9 +35,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="dark">
-      <body className="antialiased selection:bg-sky-400/30 selection:text-white">
-        {children}
-      </body>
+      <body className="antialiased selection:bg-sky-400/30 selection:text-white">{children}</body>
     </html>
   );
 }

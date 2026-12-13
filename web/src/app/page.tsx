@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
 import { ArrowRight, Download, Github } from "lucide-react";
+import { useState } from "react";
 import EcosystemSection from "@/components/EcosystemSection";
 import HubConnector from "@/components/HubConnector";
 import Navbar from "@/components/Navbar";
@@ -25,7 +25,10 @@ export default function HomePage() {
         >
           <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.04] px-4 py-1.5 text-xs font-mono text-slate-300">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            <span>v{RELEASE_LINKS.version} · 21 MCP + 5 Hub Tools · &lt; 800 ms Turn SLA (Simulated Cloud RTT) · ₹0 Local Offline Stack</span>
+            <span>
+              v{RELEASE_LINKS.version} · 21 MCP + 5 Hub Tools · &lt; 800 ms Turn SLA (Simulated
+              Cloud RTT) · ₹0 Local Offline Stack
+            </span>
           </div>
 
           <h1 className="mt-6 max-w-4xl text-4xl sm:text-6xl lg:text-7xl font-semibold apple-display">
@@ -34,7 +37,8 @@ export default function HomePage() {
 
           <p className="mt-5 max-w-2xl text-base sm:text-xl text-slate-300 leading-relaxed">
             OMNI-VOICE pairs native Gemini 3.8 Live Speech-to-Speech and local ONNX barge-in with
-            universal Model Context Protocol spokes across Windows 11, Android 14+, macOS, and Linux.
+            universal Model Context Protocol spokes across Windows 11, Android 14+, macOS, and
+            Linux.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
@@ -72,10 +76,26 @@ export default function HomePage() {
           {/* Apple Key-Spec Bento Strip */}
           <div className="mt-8 grid w-full gap-4 sm:grid-cols-2 lg:grid-cols-4 text-left">
             {[
-              { metric: "0.0285 ms", label: "Max Barge-In Halt", sub: "Flush + DAC cutoff (< 100 ms budget)" },
-              { metric: "22.03 ms", label: "Windows stdio p50", sub: "JSON-RPC 2.0 direct local execution" },
-              { metric: "21 + 5", label: "MCP + Hub Tools", sub: "Cross-Device Reverse MCP Mesh & Routines" },
-              { metric: "₹0 Offline", label: "Circuit Breaker", sub: "Faster-Whisper + Ollama + Piper TTS" },
+              {
+                metric: "0.0285 ms",
+                label: "Max Barge-In Halt",
+                sub: "Flush + DAC cutoff (< 100 ms budget)",
+              },
+              {
+                metric: "22.03 ms",
+                label: "Windows stdio p50",
+                sub: "JSON-RPC 2.0 direct local execution",
+              },
+              {
+                metric: "21 + 5",
+                label: "MCP + Hub Tools",
+                sub: "Cross-Device Reverse MCP Mesh & Routines",
+              },
+              {
+                metric: "₹0 Offline",
+                label: "Circuit Breaker",
+                sub: "Kokoro / Sherpa-ONNX + Ollama + Faster-Whisper",
+              },
             ].map((card) => (
               <div key={card.label} className="rounded-2xl p-5 apple-glass-card">
                 <div className="text-2xl sm:text-3xl font-semibold tracking-tight text-white tabular-nums">
@@ -96,9 +116,7 @@ export default function HomePage() {
 
       <footer className="border-t border-white/10 bg-black/80 py-10">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
-          <div>
-            OMNI-VOICE v{RELEASE_LINKS.version} · MIT License · Crafted by Mukul Saini
-          </div>
+          <div>OMNI-VOICE v{RELEASE_LINKS.version} · MIT License · Crafted by Mukul Saini</div>
           <div className="flex flex-wrap items-center gap-5">
             <a
               href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/blob/main/ARCHITECTURE.md"

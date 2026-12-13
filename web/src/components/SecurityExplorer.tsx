@@ -1,14 +1,13 @@
 "use client";
 
-import React, { useState } from "react";
 import { Lock, ShieldCheck } from "lucide-react";
+import { useState } from "react";
 import { SECURITY_EXAMPLES, type SecurityRuleExample } from "@/data/omniData";
 
 export default function SecurityExplorer() {
   const [selectedTier, setSelectedTier] = useState<SecurityRuleExample["tier"]>("TIER_2");
 
-  const active =
-    SECURITY_EXAMPLES.find((e) => e.tier === selectedTier) ?? SECURITY_EXAMPLES[0];
+  const active = SECURITY_EXAMPLES.find((e) => e.tier === selectedTier) ?? SECURITY_EXAMPLES[0];
 
   return (
     <section id="security" className="mx-auto max-w-6xl px-4 sm:px-6 py-20">
@@ -23,12 +22,17 @@ export default function SecurityExplorer() {
               Every action evaluated before it runs.
             </h2>
             <p className="mt-3 text-sm sm:text-base text-slate-300 leading-relaxed">
-              Safety rules live in Python synchronously ahead of the MCP bus—never prompt-only promises.
-              Every decision appends to a SHA-256 hash-chained audit ledger (`logs/actions.jsonl`).
+              Safety rules live in Python synchronously ahead of the MCP bus—never prompt-only
+              promises. Every decision appends to a SHA-256 hash-chained audit ledger
+              (`logs/actions.jsonl`).
             </p>
           </div>
 
-          <div className="flex flex-wrap lg:flex-nowrap shrink-0 gap-2" role="tablist" aria-label="Security sandbox tiers">
+          <div
+            className="flex flex-wrap lg:flex-nowrap shrink-0 gap-2"
+            role="tablist"
+            aria-label="Security sandbox tiers"
+          >
             {SECURITY_EXAMPLES.map((item) => {
               const isSelected = item.tier === selectedTier;
               return (

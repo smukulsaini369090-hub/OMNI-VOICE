@@ -2529,6 +2529,8 @@ class OmniOrchestrator:
                     resource=label,
                     error=str(exc),
                 )
+        with contextlib.suppress(Exception):
+            self._circuit_breaker.close()
         self._started = False
 
     def _mark_call_cancelled(self, call_id: str) -> None:

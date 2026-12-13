@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -20,11 +22,15 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
+import numpy as np
 import structlog
 from audio_pipeline.wire_spec import (
+    INPUT_SAMPLE_RATE,
     OUTPUT_FRAME_BYTES,
     OUTPUT_SAMPLE_RATE,
+    float32_to_pcm16,
     pcm16_to_float32,
+    resample_float32,
     resample_pcm16,
     silence_frame,
 )
@@ -516,37 +522,325 @@ class TtsBackend(Protocol):
     async def synthesize(self, text: str) -> bytes: ...
 
 
+def _release_accelerator_memory() -> None:
+    """Release loaded model references and clear PyTorch CUDA cache if already loaded."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None:
+            with contextlib.suppress(Exception):
+                if bool(cuda_mod.is_available()):
+                    cuda_mod.empty_cache()
+
+
+def _has_importable_module(name: str) -> bool:
+    if name in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ValueError:
+        return False
+
+
+def _select_onnx_provider(requested: str = "auto") -> str:
+    """Resolve safe ONNX Runtime execution provider ('cpu' or 'cuda') for <=6 GB VRAM hosts."""
+    norm = requested.strip().lower()
+    if norm == "cpu":
+        return "cpu"
+    try:
+        ort_mod: Any = importlib.import_module("onnxruntime")
+        providers = tuple(str(p) for p in ort_mod.get_available_providers())
+    except Exception:
+        return "cpu"
+    has_cuda = "CUDAExecutionProvider" in providers
+    if norm == "cuda":
+        return "cuda" if has_cuda else "cpu"
+    return "cuda" if has_cuda else "cpu"
+
+
+def _pcm16_output_from_normalized_float32(samples: Any, source_sample_rate: int) -> bytes:
+    """Convert normalized float32 [-1.0, 1.0] waveform to deterministic 24 kHz 16-bit PCM."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return b""
+    sr = int(source_sample_rate) if int(source_sample_rate) > 0 else OUTPUT_SAMPLE_RATE
+    if sr != OUTPUT_SAMPLE_RATE:
+        arr = resample_float32(arr, sr, OUTPUT_SAMPLE_RATE)
+    scaled = np.asarray(arr * 32767.0, dtype=np.float32)
+    return float32_to_pcm16(scaled)
+
+
+async def _terminate_subprocess_safely(proc: asyncio.subprocess.Process) -> None:
+    """Terminate an active subprocess deterministically without leaking handles."""
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(TimeoutError, ProcessLookupError):
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
+def _discover_sherpa_stt_artifacts(model_dir: Path | None) -> dict[str, str | Path] | None:
+    """Locate Sherpa-ONNX Whisper or Transducer artifacts inside a local directory."""
+    if model_dir is None or not model_dir.is_dir():
+        return None
+    tokens = next(iter(sorted(model_dir.glob("*tokens*.txt"))), None)
+    if tokens is None:
+        return None
+    encoder = next(iter(sorted(model_dir.glob("*encoder*.onnx"))), None)
+    decoder = next(iter(sorted(model_dir.glob("*decoder*.onnx"))), None)
+    if encoder is None or decoder is None:
+        return None
+    joiner = next(iter(sorted(model_dir.glob("*joiner*.onnx"))), None)
+    if joiner is not None:
+        return {
+            "kind": "transducer",
+            "encoder": encoder,
+            "decoder": decoder,
+            "joiner": joiner,
+            "tokens": tokens,
+        }
+    return {
+        "kind": "whisper",
+        "encoder": encoder,
+        "decoder": decoder,
+        "tokens": tokens,
+    }
+
+
+def _discover_sherpa_tts_artifacts(model_dir: Path | None) -> dict[str, Any] | None:
+    """Locate Sherpa-ONNX Kokoro or VITS/Piper TTS artifacts inside a local directory."""
+    if model_dir is None or not model_dir.is_dir():
+        return None
+    tokens = next(iter(sorted(model_dir.glob("*tokens*.txt"))), None)
+    onnx_files = sorted(model_dir.glob("*.onnx"))
+    if tokens is None or not onnx_files:
+        return None
+    model_file = onnx_files[0]
+    voices = next(iter(sorted(model_dir.glob("*voices*.bin"))), None)
+    lexicon = next(iter(sorted(model_dir.glob("*lexicon*.txt"))), None)
+    espeak_dir = model_dir / "espeak-ng-data"
+    data_dir = str(espeak_dir) if espeak_dir.is_dir() else ""
+    if voices is not None:
+        return {
+            "kind": "kokoro",
+            "model": model_file,
+            "voices": voices,
+            "tokens": tokens,
+            "lexicon": str(lexicon) if lexicon is not None else "",
+            "data_dir": data_dir,
+        }
+    return {
+        "kind": "vits",
+        "model": model_file,
+        "tokens": tokens,
+        "lexicon": str(lexicon) if lexicon is not None else "",
+        "data_dir": data_dir,
+    }
+
+
+class SherpaOnnxSttBackend:
+    """Low-latency local ONNX STT backend powered by sherpa-onnx (Transducer or Whisper)."""
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path | None = None,
+        provider: str = "auto",
+        num_threads: int = 2,
+        language: str = "en",
+        transcribe_fn: Callable[[bytes], str | Awaitable[str]] | None = None,
+        recognizer_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._model_dir = model_dir
+        self._provider = provider
+        self._num_threads = max(1, int(num_threads))
+        self._language = language
+        self._transcribe_fn = transcribe_fn
+        self._recognizer_factory = recognizer_factory
+        self._recognizer: Any | None = None
+        self._active_provider: str | None = None
+        self._load_lock = threading.Lock()
+        self._package_available = _has_importable_module("sherpa_onnx")
+
+    @property
+    def available(self) -> bool:
+        """Return True if injected, or if sherpa_onnx and valid model artifacts exist."""
+        if self._transcribe_fn is not None or self._recognizer_factory is not None:
+            return True
+        if not self._package_available:
+            return False
+        return _discover_sherpa_stt_artifacts(self._model_dir) is not None
+
+    def close(self) -> None:
+        """Unload Sherpa recognizer and release accelerator memory cleanly."""
+        with self._load_lock:
+            self._recognizer = None
+            self._active_provider = None
+        _release_accelerator_memory()
+
+    def _create_recognizer(self, provider: str) -> Any:
+        if self._recognizer_factory is not None:
+            return self._recognizer_factory(provider)
+        artifacts = _discover_sherpa_stt_artifacts(self._model_dir)
+        if artifacts is None:
+            raise FileNotFoundError(
+                f"No Sherpa-ONNX STT artifacts found in {self._model_dir}"
+            )
+        sherpa_mod: Any = importlib.import_module("sherpa_onnx")
+        rec_cls = sherpa_mod.OfflineRecognizer
+        if artifacts["kind"] == "transducer":
+            return rec_cls.from_transducer(
+                encoder=str(artifacts["encoder"]),
+                decoder=str(artifacts["decoder"]),
+                joiner=str(artifacts["joiner"]),
+                tokens=str(artifacts["tokens"]),
+                num_threads=self._num_threads,
+                sample_rate=INPUT_SAMPLE_RATE,
+                provider=provider,
+            )
+        return rec_cls.from_whisper(
+            encoder=str(artifacts["encoder"]),
+            decoder=str(artifacts["decoder"]),
+            tokens=str(artifacts["tokens"]),
+            language=self._language,
+            task="transcribe",
+            num_threads=self._num_threads,
+            provider=provider,
+        )
+
+    def _transcribe_with_sherpa(self, pcm_16khz: bytes) -> str:
+        audio_f32 = pcm16_to_float32(pcm_16khz) / 32768.0
+        target_provider = _select_onnx_provider(self._provider)
+        with self._load_lock:
+            if self._recognizer is None:
+                try:
+                    self._recognizer = self._create_recognizer(target_provider)
+                    self._active_provider = target_provider
+                except Exception as exc:
+                    if target_provider != "cpu":
+                        _LOGGER.warning(
+                            "sherpa_stt.provider_fallback_to_cpu",
+                            failed_provider=target_provider,
+                            error=str(exc),
+                        )
+                        _release_accelerator_memory()
+                        self._recognizer = self._create_recognizer("cpu")
+                        self._active_provider = "cpu"
+                    else:
+                        raise
+            recognizer = self._recognizer
+
+        def _decode(rec: Any) -> str:
+            stream = rec.create_stream()
+            stream.accept_waveform(INPUT_SAMPLE_RATE, audio_f32)
+            rec.decode_stream(stream)
+            return str(getattr(stream.result, "text", "")).strip()
+
+        try:
+            return _decode(recognizer)
+        except Exception as exc:
+            if self._active_provider != "cpu":
+                _LOGGER.warning(
+                    "sherpa_stt.runtime_fallback_to_cpu",
+                    failed_provider=self._active_provider,
+                    error=str(exc),
+                )
+                with self._load_lock:
+                    self._recognizer = None
+                    _release_accelerator_memory()
+                    self._recognizer = self._create_recognizer("cpu")
+                    self._active_provider = "cpu"
+                    recognizer = self._recognizer
+                return _decode(recognizer)
+            raise
+
+    async def transcribe(self, pcm_16khz: bytes) -> str:
+        """Transcribe 16 kHz PCM audio locally using sherpa-onnx."""
+        if not pcm_16khz:
+            return ""
+        if self._transcribe_fn is not None:
+            out = self._transcribe_fn(pcm_16khz)
+            if inspect.isawaitable(out):
+                return await out
+            return out
+        if not self.available:
+            raise RuntimeError("Sherpa-ONNX STT artifacts or runtime are unavailable")
+        return await asyncio.to_thread(self._transcribe_with_sherpa, pcm_16khz)
+
+
 class FasterWhisperSttBackend:
-    """Local INT8 faster-whisper STT backend with injectable CI test double support."""
+    """Local INT8 faster-whisper STT backend with CUDA->CPU fallback and clean teardown."""
 
     def __init__(
         self,
         *,
         model_size: str = "small",
         transcribe_fn: Callable[[bytes], str | Awaitable[str]] | None = None,
+        provider: str = "auto",
     ) -> None:
         self._model_size = model_size
         self._transcribe_fn = transcribe_fn
+        self._provider = provider.strip().lower()
         self._model: Any | None = None
+        self._active_device: str = "cpu"
         self._load_lock = threading.Lock()
-        self._package_available = importlib.util.find_spec("faster_whisper") is not None
+        self._package_available = _has_importable_module("faster_whisper")
 
     @property
     def available(self) -> bool:
         """Return True if an injected transcriber or faster-whisper package is present."""
         return self._transcribe_fn is not None or self._package_available
 
+    def close(self) -> None:
+        """Unload Whisper model weights and release CUDA/CPU buffers cleanly."""
+        with self._load_lock:
+            self._model = None
+        _release_accelerator_memory()
+
+    def _load_whisper_model(self, *, force_cpu: bool = False) -> Any:
+        fw_module = importlib.import_module("faster_whisper")
+        whisper_cls = fw_module.WhisperModel
+        if not force_cpu and self._provider == "cuda":
+            try:
+                self._active_device = "cuda"
+                return whisper_cls(self._model_size, device="cuda", compute_type="float16")
+            except Exception as exc:
+                _LOGGER.warning(
+                    "faster_whisper.cuda_init_fallback_to_cpu",
+                    model_size=self._model_size,
+                    error=str(exc),
+                )
+                _release_accelerator_memory()
+        self._active_device = "cpu"
+        return whisper_cls(self._model_size, device="cpu", compute_type="int8")
+
     def _transcribe_with_faster_whisper(self, pcm_16khz: bytes) -> str:
         if not pcm_16khz:
             return ""
+        audio_f32 = pcm16_to_float32(pcm_16khz) / 32768.0
         with self._load_lock:
             if self._model is None:
-                fw_module = importlib.import_module("faster_whisper")
-                whisper_cls = fw_module.WhisperModel
-                self._model = whisper_cls(self._model_size, device="cpu", compute_type="int8")
-        audio_f32 = pcm16_to_float32(pcm_16khz) / 32768.0
-        segments, _info = self._model.transcribe(audio_f32, beam_size=1, vad_filter=False)
-        return " ".join(str(seg.text).strip() for seg in segments).strip()
+                self._model = self._load_whisper_model(force_cpu=False)
+            model = self._model
+        try:
+            segments, _info = model.transcribe(audio_f32, beam_size=1, vad_filter=False)
+            return " ".join(str(seg.text).strip() for seg in segments).strip()
+        except Exception as exc:
+            if self._active_device != "cpu":
+                _LOGGER.warning(
+                    "faster_whisper.runtime_fallback_to_cpu",
+                    error=str(exc),
+                )
+                with self._load_lock:
+                    self._model = None
+                    _release_accelerator_memory()
+                    self._model = self._load_whisper_model(force_cpu=True)
+                    model = self._model
+                segments, _info = model.transcribe(audio_f32, beam_size=1, vad_filter=False)
+                return " ".join(str(seg.text).strip() for seg in segments).strip()
+            raise
 
     async def transcribe(self, pcm_16khz: bytes) -> str:
         """Transcribe 16 kHz PCM audio locally without any network access."""
@@ -562,6 +856,49 @@ class FasterWhisperSttBackend:
                 "faster_whisper is not installed and no transcribe_fn fallback was provided"
             )
         return await asyncio.to_thread(self._transcribe_with_faster_whisper, pcm_16khz)
+
+
+class UnifiedOfflineSttBackend:
+    """Cascading offline STT prioritizing low-latency sherpa-onnx before faster-whisper."""
+
+    def __init__(
+        self,
+        *,
+        sherpa_backend: SherpaOnnxSttBackend | None = None,
+        whisper_backend: FasterWhisperSttBackend | None = None,
+    ) -> None:
+        self._sherpa_backend = sherpa_backend
+        self._whisper_backend = whisper_backend or FasterWhisperSttBackend()
+
+    @property
+    def available(self) -> bool:
+        """Return True when either Sherpa-ONNX or faster-whisper backend is ready."""
+        return bool(
+            (self._sherpa_backend is not None and self._sherpa_backend.available)
+            or self._whisper_backend.available
+        )
+
+    def close(self) -> None:
+        """Close underlying STT engines and release memory."""
+        if self._sherpa_backend is not None:
+            self._sherpa_backend.close()
+        self._whisper_backend.close()
+
+    async def transcribe(self, pcm_16khz: bytes) -> str:
+        """Transcribe speech via Sherpa-ONNX first when available, falling back to Whisper."""
+        if not pcm_16khz:
+            return ""
+        if self._sherpa_backend is not None and self._sherpa_backend.available:
+            try:
+                transcript = await self._sherpa_backend.transcribe(pcm_16khz)
+                if transcript.strip():
+                    return transcript.strip()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "offline_stt.sherpa_failed_fallback_to_whisper",
+                    error=str(exc),
+                )
+        return await self._whisper_backend.transcribe(pcm_16khz)
 
 
 def _validate_loopback_ollama_url(base_url: str) -> str:
@@ -853,11 +1190,8 @@ class PiperTtsBackend:
                     proc.communicate(text.encode("utf-8")),
                     timeout=15.0,
                 )
-            except BaseException:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-                raise
+            finally:
+                await _terminate_subprocess_safely(proc)
             even_stdout = stdout_bytes[: len(stdout_bytes) & ~1] if stdout_bytes else b""
             if proc.returncode == 0 and even_stdout:
                 if self._source_sample_rate != OUTPUT_SAMPLE_RATE:
@@ -883,6 +1217,280 @@ class PiperTtsBackend:
         frame_count = max(1, min(10, len(text.split())))
         return silence_frame(OUTPUT_FRAME_BYTES) * frame_count
 
+    def close(self) -> None:
+        """Release Piper TTS metadata references cleanly."""
+        _release_accelerator_memory()
+
+
+class KokoroOnnxTtsBackend:
+    """Low-latency local Kokoro-ONNX 24 kHz TTS backend (<0.5 GB footprint, offline)."""
+
+    def __init__(
+        self,
+        *,
+        model_path: Path | None = None,
+        voices_path: Path | None = None,
+        voice: str = "af_heart",
+        speed: float = 1.0,
+        lang: str = "en-us",
+        synthesize_fn: Callable[[str], bytes | Awaitable[bytes]] | None = None,
+        kokoro_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._model_path = model_path
+        self._voices_path = voices_path
+        self._voice = voice
+        self._speed = max(0.5, min(2.0, float(speed)))
+        self._lang = lang
+        self._synthesize_fn = synthesize_fn
+        self._kokoro_factory = kokoro_factory
+        self._kokoro: Any | None = None
+        self._load_lock = threading.Lock()
+        self._package_available = _has_importable_module("kokoro_onnx")
+
+    @property
+    def available(self) -> bool:
+        """Return True if injected, or if kokoro_onnx and local weights+voices files exist."""
+        if self._synthesize_fn is not None or self._kokoro_factory is not None:
+            return True
+        return bool(
+            self._package_available
+            and self._model_path is not None
+            and self._model_path.is_file()
+            and self._voices_path is not None
+            and self._voices_path.is_file()
+        )
+
+    def close(self) -> None:
+        """Unload Kokoro ONNX session cleanly."""
+        with self._load_lock:
+            self._kokoro = None
+        _release_accelerator_memory()
+
+    def _synthesize_with_kokoro(self, text: str) -> bytes:
+        with self._load_lock:
+            if self._kokoro is None:
+                if self._kokoro_factory is not None:
+                    self._kokoro = self._kokoro_factory()
+                else:
+                    if self._model_path is None or self._voices_path is None:
+                        raise FileNotFoundError("Kokoro ONNX model_path and voices_path required")
+                    kokoro_mod: Any = importlib.import_module("kokoro_onnx")
+                    self._kokoro = kokoro_mod.Kokoro(
+                        str(self._model_path),
+                        str(self._voices_path),
+                    )
+            engine = self._kokoro
+        samples, sample_rate = engine.create(
+            text,
+            voice=self._voice,
+            speed=self._speed,
+            lang=self._lang,
+        )
+        return _pcm16_output_from_normalized_float32(samples, int(sample_rate))
+
+    async def synthesize(self, text: str) -> bytes:
+        """Synthesize 24 kHz 16-bit mono PCM locally using Kokoro-ONNX."""
+        clean_text = text.strip()
+        if not clean_text:
+            return silence_frame(OUTPUT_FRAME_BYTES)
+        if self._synthesize_fn is not None:
+            out = self._synthesize_fn(clean_text)
+            if inspect.isawaitable(out):
+                return await out
+            return out
+        if not self.available:
+            raise RuntimeError("Kokoro-ONNX model assets or runtime are unavailable")
+        return await asyncio.to_thread(self._synthesize_with_kokoro, clean_text)
+
+
+class SherpaOnnxTtsBackend:
+    """Low-latency local Sherpa-ONNX TTS backend supporting VITS and Kokoro-in-Sherpa."""
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path | None = None,
+        provider: str = "auto",
+        num_threads: int = 2,
+        sid: int = 0,
+        speed: float = 1.0,
+        synthesize_fn: Callable[[str], bytes | Awaitable[bytes]] | None = None,
+        tts_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._model_dir = model_dir
+        self._provider = provider
+        self._num_threads = max(1, int(num_threads))
+        self._sid = max(0, int(sid))
+        self._speed = max(0.5, min(2.0, float(speed)))
+        self._synthesize_fn = synthesize_fn
+        self._tts_factory = tts_factory
+        self._tts: Any | None = None
+        self._active_provider: str | None = None
+        self._load_lock = threading.Lock()
+        self._package_available = _has_importable_module("sherpa_onnx")
+
+    @property
+    def available(self) -> bool:
+        """Return True if injected, or if sherpa_onnx and valid TTS model dir exist."""
+        if self._synthesize_fn is not None or self._tts_factory is not None:
+            return True
+        if not self._package_available:
+            return False
+        return _discover_sherpa_tts_artifacts(self._model_dir) is not None
+
+    def close(self) -> None:
+        """Unload Sherpa-ONNX TTS engine cleanly."""
+        with self._load_lock:
+            self._tts = None
+            self._active_provider = None
+        _release_accelerator_memory()
+
+    def _create_tts_engine(self, provider: str) -> Any:
+        if self._tts_factory is not None:
+            return self._tts_factory(provider)
+        artifacts = _discover_sherpa_tts_artifacts(self._model_dir)
+        if artifacts is None:
+            raise FileNotFoundError(
+                f"No Sherpa-ONNX TTS artifacts found in {self._model_dir}"
+            )
+        sherpa_mod: Any = importlib.import_module("sherpa_onnx")
+        if artifacts["kind"] == "kokoro":
+            model_cfg = sherpa_mod.OfflineTtsModelConfig(
+                kokoro=sherpa_mod.OfflineTtsKokoroModelConfig(
+                    model=str(artifacts["model"]),
+                    voices=str(artifacts["voices"]),
+                    tokens=str(artifacts["tokens"]),
+                    lexicon=str(artifacts["lexicon"]),
+                    data_dir=str(artifacts["data_dir"]),
+                ),
+                num_threads=self._num_threads,
+                provider=provider,
+            )
+        else:
+            model_cfg = sherpa_mod.OfflineTtsModelConfig(
+                vits=sherpa_mod.OfflineTtsVitsModelConfig(
+                    model=str(artifacts["model"]),
+                    tokens=str(artifacts["tokens"]),
+                    lexicon=str(artifacts["lexicon"]),
+                    data_dir=str(artifacts["data_dir"]),
+                ),
+                num_threads=self._num_threads,
+                provider=provider,
+            )
+        tts_cfg = sherpa_mod.OfflineTtsConfig(model=model_cfg, max_num_sentences=1)
+        if not tts_cfg.validate():
+            raise ValueError(f"Invalid Sherpa-ONNX TTS config for {self._model_dir}")
+        return sherpa_mod.OfflineTts(tts_cfg)
+
+    def _synthesize_with_sherpa(self, text: str) -> bytes:
+        target_provider = _select_onnx_provider(self._provider)
+        with self._load_lock:
+            if self._tts is None:
+                try:
+                    self._tts = self._create_tts_engine(target_provider)
+                    self._active_provider = target_provider
+                except Exception as exc:
+                    if target_provider != "cpu":
+                        _LOGGER.warning(
+                            "sherpa_tts.provider_fallback_to_cpu",
+                            failed_provider=target_provider,
+                            error=str(exc),
+                        )
+                        _release_accelerator_memory()
+                        self._tts = self._create_tts_engine("cpu")
+                        self._active_provider = "cpu"
+                    else:
+                        raise
+            engine = self._tts
+        try:
+            generated = engine.generate(text, sid=self._sid, speed=self._speed)
+        except Exception as exc:
+            if self._active_provider != "cpu":
+                _LOGGER.warning(
+                    "sherpa_tts.runtime_fallback_to_cpu",
+                    failed_provider=self._active_provider,
+                    error=str(exc),
+                )
+                with self._load_lock:
+                    self._tts = None
+                    _release_accelerator_memory()
+                    self._tts = self._create_tts_engine("cpu")
+                    self._active_provider = "cpu"
+                    engine = self._tts
+                generated = engine.generate(text, sid=self._sid, speed=self._speed)
+            else:
+                raise
+        return _pcm16_output_from_normalized_float32(
+            generated.samples,
+            int(getattr(generated, "sample_rate", OUTPUT_SAMPLE_RATE)),
+        )
+
+    async def synthesize(self, text: str) -> bytes:
+        """Synthesize 24 kHz 16-bit mono PCM locally using Sherpa-ONNX TTS."""
+        clean_text = text.strip()
+        if not clean_text:
+            return silence_frame(OUTPUT_FRAME_BYTES)
+        if self._synthesize_fn is not None:
+            out = self._synthesize_fn(clean_text)
+            if inspect.isawaitable(out):
+                return await out
+            return out
+        if not self.available:
+            raise RuntimeError("Sherpa-ONNX TTS artifacts or runtime are unavailable")
+        return await asyncio.to_thread(self._synthesize_with_sherpa, clean_text)
+
+
+class UnifiedOfflineTtsBackend:
+    """Cascading 24 kHz local TTS: Kokoro-ONNX -> Sherpa-ONNX -> Piper/Windows SAPI."""
+
+    def __init__(
+        self,
+        *,
+        kokoro_backend: KokoroOnnxTtsBackend | None = None,
+        sherpa_backend: SherpaOnnxTtsBackend | None = None,
+        piper_backend: PiperTtsBackend | None = None,
+    ) -> None:
+        self._kokoro_backend = kokoro_backend
+        self._sherpa_backend = sherpa_backend
+        self._piper_backend = piper_backend or PiperTtsBackend()
+
+    @property
+    def available(self) -> bool:
+        """Return True if any configured local TTS engine is ready."""
+        return bool(
+            (self._kokoro_backend is not None and self._kokoro_backend.available)
+            or (self._sherpa_backend is not None and self._sherpa_backend.available)
+            or self._piper_backend.available
+        )
+
+    def close(self) -> None:
+        """Release all local TTS backend resources cleanly."""
+        if self._kokoro_backend is not None:
+            self._kokoro_backend.close()
+        if self._sherpa_backend is not None:
+            self._sherpa_backend.close()
+        self._piper_backend.close()
+
+    async def synthesize(self, text: str) -> bytes:
+        """Synthesize 24 kHz PCM using the lowest-latency available local TTS backend."""
+        for label, backend in (
+            ("kokoro_onnx", self._kokoro_backend),
+            ("sherpa_onnx", self._sherpa_backend),
+        ):
+            if backend is not None and backend.available:
+                try:
+                    pcm = await backend.synthesize(text)
+                    if pcm:
+                        return pcm
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "offline_tts.onnx_backend_failed_fallback",
+                        backend=label,
+                        error=str(exc),
+                    )
+                    backend.close()
+        return await self._piper_backend.synthesize(text)
+
 
 class OfflineCircuitBreaker:
     """Trips to local Whisper/Ollama/Piper stack on offline/RTT>1500ms/retry-exhaustion."""
@@ -899,15 +1507,31 @@ class OfflineCircuitBreaker:
         recovery_rtt_threshold_ms: float = 900.0,
     ) -> None:
         self._settings = settings
-        self._stt_backend: SttBackend = stt_backend or FasterWhisperSttBackend(
-            model_size=settings.whisper_model_size
+        self._stt_backend: SttBackend = stt_backend or UnifiedOfflineSttBackend(
+            sherpa_backend=SherpaOnnxSttBackend(
+                model_dir=settings.sherpa_stt_dir,
+                provider=settings.offline_stt_provider,
+            ),
+            whisper_backend=FasterWhisperSttBackend(
+                model_size=settings.whisper_model_size,
+                provider=settings.offline_stt_provider,
+            ),
         )
         self._llm_backend: LocalLlmBackend = llm_backend or OllamaLlmBackend(
             base_url=settings.ollama_base_url,
             model=settings.ollama_model,
         )
-        self._tts_backend: TtsBackend = tts_backend or PiperTtsBackend(
-            model_path=settings.piper_model_path
+        self._tts_backend: TtsBackend = tts_backend or UnifiedOfflineTtsBackend(
+            kokoro_backend=KokoroOnnxTtsBackend(
+                model_path=settings.kokoro_model_path,
+                voices_path=settings.kokoro_voices_path,
+                voice=settings.kokoro_voice,
+            ),
+            sherpa_backend=SherpaOnnxTtsBackend(
+                model_dir=settings.sherpa_tts_dir,
+                provider=settings.offline_tts_provider,
+            ),
+            piper_backend=PiperTtsBackend(model_path=settings.piper_model_path),
         )
         self._clock = clock
         self._recovery_cooldown_s = max(1.0, recovery_cooldown_s)
@@ -1014,8 +1638,17 @@ class OfflineCircuitBreaker:
         if isinstance(self._llm_backend, OllamaLlmBackend):
             self._llm_backend.update_model(model_name)
 
+    def close(self) -> None:
+        """Release cached STT/TTS models and accelerator memory deterministically."""
+        for backend in (self._stt_backend, self._tts_backend):
+            closer = getattr(backend, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
+        _release_accelerator_memory()
+
     async def synthesize_offline_speech(self, text: str) -> bytes:
-        """Synthesize 24 kHz PCM notice locally via configured Piper/SAPI TTS backend."""
+        """Synthesize 24 kHz PCM notice locally via Kokoro/Sherpa/Piper/SAPI stack."""
         return await self._tts_backend.synthesize(sanitize_speech_first_reply(text) or "Done.")
 
     async def execute_offline_turn(

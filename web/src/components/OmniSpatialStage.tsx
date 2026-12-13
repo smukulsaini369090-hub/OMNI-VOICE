@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { VOICE_MODES, type VoiceModeId, type VoiceModeSpec } from "@/data/omniData";
 
@@ -55,18 +55,14 @@ interface OmniSpatialStageProps {
   onModeChange: (mode: VoiceModeId) => void;
 }
 
-export default function OmniSpatialStage({
-  activeMode,
-  onModeChange,
-}: OmniSpatialStageProps) {
+export default function OmniSpatialStage({ activeMode, onModeChange }: OmniSpatialStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const modeRef = useRef<VoiceModeSpec>(
-    VOICE_MODES.find((m) => m.id === activeMode) ?? VOICE_MODES[0]
+    VOICE_MODES.find((m) => m.id === activeMode) ?? VOICE_MODES[0],
   );
   const [webglUnavailable, setWebglUnavailable] = useState(false);
 
-  const currentSpec =
-    VOICE_MODES.find((m) => m.id === activeMode) ?? VOICE_MODES[0];
+  const currentSpec = VOICE_MODES.find((m) => m.id === activeMode) ?? VOICE_MODES[0];
 
   useEffect(() => {
     modeRef.current = currentSpec;
@@ -103,7 +99,7 @@ export default function OmniSpatialStage({
       40,
       Math.max(1, host.clientWidth) / Math.max(1, host.clientHeight),
       0.1,
-      50
+      50,
     );
     camera.position.set(0, 0.2, 6.1);
 
@@ -282,10 +278,7 @@ export default function OmniSpatialStage({
         const spec = modeRef.current;
         curEnergy += (spec.energy - curEnergy) * Math.min(1, dt * 6.0);
         targetColor.set(spec.accentHex);
-        (coreMat.uniforms.uAccent.value as THREE.Color).lerp(
-          targetColor,
-          Math.min(1, dt * 5.0)
-        );
+        (coreMat.uniforms.uAccent.value as THREE.Color).lerp(targetColor, Math.min(1, dt * 5.0));
         ringMat2.color.lerp(targetColor, Math.min(1, dt * 5.0));
 
         if (!prefersReduced) {
@@ -303,7 +296,7 @@ export default function OmniSpatialStage({
             sn.mesh.position.set(
               Math.cos(ang) * sn.radius,
               Math.sin(ang * 0.9) * 0.72 + sn.tilt,
-              Math.sin(ang) * sn.radius
+              Math.sin(ang) * sn.radius,
             );
           }
 
@@ -353,10 +346,9 @@ export default function OmniSpatialStage({
 
   return (
     <div className="relative flex flex-col items-center w-full">
-      <div
+      <section
         ref={containerRef}
         className="relative w-full h-[340px] sm:h-[430px] lg:h-[500px] rounded-3xl overflow-hidden apple-glass"
-        role="region"
         aria-label={`Interactive 3D OMNI-VOICE acoustic orb currently in ${currentSpec.label} state`}
       >
         {/* Ambient radial core halo */}
@@ -404,7 +396,7 @@ export default function OmniSpatialStage({
             {currentSpec.description}
           </p>
         </div>
-      </div>
+      </section>
 
       {/* Apple Dynamic Island State Selector Dock */}
       <div
