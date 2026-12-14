@@ -56,7 +56,32 @@ flowchart LR
     Workers["Focus Guard + Notification Triage + RSS/Weather"] --> Hub
 ```
 
-Deep architectural details, state diagrams, and per-OS permission matrices live in [ARCHITECTURE.md](ARCHITECTURE.md) and [SCHEMAS.json](SCHEMAS.json).
+Deep architectural details, state diagrams, and per-OS permission matrices live in [ARCHITECTURE.md](ARCHITECTURE.md), [SCHEMAS.json](SCHEMAS.json), and [`llms.txt`](llms.txt).
+
+### Directory Tree & Module Map
+
+```text
+OMNI-VOICE/
+├── core-hub/core_hub/            # FastAPI server factory (app.py), OmniOrchestrator, Gemini Live client, MCP router, OfflineCircuitBreaker, encrypted vault & /hud
+├── audio-pipeline/audio_pipeline/# 16kHz acoustic frontend, Silero VAD, openWakeWord ONNX, 7-state BargeInFsm, SPSC RingBufferPCM & USB/BT topology monitor
+├── security-policy/security_policy/ # Deterministic 3-tier PolicyEngine, fail-closed PrivacyFilter, PathGuard, Sanitizer, 128-bit NonceManager & SHA-256 AuditLog
+├── shared-contracts/shared_contracts/ # Canonical Pydantic v2 contracts for all 21 universal OS tools, parity checks & security enums
+├── workers/workers/              # Background daemons: FocusGuard (meeting detection), NotificationTriage & RSS/Weather NewsBriefing
+├── mcp-adapters/
+│   ├── windows/omni_mcp_windows/ # Win32 stdio MCP spoke (UIA, WinRT OCR OmniWinOcr.cs, PyWinRT radios, PyCaw, UTF-16 dictation)
+│   ├── macos/omni_mcp_macos/     # macOS stdio MCP spoke (AXUIElement Accessibility, Quartz & AppleScript bridges)
+│   ├── linux/omni_mcp_linux/     # Linux stdio MCP spoke (AT-SPI2/D-Bus, ydotool/xdotool, grim/scrot, systemd unit)
+│   └── android/                  # Kotlin Android 14+ (API 35) spoke: Streamable HTTP /mcp, LiteRT wake-word, Quick Tile, Widget & CameraX vision
+├── scripts/                      # Setup & ops utilities: setup_models.py, tray_app.py, floating_hud.py, benchmark_latency.py, C# launcher builder
+├── installer/                    # Inno Setup Windows per-user installer script (omni-voice-setup.iss)
+├── web/                          # Next.js 16 + React 19 + Three.js interactive download portal with Zod parity & CSP (omni-voice-seven.vercel.app)
+├── tests/                        # Unit, integration, parity, latency & Playwright browser console tests
+├── ARCHITECTURE.md               # Subsystem architecture blueprint & latency SLAs
+├── SECURITY_MATRIX.md            # Complete 3-tier permission & quarantine matrix
+├── SCHEMAS.json                  # Exported JSON Schema wire contract for MCP 2025-03-26 tools
+├── .env.example                  # Documented environment variable template (never commit .env)
+└── llms.txt                      # llmstxt.org AI-crawler specification and key-file symbol index
+```
 
 ---
 
@@ -172,48 +197,32 @@ No Git clone or manual SDK toolchain setup required for everyday Windows users:
 
 ---
 
-## 5-Minute Fresh-Clone Developer Quickstart
+## 5-Minute Fresh-Clone Developer Quickstart (Windows / macOS / Linux / Android)
 
 ### Prerequisites
-- **Python `3.11+`** (target runtime `3.12`) and [`uv`](https://docs.astral.sh/uv/)
-- **Gemini API key** (from Google AI Studio) **or** local **Ollama** (`ollama pull qwen2.5:3b`) for `LOCAL_ONLY_MODE=true`
-- **Windows 11** (primary desktop host), **macOS 14+**, or **Linux** (Wayland/X11)
+- **Python `3.11+`** (target runtime **`3.12`**) and [`uv`](https://docs.astral.sh/uv/)
+- **Node.js `22+`** (only if developing the Next.js portal in `web/`)
+- **Android Build (optional, `mcp-adapters/android/`):** **JDK `17`** + **Android SDK `35`** (`minSdk 29` / Android 10+)
+- **Gemini API key** (from [Google AI Studio](https://aistudio.google.com/apikey)) **or** local **Ollama** (`ollama pull qwen2.5:3b`) for `LOCAL_ONLY_MODE=true`
+- **OS:** **Windows 11** (primary desktop host), **macOS 14+**, or **Linux** (Wayland/X11)
 
-### 1. Clone, Sync Dependencies & Bootstrap Models
+### Step-by-Step OS Setup
 
+#### Windows 10 / 11 (PowerShell)
 ```powershell
 git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
 cd OMNI-VOICE
 
-# Install runtime + dev dependencies (add --extra macos or --extra linux on those OSes)
+# 1. Install runtime + dev + offline-voice (Kokoro / Sherpa-ONNX) dependencies
 uv sync --all-groups --extra offline-voice
 
-# Download Silero VAD, openWakeWord, and Piper TTS ONNX models (HTTPS-allowlisted)
+# 2. Download Silero VAD, openWakeWord, and Piper TTS ONNX models (HTTPS-allowlisted)
 uv run python scripts/setup_models.py
-```
 
-Useful `scripts/setup_models.py` flags:
-- Verify local models without downloading: `uv run python scripts/setup_models.py --check`
-- Skip Piper TTS (`en_US-lessac-medium.onnx` + `.onnx.json`): `uv run python scripts/setup_models.py --skip-piper`
-- Custom destination / force refresh / timeout: `uv run python scripts/setup_models.py --models-dir <dir> [--force] [--timeout 120]`
-
-### 2. Configure `.env`
-
-```powershell
+# 3. Copy environment template and configure GEMINI_API_KEY (or LOCAL_ONLY_MODE=true)
 Copy-Item .env.example .env
-```
 
-```bash
-# macOS / Linux
-cp .env.example .env
-```
-
-Edit `.env` to set `GEMINI_API_KEYS` (or `GEMINI_API_KEY`), or set `LOCAL_ONLY_MODE=true` for 100% offline local operation with `OLLAMA_BASE_URL=http://127.0.0.1:11434`.
-
-### 3. Launch on Windows (System Tray or Native `OMNI-VOICE.exe`)
-
-```powershell
-# Launch Core Hub + System Tray + live voice loop + Operator Console
+# 4. Launch Core Hub + System Tray + Operator Console
 .\start_omni_voice.ps1 -Tray
 ```
 
@@ -224,7 +233,58 @@ Or compile the zero-terminal native Windows GUI launcher **`OMNI-VOICE.exe`** (u
 .\OMNI-VOICE.exe
 ```
 
-### 4. TLS Android Pairing Mode (LAN / Tailscale)
+Useful `scripts/setup_models.py` flags:
+- Verify local models without downloading: `uv run python scripts/setup_models.py --check`
+- Skip Piper TTS (`en_US-lessac-medium.onnx` + `.onnx.json`): `uv run python scripts/setup_models.py --skip-piper`
+- Custom destination / force refresh / timeout: `uv run python scripts/setup_models.py --models-dir <dir> [--force] [--timeout 120]`
+
+#### macOS 14+ (Bash / Zsh)
+Grant **Microphone**, **Accessibility**, and **Screen Recording** TCC permissions to your terminal/IDE before launching:
+```bash
+git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
+cd OMNI-VOICE
+
+uv sync --all-groups --extra macos --extra offline-voice
+uv run python scripts/setup_models.py
+cp .env.example .env
+
+export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/macos"
+uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
+```
+
+#### Linux — Wayland & X11 (Bash)
+Requires `libportaudio2` plus `ydotool`/`grim`/AT-SPI2 on Wayland or `xdotool`/`scrot` on X11:
+```bash
+git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
+cd OMNI-VOICE
+
+uv sync --all-groups --extra linux --extra offline-voice
+uv run python scripts/setup_models.py
+cp .env.example .env
+
+export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/linux"
+uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
+```
+
+#### Web Showcase Portal (`web/`) & Android Spoke (`mcp-adapters/android/`)
+```powershell
+# Optional: Run the Next.js 16 3D web portal locally (Node 22+)
+npm --prefix web ci
+npm --prefix web run dev
+
+# Optional: Build Android companion spoke APK (JDK 17 + Android SDK 35)
+cd mcp-adapters\android
+.\gradlew.bat assembleDebug
+```
+
+### Configuration & Usage
+
+- **Environment File (`.env`):** Copy `.env.example` -> `.env` (never commit `.env` or `certs/*.key`):
+  - `GEMINI_API_KEYS` / `GEMINI_API_KEY`: Single key or comma-separated failover pool for `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`.
+  - `LOCAL_ONLY_MODE=true`: Forces 100% local execution via loopback `OLLAMA_BASE_URL=http://127.0.0.1:11434`, `faster-whisper`, and `piper-tts` / Kokoro / Sherpa-ONNX.
+  - `OMNI_ENABLE_HINGLISH_TIER2_CONFIRM=true`: Allows Hinglish & Devanagari voice confirmation for Tier-2 challenges.
+  - `OMNI_DEFAULT_BROWSER=brave`: Sets default browser (`brave`, `chrome`, `msedge`, `firefox`) for `browser.control`.
+- **TLS Android Pairing Mode (LAN / Tailscale):**
 
 ```powershell
 # 1. Generate ECDSA P-256 CA, server cert (with your LAN/Tailscale IP SAN), and optional mTLS bundle
@@ -234,32 +294,16 @@ uv run --no-sync python scripts/generate_dev_certs.py --out-dir certs --san-ip <
 .\start_omni_voice.ps1 -BindHost 0.0.0.0 -EnableTls -Tray
 ```
 
-Open the Operator Console (`https://127.0.0.1:8765/`), click **Pair Android**, toggle the **5-minute pairing window**, and scan the QR code (or download `certs/ca.crt` via `/pairing/ca.crt`) from the Android spoke app (`mcp-adapters/android/`).
+Open the Operator Console (`https://127.0.0.1:8765/`), click **Pair Android**, toggle the **5-minute pairing window**, and scan the QR code (or download `certs/ca.crt` via `/pairing/ca.crt`) from the Android spoke app.
 
-### 5. Optional Windows Task Scheduler Autostart
+- **Optional Windows Task Scheduler Autostart:**
 
 ```powershell
-# Preview first, then register interactive non-elevated logon task + shortcuts
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 -WhatIf
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_task.ps1 -Tray -InstallStartMenu
 ```
 
-<details>
-<summary><strong>macOS &amp; Linux Setup + Verification Commands</strong></summary>
-
-```bash
-# macOS (grant Microphone, Accessibility & Screen Recording TCC permissions; optional launchd label: com.omnivoice.corehub)
-uv sync --extra macos
-export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/macos"
-uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
-
-# Linux (requires libportaudio2; ydotool/grim/AT-SPI2 on Wayland or xdotool/scrot on X11)
-uv sync --extra linux
-export PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/linux"
-uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
-```
-
-Run full verification gates anytime:
+- **Verification Gates:**
 
 ```powershell
 uv run ruff check .
@@ -268,7 +312,15 @@ uv run python scripts/check_zero_stubs.py --strict-dirs
 uv run pytest -v
 ```
 
-</details>
+---
+
+## Troubleshooting
+
+- **PowerShell refuses to run `.ps1` scripts (`running scripts is disabled`):** Invoke with explicit bypass: `powershell -NoProfile -ExecutionPolicy Bypass -File .\start_omni_voice.ps1 -Tray`.
+- **ONNX wake-word or VAD models missing at startup:** Run `uv run python scripts/setup_models.py --check` to inspect expected files under `models/`, or re-download cleanly with SHA-256 verification.
+- **No audio capture or Bluetooth headset stuck in low-bitrate HFP:** Verify input/output devices in the Operator Console or `.env` (`OMNI_INPUT_DEVICE`, `OMNI_OUTPUT_DEVICE`); `TopologyMonitor` automatically protects A2DP stereo output and re-initializes on `1.2 s` USB/BT debounce.
+- **Offline fallback fails (`connection refused`):** Ensure Ollama is running on loopback (`http://127.0.0.1:11434`) and `ollama pull qwen2.5:3b` (matching `OLLAMA_MODEL` in `.env`) has completed. Non-loopback Ollama hosts are blocked by security policy.
+- **Elevated / UAC Windows (`PRIVACY_REDACTED` or clicks ignored):** By design (`UIPI` isolation + fail-closed `PrivacyFilter`), a non-elevated Hub cannot automate Administrator prompts, password managers, or banking windows.
 
 ---
 

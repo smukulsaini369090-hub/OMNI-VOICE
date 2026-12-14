@@ -1,0 +1,47 @@
+# OMNI-VOICE (v2.8.1)
+
+> Sub-800ms cross-platform hands-free Voice OS controller powered by Gemini Live Speech-to-Speech, local `<100ms` ONNX barge-in, 21 universal MCP (`2025-03-26`) tools + 5 built-in Hub tools, and a deterministic 3-tier security sandbox. Spans Windows 11, macOS 14+, Linux (Wayland/X11), and Android 14+ with automatic `OfflineCircuitBreaker` failover to local `faster-whisper` + `Ollama` + `Piper` / Kokoro / Sherpa-ONNX.
+
+## Core Architecture & Logic
+- **Acoustic Frontend & Barge-In FSM:** Captures `16 kHz` `20 ms` (`640 B`) PCM frames through AEC/NS/AGC, `openWakeWord` ONNX, and `Silero VAD` ONNX; `BargeInFsm` (`VoiceState`) drives `24 kHz` SPSC `RingBufferPCM` output flushing in `< 50 ms` and speaker halts in `< 100 ms`.
+- **Core Hub & Failover:** FastAPI app (`core-hub`) orchestrates bidirectional WebSocket sessions (`LiveSessionClient` via `google-genai`) and routes to loopback `OfflineCircuitBreaker` (`faster-whisper` + `Ollama` + `piper-tts` / Kokoro / Sherpa-ONNX) when `LOCAL_ONLY_MODE=true` or heartbeat RTT exceeds threshold (`1500 ms`), probing cloud recovery every 20s.
+- **Security Sandbox & MCP Mesh:** Before any spoke runs, `PolicyEngine` (including unified `validate_launch_arg_safety`) + fail-closed `PrivacyFilter` + `PathGuard` + `Sanitizer` (`<untrusted_os_data>`) + SHA-256 hash-chained `HashChainedAuditLogger` enforce Tier 1 (auto), Tier 2 (128-bit CSPRNG 15s voice nonce), and Tier 3 (hard-blocked destructive primitives). Desktop spokes run over `stdio` JSON-RPC 2.0 (`StdioMcpSpokeClient`); paired Android 14+ spokes connect over TLS 1.3 Streamable HTTP (`/mcp`) and binary `/ws/audio`.
+
+## Key Files Index
+- [shared-contracts/shared_contracts/tool_schemas.py](shared-contracts/shared_contracts/tool_schemas.py): Canonical Pydantic v2 schemas for all 21 universal OS MCP tools (`canonicalize_app_alias`, action enums) exported to [SCHEMAS.json](SCHEMAS.json).
+- [security-policy/security_policy/engine.py](security-policy/security_policy/engine.py): Deterministic 3-tier `PolicyEngine`, URL/launch-arg/dictation/shortcut safety validators (`validate_youtube_url`, `check_dictation_target_safety`).
+- [security-policy/security_policy/privacy_filter.py](security-policy/security_policy/privacy_filter.py): Fail-closed `PrivacyFilter` and `CustomPrivacyRule` blocking password managers, Incognito browsers, banking windows, and UAC prompts.
+- [audio-pipeline/audio_pipeline/fsm.py](audio-pipeline/audio_pipeline/fsm.py): 7-state `BargeInFsm`, `VoiceState`, and `BargeInMetrics` tracking `<100ms` interrupt SLAs.
+- [core-hub/core_hub/orchestrator.py](core-hub/core_hub/orchestrator.py): `OmniOrchestrator`, `PendingTier2Challenge`, `HeadphoneSwitchRequest`, transcript merging, and phantom-noise guards.
+- [core-hub/core_hub/live_client.py](core-hub/core_hub/live_client.py): `LiveSessionClient` managing Gemini Live bidirectional audio/video WebSocket streams (`gemini-3.8-live` / `gemini-3.8-live-extended-thinking`).
+- [core-hub/core_hub/offline_fallback.py](core-hub/core_hub/offline_fallback.py): `OfflineCircuitBreaker` (`CircuitState`, `OfflineTurnResult`) routing to loopback Ollama + Whisper + Piper / Kokoro / Sherpa-ONNX.
+- [core-hub/core_hub/mcp_router.py](core-hub/core_hub/mcp_router.py): `McpSpokeTransport`, `LocalInProcessTransport`, `StdioMcpSpokeClient`, and bounded session store + quarantine.
+- [core-hub/core_hub/app.py](core-hub/core_hub/app.py): FastAPI application factory exposing `/ws/ui`, `/ws/audio`, `/mcp`, `/hud`, `/health`, strict SHA-256 CSP, per-boot UI capability tokens, and `/api/*` settings endpoints.
+- [mcp-adapters/windows/omni_mcp_windows/server.py](mcp-adapters/windows/omni_mcp_windows/server.py): Windows MCP spoke (`uia_control.py`, hardened `win_ocr.py`, `OmniWinOcr.cs`, `browser_control.py`, `control_center.py`).
+- [mcp-adapters/macos/omni_mcp_macos/server.py](mcp-adapters/macos/omni_mcp_macos/server.py): macOS MCP spoke (`ax_bridge.py`, `screen_capture.py`, `system_control.py`).
+- [mcp-adapters/linux/omni_mcp_linux/server.py](mcp-adapters/linux/omni_mcp_linux/server.py): Linux Wayland/X11 MCP spoke (`dbus_bridge.py`, `input_control.py`, `systemd/omni-voice-linux.service`).
+- [mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/MainActivity.kt](mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/MainActivity.kt): Android 14+ spoke entrypoint paired with `McpStreamableHttpClient.kt`, `HubAudioWebSocketClient.kt`, `TfliteOpenWakeWordBackend.kt`, `OmniAccessibilityService.kt`, and `AppUpdateManager.kt`.
+- [scripts/setup_models.py](scripts/setup_models.py): Allowlisted HTTPS + SHA-256 bootstrapper for Silero VAD, openWakeWord, and Piper TTS ONNX models.
+- [web/package.json](web/package.json): Next.js 16 + React 19 + Three.js interactive download portal (`omni-voice-seven.vercel.app`) with Zod contract parity (`web/tests/contractParity.test.ts`), Biome checks, and strict CSP (`web/next.config.ts`).
+
+## Exact Setup & Execution Commands
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
+cd OMNI-VOICE
+uv sync --all-groups --extra offline-voice
+uv run python scripts/setup_models.py
+Copy-Item .env.example .env
+.\start_omni_voice.ps1 -Tray
+```
+
+```bash
+# macOS / Linux (Bash / Zsh — pass `--extra macos` on macOS or `--extra linux` on Linux)
+git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
+cd OMNI-VOICE
+uv sync --all-groups --extra linux --extra offline-voice
+uv run python scripts/setup_models.py
+cp .env.example .env
+PYTHONPATH="shared-contracts:security-policy:audio-pipeline:core-hub:workers:mcp-adapters/linux" \
+  uv run --no-sync uvicorn core_hub.app:create_app --factory --host 127.0.0.1 --port 8765 --env-file .env
+```
