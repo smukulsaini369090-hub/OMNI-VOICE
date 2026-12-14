@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -261,8 +262,118 @@ def find_text_matches_in_ocr(
 
 def _ocr_cache_exe_path(source_bytes: bytes) -> Path:
     digest = hashlib.sha256(source_bytes).hexdigest()[:12]
-    base_dir = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "OMNI-VOICE" / "bin"
+    local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app_data:
+        base_root = Path(local_app_data)
+    else:
+        try:
+            base_root = Path.home() / ".cache"
+        except Exception:
+            base_root = Path(tempfile.gettempdir())
+    base_dir = base_root / "OMNI-VOICE" / "bin"
     return base_dir / f"omni_win_ocr_{digest}.exe"
+
+
+def _ocr_manifest_path(exe_path: Path) -> Path:
+    return exe_path.with_suffix(".exe.sha256")
+
+
+def _is_valid_cached_ocr_binary(exe_path: Path, source_sha256: str) -> bool:
+    manifest_path = _ocr_manifest_path(exe_path)
+    if (
+        exe_path.parent.is_symlink()
+        or exe_path.is_symlink()
+        or manifest_path.is_symlink()
+        or not exe_path.is_file()
+        or not manifest_path.is_file()
+    ):
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False
+        expected_src = str(manifest.get("sourceSha256") or "")
+        expected_exe = str(manifest.get("exeSha256") or "")
+        if len(expected_src) != 64 or len(expected_exe) != 64:
+            return False
+        if not hmac.compare_digest(expected_src, source_sha256):
+            return False
+        actual_exe = hashlib.sha256(exe_path.read_bytes()).hexdigest()
+        return hmac.compare_digest(expected_exe, actual_exe)
+    except Exception:
+        return False
+
+
+def _prepare_ocr_paths_and_check_cache(
+    source_path: Path,
+    fx_dir: Path,
+) -> tuple[Path | None, Path, Path, Path, str]:
+    source_bytes = source_path.read_bytes()
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    exe_path = _ocr_cache_exe_path(source_bytes)
+    if _is_valid_cached_ocr_binary(exe_path, source_sha256):
+        return exe_path, exe_path, _ocr_manifest_path(exe_path), exe_path, source_sha256
+
+    if exe_path.is_symlink():
+        exe_path.unlink(missing_ok=True)
+    manifest_path = _ocr_manifest_path(exe_path)
+    if manifest_path.is_symlink():
+        manifest_path.unlink(missing_ok=True)
+
+    csc = fx_dir / "csc.exe"
+    if not csc.is_file():
+        raise WindowsToolError(
+            ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
+            ".NET Framework csc.exe is unavailable to initialize Windows OCR",
+        )
+    if exe_path.parent.is_symlink():
+        raise WindowsToolError(
+            ToolErrorCode.POLICY_TIER_3_BLOCKED,
+            f"Refusing to compile OCR binary inside symlink directory: {exe_path.parent}",
+        )
+    exe_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=exe_path.parent,
+        prefix="omni_ocr_",
+        suffix=".exe.tmp",
+    )
+    os.close(tmp_fd)
+    return None, exe_path, manifest_path, Path(tmp_name), source_sha256
+
+
+def _finalize_ocr_compiled_binary(
+    *,
+    tmp_exe: Path,
+    exe_path: Path,
+    manifest_path: Path,
+    source_sha256: str,
+    returncode: int | None,
+    err_detail: str,
+) -> Path:
+    if returncode != 0 or not tmp_exe.is_file():
+        raise WindowsToolError(
+            ToolErrorCode.INTERNAL_ERROR,
+            f"Failed compiling Windows WinRT OCR helper: {err_detail[:240]}",
+        )
+    exe_sha256 = hashlib.sha256(tmp_exe.read_bytes()).hexdigest()
+    os.replace(tmp_exe, exe_path)
+    m_fd, m_name = tempfile.mkstemp(
+        dir=exe_path.parent,
+        prefix="omni_ocr_",
+        suffix=".sha256.tmp",
+    )
+    tmp_manifest = Path(m_name)
+    try:
+        manifest_payload = json.dumps(
+            {"sourceSha256": source_sha256, "exeSha256": exe_sha256},
+            separators=(",", ":"),
+        )
+        with os.fdopen(m_fd, "w", encoding="utf-8") as handle:
+            handle.write(manifest_payload)
+        os.replace(tmp_manifest, manifest_path)
+    finally:
+        tmp_manifest.unlink(missing_ok=True)
+    return exe_path
 
 
 async def ensure_omni_win_ocr_exe() -> Path:
@@ -272,25 +383,20 @@ async def ensure_omni_win_ocr_exe() -> Path:
             ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
             "Windows WinRT OCR requires a Windows 10/11 host",
         )
-    if not _CS_SOURCE_PATH.is_file():
+    if not await asyncio.to_thread(_CS_SOURCE_PATH.is_file):
         raise WindowsToolError(
             ToolErrorCode.INTERNAL_ERROR,
             f"WinRT OCR C# source missing at {_CS_SOURCE_PATH}",
         )
-    source_bytes = _CS_SOURCE_PATH.read_bytes()
-    exe_path = _ocr_cache_exe_path(source_bytes)
-    if exe_path.is_file():
-        return exe_path
+    cached, exe_path, manifest_path, tmp_exe, source_sha256 = await asyncio.to_thread(
+        _prepare_ocr_paths_and_check_cache,
+        _CS_SOURCE_PATH,
+        _FX_DIR,
+    )
+    if cached is not None:
+        return cached
 
     csc = _FX_DIR / "csc.exe"
-    if not csc.is_file():
-        raise WindowsToolError(
-            ToolErrorCode.UNSUPPORTED_ON_PLATFORM,
-            ".NET Framework csc.exe is unavailable to initialize Windows OCR",
-        )
-
-    exe_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_exe = exe_path.with_suffix(".exe.tmp")
     refs = [
         f"/r:{_FX_DIR / 'System.Runtime.dll'}",
         f"/r:{_FX_DIR / 'System.Runtime.WindowsRuntime.dll'}",
@@ -300,27 +406,32 @@ async def ensure_omni_win_ocr_exe() -> Path:
         f"/r:{_WINMD_DIR / 'Windows.Storage.winmd'}",
         f"/r:{_WINMD_DIR / 'Windows.Globalization.winmd'}",
     ]
-    proc = await asyncio.create_subprocess_exec(
-        str(csc),
-        "/nologo",
-        "/optimize+",
-        "/target:exe",
-        f"/out:{tmp_exe}",
-        *refs,
-        str(_CS_SOURCE_PATH),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-    if proc.returncode != 0 or not tmp_exe.is_file():
-        err_detail = (stderr_b or stdout_b).decode("utf-8", errors="replace").strip()
-        raise WindowsToolError(
-            ToolErrorCode.INTERNAL_ERROR,
-            f"Failed compiling Windows WinRT OCR helper: {err_detail[:240]}",
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(csc),
+            "/nologo",
+            "/optimize+",
+            "/target:exe",
+            f"/out:{tmp_exe}",
+            *refs,
+            str(_CS_SOURCE_PATH),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-    os.replace(tmp_exe, exe_path)
-    return exe_path
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        err_detail = (stderr_b or stdout_b).decode("utf-8", errors="replace").strip()
+        return await asyncio.to_thread(
+            _finalize_ocr_compiled_binary,
+            tmp_exe=tmp_exe,
+            exe_path=exe_path,
+            manifest_path=manifest_path,
+            source_sha256=source_sha256,
+            returncode=proc.returncode,
+            err_detail=err_detail,
+        )
+    finally:
+        await asyncio.to_thread(tmp_exe.unlink, True)
 
 
 async def run_winrt_ocr_on_image(image: Image.Image) -> OcrDocument:

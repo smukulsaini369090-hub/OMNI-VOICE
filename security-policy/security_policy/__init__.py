@@ -25,6 +25,7 @@ from security_policy.engine import (
     normalize_exec_stem,
     target_may_have_unsaved_state,
     validate_custom_tier1_app_name,
+    validate_launch_arg_safety,
     validate_youtube_url,
 )
 from security_policy.nonce_manager import NonceManager, canonical_action_digest
@@ -78,6 +79,7 @@ __all__ = [
     "target_may_have_unsaved_state",
     "validate_custom_privacy_rule",
     "validate_custom_tier1_app_name",
+    "validate_launch_arg_safety",
     "validate_youtube_url",
     "verify_chain",
 ]

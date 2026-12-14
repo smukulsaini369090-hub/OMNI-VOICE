@@ -7,6 +7,7 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -781,6 +782,20 @@ namespace OmniVoiceLauncher
             }
         }
 
+        private static string ComputeCertSha256Hex(X509Certificate cert)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(cert.GetRawCertData());
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash)
+                {
+                    sb.Append(b.ToString("x2"));
+                }
+                return sb.ToString();
+            }
+        }
+
         private bool ProbeHealth(out string activeModel, out int toolCount)
         {
             activeModel = string.Empty;
@@ -789,35 +804,48 @@ namespace OmniVoiceLauncher
             {
                 if (_opts.EnableTls && File.Exists(_caCertPath))
                 {
-                    string expectedThumbprint;
-                    using (X509Certificate2 pinnedCa = new X509Certificate2(_caCertPath))
-                    {
-                        expectedThumbprint = pinnedCa.GetCertHashString();
-                    }
+                    X509Certificate2 pinnedCa = new X509Certificate2(_caCertPath);
+                    string expectedCaSha256 = ComputeCertSha256Hex(pinnedCa);
                     ServicePointManager.ServerCertificateValidationCallback =
                         delegate(object s, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
                         {
                             if (errs == SslPolicyErrors.None) return true;
                             if (cert == null) return false;
-                            if (chain != null)
+                            if ((errs & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
                             {
-                                foreach (X509ChainElement el in chain.ChainElements)
+                                return false;
+                            }
+                            if ((errs & SslPolicyErrors.RemoteCertificateNotAvailable) != 0)
+                            {
+                                return false;
+                            }
+                            using (X509Certificate2 leafCert = new X509Certificate2(cert))
+                            using (X509Chain verifyChain = new X509Chain())
+                            {
+                                verifyChain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                                verifyChain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+                                verifyChain.ChainPolicy.ExtraStore.Add(pinnedCa);
+                                if (!verifyChain.Build(leafCert))
                                 {
-                                    if (string.Equals(
-                                        el.Certificate.GetCertHashString(),
-                                        expectedThumbprint,
-                                        StringComparison.OrdinalIgnoreCase
-                                    ))
+                                    return false;
+                                }
+                                foreach (X509ChainStatus status in verifyChain.ChainStatus)
+                                {
+                                    if (status.Status != X509ChainStatusFlags.NoError &&
+                                        status.Status != X509ChainStatusFlags.UntrustedRoot)
                                     {
-                                        return true;
+                                        return false;
                                     }
                                 }
+                                int count = verifyChain.ChainElements.Count;
+                                if (count <= 0) return false;
+                                X509Certificate2 rootCert = verifyChain.ChainElements[count - 1].Certificate;
+                                return string.Equals(
+                                    ComputeCertSha256Hex(rootCert),
+                                    expectedCaSha256,
+                                    StringComparison.OrdinalIgnoreCase
+                                );
                             }
-                            return string.Equals(
-                                cert.GetCertHashString(),
-                                expectedThumbprint,
-                                StringComparison.OrdinalIgnoreCase
-                            );
                         };
                 }
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(_healthUrl);

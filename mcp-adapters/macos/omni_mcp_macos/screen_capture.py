@@ -81,9 +81,8 @@ def _cg_capture_region(bbox: tuple[int, int, int, int]) -> Image.Image:
         pass
 
     screencapture_bin = shutil.which("screencapture") or "/usr/sbin/screencapture"
-    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-    try:
+    with tempfile.TemporaryDirectory(prefix="omni_cap_") as tmp_dir:
+        tmp_path = Path(tmp_dir) / "shot.jpg"
         import subprocess  # noqa: S404
 
         region_arg = f"{left},{top},{width},{height}"
@@ -97,8 +96,6 @@ def _cg_capture_region(bbox: tuple[int, int, int, int]) -> Image.Image:
             raise RuntimeError("screencapture command failed")
         with Image.open(tmp_path) as im:
             return im.convert("RGB")
-    finally:
-        tmp_path.unlink(missing_ok=True)
 
 
 def _encode_scaled_jpeg(

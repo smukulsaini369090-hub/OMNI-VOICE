@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,6 +19,7 @@ import httpx
 _DEFAULT_MODELS_DIR: Final[Path] = Path(__file__).resolve().parents[1] / "models"
 _MAX_REDIRECTS: Final[int] = 5
 _DOWNLOAD_CHUNK_BYTES: Final[int] = 65536
+_MAX_ARTIFACT_BYTES: Final[int] = 256 * 1024 * 1024
 _DEFAULT_TIMEOUT_SECONDS: Final[float] = 120.0
 
 ALLOWED_MODEL_HOSTS: Final[frozenset[str]] = frozenset(
@@ -49,6 +52,7 @@ class ModelArtifactSpec:
     optional: bool = False
     min_bytes: int = 1024
     is_json: bool = False
+    sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,12 +209,31 @@ def _resolve_safe_destination(models_dir: Path, relative_path: str) -> Path:
     return candidate
 
 
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_DOWNLOAD_CHUNK_BYTES):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def _validate_existing_file(path: Path, spec: ModelArtifactSpec) -> tuple[bool, int, str | None]:
+    if path.is_symlink():
+        return False, 0, "symlink artifact destination rejected"
     if not path.is_file():
         return False, 0, "missing"
     size = path.stat().st_size
     if size < spec.min_bytes:
         return False, size, f"file too small ({size} < {spec.min_bytes} bytes)"
+    if spec.sha256:
+        expected = spec.sha256.strip().lower()
+        actual = _sha256_file(path)
+        if actual != expected:
+            return (
+                False,
+                size,
+                f"SHA-256 mismatch (expected {expected[:12]}..., got {actual[:12]}...)",
+            )
     if spec.is_json:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -228,8 +251,9 @@ def _download_with_allowlisted_redirects(
     spec: ModelArtifactSpec,
 ) -> int:
     current_url = validate_model_url(url)
+    if dest.is_symlink():
+        raise RuntimeError(f"Refusing to overwrite symlink model destination: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest.with_name(f"{dest.name}.part")
 
     for _hop in range(_MAX_REDIRECTS + 1):
         with client.stream("GET", current_url, follow_redirects=False) as response:
@@ -244,12 +268,25 @@ def _download_with_allowlisted_redirects(
 
             response.raise_for_status()
             written = 0
+            hasher = hashlib.sha256()
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                dir=dest.parent,
+                prefix=f".{dest.name}.",
+                suffix=".part",
+            )
+            tmp_path = Path(tmp_name)
             try:
-                with tmp_path.open("wb") as handle:
+                with open(tmp_fd, "wb") as handle:
                     for chunk in response.iter_bytes(chunk_size=_DOWNLOAD_CHUNK_BYTES):
                         if chunk:
-                            handle.write(chunk)
                             written += len(chunk)
+                            if written > _MAX_ARTIFACT_BYTES:
+                                raise RuntimeError(
+                                    f"Downloaded artifact {spec.name} exceeded "
+                                    f"{_MAX_ARTIFACT_BYTES} bytes"
+                                )
+                            handle.write(chunk)
+                            hasher.update(chunk)
             except Exception:
                 tmp_path.unlink(missing_ok=True)
                 raise
@@ -260,6 +297,15 @@ def _download_with_allowlisted_redirects(
                     f"Downloaded artifact {spec.name} is too small "
                     f"({written} < {spec.min_bytes} bytes)"
                 )
+            if spec.sha256:
+                expected = spec.sha256.strip().lower()
+                actual = hasher.hexdigest()
+                if actual != expected:
+                    tmp_path.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"SHA-256 verification failed for {spec.name}: "
+                        f"expected {expected}, got {actual}"
+                    )
             if spec.is_json:
                 try:
                     parsed = json.loads(tmp_path.read_text(encoding="utf-8"))
