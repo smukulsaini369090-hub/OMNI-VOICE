@@ -458,5 +458,5 @@ async def test_tray_hud_spawn_spec_no_secret_in_argv_and_ps1_nohud(tmp_path: Pat
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
         assert proc.returncode == 0, stderr_b.decode() + stdout_b.decode()

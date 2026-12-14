@@ -49,6 +49,7 @@ async def test_vuln01_win_ocr_cache_rejects_tampered_binary_and_bare_temp(
     fake_winmd.mkdir()
     (fake_winmd / "Windows.Media.winmd").write_bytes(b"stub")
 
+    monkeypatch.setattr(win_ocr.sys, "platform", "win32")
     monkeypatch.setattr(win_ocr, "_CS_SOURCE_PATH", fake_src)
     monkeypatch.setattr(win_ocr, "_FX_DIR", fake_fx)
     monkeypatch.setattr(win_ocr, "_WINMD_DIR", fake_winmd)
