@@ -2,6 +2,7 @@
 
 import { Menu, Mic, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { RELEASE_VERSION } from "@/data/omniData";
 
 const NAV_LINKS = [
   { href: "#overview", label: "Overview" },
@@ -42,7 +43,7 @@ export default function Navbar() {
             </span>
             <span>OMNI-VOICE</span>
             <span className="hidden sm:inline-block rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-mono text-slate-300">
-              v2.7.1
+              v{RELEASE_VERSION}
             </span>
           </a>
 
@@ -62,7 +63,7 @@ export default function Navbar() {
               href="#quickstart"
               className="hidden sm:inline-flex items-center rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-slate-950 transition-opacity hover:opacity-90 cta-touch"
             >
-              Download (v2.7.1)
+              Download (v{RELEASE_VERSION})
             </a>
             <button
               ref={triggerRef}
@@ -129,7 +130,7 @@ export default function Navbar() {
               }}
               className="mt-2 inline-flex items-center justify-center rounded-full bg-white px-4 py-2.5 text-sm font-semibold text-slate-950 cta-touch cursor-pointer"
             >
-              Download (v2.7.1)
+              Download (v{RELEASE_VERSION})
             </button>
           </div>
         </div>

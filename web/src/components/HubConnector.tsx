@@ -246,8 +246,12 @@ export default function HubConnector() {
               Windows SmartScreen &amp; Root-CA Trust
             </div>
             <p>
-              {RELEASE_LINKS.smartScreenNote}{" "}
-              First-run setup also prompts to trust your self-generated local CA certificate (<code className="text-slate-100">certutil -user</code>) for a green padlock on <code className="text-slate-100">https://127.0.0.1:8765</code>—approve it once or skip to run local HTTP mode (<code className="text-slate-100">--loopback-only --no-tls</code>).
+              {RELEASE_LINKS.smartScreenNote} First-run setup also prompts to trust your
+              self-generated local CA certificate (
+              <code className="text-slate-100">certutil -user</code>) for a green padlock on{" "}
+              <code className="text-slate-100">https://127.0.0.1:8765</code>—approve it once or skip
+              to run local HTTP mode (
+              <code className="text-slate-100">--loopback-only --no-tls</code>).
             </p>
           </div>
 
@@ -257,13 +261,21 @@ export default function HubConnector() {
             </div>
             <ol className="list-decimal list-inside space-y-1">
               <li>
-                <strong className="text-white">Enable Unknown Apps:</strong> Allow browser/Files installs (Android 13–15+: App Info <code className="text-slate-100">⋮</code> -&gt; Allow restricted settings).
+                <strong className="text-white">Enable Unknown Apps:</strong> Allow browser/Files
+                installs (Android 13–15+: App Info <code className="text-slate-100">⋮</code> -&gt;
+                Allow restricted settings).
               </li>
               <li>
-                <strong className="text-white">Install APK:</strong> Open <code className="text-slate-100">omni-voice-android-spoke-{RELEASE_LINKS.version}.apk</code> and verify <code className="text-slate-100">SHA256SUMS.txt</code>.
+                <strong className="text-white">Install APK:</strong> Open{" "}
+                <code className="text-slate-100">
+                  omni-voice-android-spoke-{RELEASE_LINKS.version}.apk
+                </code>{" "}
+                and verify <code className="text-slate-100">SHA256SUMS.txt</code>.
               </li>
               <li>
-                <strong className="text-white">Scan Hub QR:</strong> In Windows Console click <strong className="text-white">Pair Android</strong> and scan the QR code over LAN or Tailscale.
+                <strong className="text-white">Scan Hub QR:</strong> In Windows Console click{" "}
+                <strong className="text-white">Pair Android</strong> and scan the QR code over LAN
+                or Tailscale.
               </li>
             </ol>
           </div>
@@ -277,8 +289,8 @@ export default function HubConnector() {
             className="text-sky-300 hover:text-sky-200 underline underline-offset-2"
           >
             View v{RELEASE_LINKS.version} release notes
-          </a>
-          {" "}· All installers &amp; APKs are published cleanly via GitHub Releases CI.
+          </a>{" "}
+          · All installers &amp; APKs are published cleanly via GitHub Releases CI.
         </p>
       </div>
 

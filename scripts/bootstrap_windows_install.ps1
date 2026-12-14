@@ -212,9 +212,9 @@ try {
     }
 
     Write-BootstrapLog "[3/6] Installing locked OMNI-VOICE dependencies (.venv)..."
-    & $uvExe sync --locked --no-dev --python 3.12
+    & $uvExe sync --locked --no-dev --extra offline-voice --python 3.12
     if ($LASTEXITCODE -ne 0) {
-        throw "'uv sync --locked --no-dev --python 3.12' failed with exit code $LASTEXITCODE."
+        throw "'uv sync --locked --no-dev --extra offline-voice --python 3.12' failed with exit code $LASTEXITCODE."
     }
 
     $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"

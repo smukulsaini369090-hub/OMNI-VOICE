@@ -5,6 +5,21 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-14
+
+### Added
+- **Offline Kokoro / Sherpa-ONNX Voice Stack & Web Contract Parity (`core_hub/offline_fallback.py`, `web/src/lib/mcpContracts.ts`, `web/tests/contractParity.test.ts`):**
+  - Integrated local Kokoro / Sherpa-ONNX offline speech paths alongside faster-whisper INT8, Ollama, and Piper/SAPI failover, plus strict Next.js Zod contract parity tests (`contractParity.test.ts`) and Biome formatting/linting gates.
+
+### Security
+- **7-Finding Red-Team Hardening Sweep (`VULN-01`–`VULN-07`) & Showcase CSP (`security_policy/`, `mcp-adapters/`, `core_hub/`, `scripts/`, `web/next.config.ts`, `.github/workflows/`):**
+  - Hardened WinRT OCR cache with user-local paths, symlink validation, randomized `mkstemp` staging, and HMAC-verified SHA-256 manifests (`win_ocr.py`); unified `validate_launch_arg_safety()` across `PolicyEngine` and all OS adapters; enforced leaf SHA-256 + `X509Chain` CA pinning in `OmniVoiceLauncher.cs`; bounded `_McpSessionStore` capacity (`max_sessions=64`); enforced SHA-256 digests on model downloads, Windows bootstrap zips, and Android APK `SHA256SUMS`; scoped macOS/Linux capture temp dirs (`omni_cap_`); added `Content-Security-Policy` and `Strict-Transport-Security` to `web/next.config.ts`; and locked down GitHub Actions workflow permissions (`persist-credentials: false`).
+
+### Fixed
+- **CI Pytest Timeout, Tagged Android SemVer Assertion & `2.8.1` Sync (`.github/workflows/ci.yml`, `Pass1ConcurrencyAndTransportTest.kt`, `pyproject.toml`, `web/`, `installer/`, `scripts/`):**
+  - Raised the CI pytest timeout from `180s` (`exit code 124`) to `660s` (`timeout-minutes: 15`) and wired `npm run lint` + `npm run test` into Web Showcase CI.
+  - Updated `Pass1ConcurrencyAndTransportTest` to validate `BuildConfig.VERSION_NAME` dynamically via SemVer `>= 2.7.1` so tagged release builds (`v2.8.1+`) pass `:app:testDebugUnitTest`, and synchronized Python, Android, Windows Installer/Tray/Launcher, docs, and Next.js portal metadata to `2.8.1`.
+
 ## [2.7.1] - 2026-12-09
 
 ### Added
