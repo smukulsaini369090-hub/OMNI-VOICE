@@ -239,7 +239,7 @@ Useful `scripts/setup_models.py` flags:
 - Custom destination / force refresh / timeout: `uv run python scripts/setup_models.py --models-dir <dir> [--force] [--timeout 120]`
 
 #### macOS 14+ (Bash / Zsh)
-Grant **Microphone**, **Accessibility**, and **Screen Recording** TCC permissions to your terminal/IDE before launching:
+Grant **Microphone**, **Accessibility**, and **Screen Recording** TCC permissions to your terminal/IDE before launching (optional `launchd` service label: `com.omnivoice.corehub`):
 ```bash
 git clone https://github.com/smukulsaini369090-hub/OMNI-VOICE.git
 cd OMNI-VOICE
