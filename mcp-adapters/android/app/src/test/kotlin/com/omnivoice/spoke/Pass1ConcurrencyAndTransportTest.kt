@@ -153,9 +153,17 @@ class Pass1ConcurrencyAndTransportTest {
     }
 
     @Test
-    fun `C3 android buildConfig and mcp client align at version 2_7_1`() = runBlocking {
-        assertEquals("2.7.1", BuildConfig.VERSION_NAME)
-        assertEquals(20701, BuildConfig.VERSION_CODE)
+    fun `C3 android buildConfig and mcp client align with configured semver version`() = runBlocking {
+        val expectedVersion = BuildConfig.VERSION_NAME
+        assertTrue(
+            "Expected SemVer BuildConfig.VERSION_NAME, got $expectedVersion",
+            Regex("""^\d+\.\d+\.\d+(?:[-+].*)?$""").matches(expectedVersion),
+        )
+        assertTrue(
+            "Expected BuildConfig.VERSION_NAME >= 2.7.1, got $expectedVersion",
+            AppUpdateManager.compareSemVer(expectedVersion, "2.7.1") >= 0,
+        )
+        assertEquals(AppUpdateManager.computeSemVerCode(expectedVersion), BuildConfig.VERSION_CODE)
 
         val capturedHeaders = Collections.synchronizedList(mutableListOf<Pair<String?, String>>())
         val interceptor = Interceptor { chain ->
@@ -184,11 +192,11 @@ class Pass1ConcurrencyAndTransportTest {
             mcp.initialize()
             assertTrue(capturedHeaders.isNotEmpty())
             val initUserAgent = capturedHeaders.first().first
-            assertEquals("OmniVoice-AndroidSpoke/2.7.1", initUserAgent)
+            assertEquals("OmniVoice-AndroidSpoke/$expectedVersion", initUserAgent)
 
             val initBody = Json.parseToJsonElement(capturedHeaders.first().second).jsonObject
             val clientInfoVer = initBody["params"]!!.jsonObject["clientInfo"]!!.jsonObject["version"]!!.jsonPrimitive.content
-            assertEquals("2.7.1", clientInfoVer)
+            assertEquals(expectedVersion, clientInfoVer)
 
             val serverInitResp = Json.parseToJsonElement(
                 mcp.handleIncomingServerCall(
@@ -197,7 +205,7 @@ class Pass1ConcurrencyAndTransportTest {
                 ),
             ).jsonObject
             val serverInfoVer = serverInitResp["result"]!!.jsonObject["serverInfo"]!!.jsonObject["version"]!!.jsonPrimitive.content
-            assertEquals("2.7.1", serverInfoVer)
+            assertEquals(expectedVersion, serverInfoVer)
         } finally {
             mcp.close(shutdownClient = true)
         }

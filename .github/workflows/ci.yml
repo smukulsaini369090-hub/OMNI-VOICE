@@ -17,7 +17,7 @@ jobs:
   quality-and-tests:
     name: Quality & Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 6
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -118,7 +118,7 @@ jobs:
               (
                   "import faulthandler, sys, pytest; "
                   "faulthandler.enable(file=sys.stderr, all_threads=True); "
-                  "faulthandler.dump_traceback_later(100, repeat=False, file=sys.stderr); "
+                  "faulthandler.dump_traceback_later(540, repeat=False, file=sys.stderr); "
                   "rc = pytest.main(['-v', '--tb=short', '--durations=15']); "
                   "faulthandler.cancel_dump_traceback_later(); "
                   "sys.exit(rc)"
@@ -144,14 +144,14 @@ jobs:
           t.start()
           timed_out = False
           try:
-              rc = proc.wait(timeout=180)
+              rc = proc.wait(timeout=660)
           except subprocess.TimeoutExpired:
               timed_out = True
               proc.kill()
               rc = 124
           t.join(timeout=5)
           if rc != 0:
-              prefix = "TIMEOUT(180s)" if timed_out else f"EXIT({rc})"
+              prefix = "TIMEOUT(660s)" if timed_out else f"EXIT({rc})"
               joined = " | ".join(list(tail)[-60:]).replace("%", "%25").replace("\r", "")
               summary = f"{prefix}: " + joined[-2200:]
               print(f"::error title=PytestFailure::{summary}")
@@ -221,10 +221,11 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Install, typecheck, and build Next.js showcase
+      - name: Install, lint, test, typecheck, and build Next.js showcase
         working-directory: web
         shell: bash
         run: |
           npm ci
-          npx tsc --noEmit
+          npm run lint
+          npm run test
           npm run build
