@@ -1640,7 +1640,7 @@ async def test_t1_f2_06_tool_execution_emits_ws_snapshot_and_json_export_tool_ev
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_yt_1", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
 
         tool_events = [e for e in harness.ui_events if e.get("type") == "tool_event"]
         assert any(
@@ -1987,7 +1987,7 @@ async def test_t1_f4_06_short_phantom_foreign_stt_does_not_block_or_scold(
                 {"target": "volume", "mode": "set", "value": 35},
             )
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         snap = harness.orchestrator.build_ui_snapshot()
         assert any(
             t.get("toolName") == "system.volume_brightness" and t.get("ok") is True
@@ -2065,7 +2065,7 @@ async def test_t1_f5_03_exported_json_has_valid_types_monotonic_utc_and_seq(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_pwr_1", "system.power", {"action": "status"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="Battery 92% hai.", turn_complete=True)
         )
@@ -2101,7 +2101,7 @@ async def test_t1_f5_04_multi_turn_chronological_order_preserved_in_export(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_yt_c", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="YouTube tab band kar diya.", turn_complete=True)
         )
@@ -2410,7 +2410,7 @@ async def test_t2_f1_01_privacy_filter_fails_closed_before_capture_on_bitwarden(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_priv_1", "screen.capture_safe", {"reason": "read vault"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         assert harness.captured_regions == []
         assert _extract_jpeg_blobs_from_session(session) == []
@@ -2460,7 +2460,7 @@ async def test_t2_f1_03_empty_or_invalid_image_base64_never_sends_empty_blob_or_
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_vis_empty", "screen.capture_safe", {"reason": "empty frame"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         assert _extract_jpeg_blobs_from_session(session) == []
         resp_str = json.dumps(session.tool_responses[0][0].response)
@@ -3451,7 +3451,7 @@ async def test_t3_04_f4_f5_bleed_and_phantom_stt_do_not_fragment_clean_export(
                 {"target": "volume", "mode": "set", "value": 40},
             )
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="Volume 40% set kar diya hai.", turn_complete=True)
         )
@@ -3582,7 +3582,7 @@ async def test_t3_07_f1_f6_1password_blocks_vision_while_notification_quarantine
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t3_07", "screen.capture_safe", {"reason": "check screen"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
         assert harness.captured_regions == []
         assert _extract_jpeg_blobs_from_session(session) == []
         assert _response_dict(session)["error"]["code"] == "PRIVACY_REDACTED"
@@ -3617,7 +3617,7 @@ async def test_t3_08_f3_f2_reconnect_with_no_youtube_tab_obeys_zero_lie_rule(
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t3_08", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(session, expected_count=1)
 
         assert _response_dict(session)["ok"] is False
         assert _response_dict(session)["error"]["code"] == "TARGET_NOT_FOUND"
@@ -3699,7 +3699,7 @@ async def test_t4_02_youtube_play_bleed_and_close_tab_journey(tmp_path: Path) ->
                 {"action": "youtube_search_play", "query": "lofi beats"},
             )
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="YouTube par lofi beats chala diya hai.", turn_complete=True)
         )
@@ -3719,7 +3719,7 @@ async def test_t4_02_youtube_play_bleed_and_close_tab_journey(tmp_path: Path) ->
         await harness.orchestrator.handle_live_message(
             _tool_call_msg("call_t4_02_close", "browser.control", {"action": "close_youtube_tab"})
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=2)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="Mainey YouTube tab band kar diya hai.")
         )
@@ -3776,7 +3776,7 @@ async def test_t4_03_noisy_living_room_bleed_foreign_stt_and_hinglish_command(
                 {"target": "volume", "mode": "set", "value": 25},
             )
         )
-        await asyncio.sleep(0.05)
+        await _wait_for_tool_responses(harness.latest_session(), expected_count=1)
         await harness.orchestrator.handle_live_message(
             _text_turn_msg(out_text="Volume 25% kar diya hai.", turn_complete=True)
         )
