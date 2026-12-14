@@ -358,14 +358,19 @@ def _detect_spoke_identity(
     return None, raw_device_id, raw_device_label
 
 
+_MAX_MCP_SESSIONS = 64
+
+
 class _McpSessionStore:
     def __init__(
         self,
         ttl_seconds: float = 3600.0,
         *,
+        max_sessions: int = _MAX_MCP_SESSIONS,
         on_session_closed: Callable[[_McpSessionState], None] | None = None,
     ) -> None:
         self._ttl_seconds = ttl_seconds
+        self._max_sessions = max(1, int(max_sessions))
         self._sessions: dict[str, _McpSessionState] = {}
         self._on_session_closed = on_session_closed
 
@@ -401,6 +406,18 @@ class _McpSessionStore:
             sess = self._sessions.pop(sid)
             self._finalize_session(sess)
 
+    def _evict_if_at_capacity(self) -> None:
+        while len(self._sessions) >= self._max_sessions:
+            idle_candidates = [
+                (sid, sess)
+                for sid, sess in self._sessions.items()
+                if sess.active_sse_streams <= 0
+            ]
+            pool = idle_candidates if idle_candidates else list(self._sessions.items())
+            victim_sid, _ = min(pool, key=lambda pair: pair[1].last_seen)
+            victim = self._sessions.pop(victim_sid)
+            self._finalize_session(victim)
+
     def mint(
         self,
         *,
@@ -409,6 +426,7 @@ class _McpSessionStore:
         device_label: str | None = None,
     ) -> _McpSessionState:
         self._prune_expired()
+        self._evict_if_at_capacity()
         sid = f"mcp_{secrets.token_urlsafe(16)}"
         now = time.monotonic()
         sess = _McpSessionState(

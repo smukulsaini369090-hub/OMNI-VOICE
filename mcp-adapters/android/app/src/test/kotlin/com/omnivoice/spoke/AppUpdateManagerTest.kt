@@ -99,4 +99,28 @@ class AppUpdateManagerTest {
         )
         assertNull(AppUpdateManager.extractExpectedSha256(sumsText, "missing.apk"))
     }
+
+    @Test
+    fun `update verifier requires SHA256SUMS manifest and rejects missing checksum asset`() {
+        val noSumsJson = """
+            {
+              "tag_name": "v2.7.2",
+              "name": "OMNI-VOICE v2.7.2",
+              "draft": false,
+              "prerelease": false,
+              "body": "Release without SHA256SUMS",
+              "html_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.7.2",
+              "assets": [
+                {
+                  "name": "omni-voice-android-spoke-2.7.2.apk",
+                  "size": 44000000,
+                  "browser_download_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.7.2/omni-voice-android-spoke-2.7.2.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = AppUpdateManager.parseReleaseJson(noSumsJson)
+        assertNotNull(parsed)
+        assertFalse(AppUpdateManager.hasRequiredIntegrityManifest(parsed!!))
+    }
 }

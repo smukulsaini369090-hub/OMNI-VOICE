@@ -22,6 +22,7 @@ from security_policy import (
     quarantine_untrusted_text,
     sanitize_dictation_text,
     sanitize_plain_text,
+    validate_launch_arg_safety,
     validate_youtube_url,
 )
 from shared_contracts.mcp_types import ToolErrorCode
@@ -743,10 +744,11 @@ class MacosAxController:
                 f"Blocked Tier-3 elevated or credential application: {ident!r}",
             )
         for arg in params.launch_args:
-            if _SHELL_METACHAR_RE.search(arg) or _DANGEROUS_ARG_RE.search(arg):
+            arg_err = validate_launch_arg_safety(arg, exec_stem=stem)
+            if arg_err is not None or _DANGEROUS_ARG_RE.search(arg):
                 raise MacosToolError(
                     ToolErrorCode.POLICY_TIER_3_BLOCKED,
-                    "Blocked Tier-3 dangerous launch argument or shell metacharacters",
+                    arg_err or "Blocked Tier-3 dangerous launch argument or shell metacharacters",
                 )
 
         target_app, is_allowlisted = _resolve_app_target(ident)

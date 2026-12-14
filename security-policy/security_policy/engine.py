@@ -495,9 +495,39 @@ _BROWSER_DANGEROUS_INTERNAL_RE = re.compile(
     r"(?i)(?:\b(?:chrome|brave|edge|msedge|vivaldi|opera|about)://(?:settings/passwords|"
     r"password-manager|flags|config|logins|extensions)|"
     r"(?:chrome|brave|edge|msedge)://settings/(?:security|autofill|clearBrowserData)|"
-    r"(?:^|\s)--(?:disable-web-security|user-data-dir|proxy-server|"
-    r"remote-debugging-port|load-extension|ignore-certificate-errors)\b)"
+    r"(?:^|\s)--?(?:gpu-launcher|renderer-cmd-prefix|utility-cmd-prefix|"
+    r"ppapi-plugin-launcher|browser-subprocess-path|no-sandbox|disable-web-security|"
+    r"user-data-dir|proxy-server|remote-debugging-port|remote-debugging-address|"
+    r"load-extension|disable-extensions-except|extensions-dir|install-extension|"
+    r"ignore-certificate-errors|allow-file-access-from-files|"
+    r"unsafely-treat-insecure-origin-as-secure|disk-cache-dir)(?:=|\s|$))"
 )
+_LAUNCH_ARG_SHELL_METACHAR_RE = re.compile(r"(?:[;&|`$><\r\n\x00]|\$\()")
+
+
+def validate_launch_arg_safety(raw_arg: str, *, exec_stem: str = "") -> str | None:
+    """Return a Tier-3 block reason if a launch argument contains dangerous flags or injection."""
+    if not isinstance(raw_arg, str):
+        return "Blocked Tier-3 non-string launchArgs entry"
+    cleaned = raw_arg.strip()
+    if not cleaned:
+        return None
+    if _LAUNCH_ARG_SHELL_METACHAR_RE.search(raw_arg):
+        return "Blocked Tier-3 shell metacharacters in launchArgs"
+    if (
+        cleaned.startswith(("\\\\", "//"))
+        or _UNSAFE_LAUNCH_SCHEME_RE.search(cleaned)
+        or _BROWSER_DANGEROUS_INTERNAL_RE.search(cleaned)
+    ):
+        return f"Blocked Tier-3 dangerous launch argument or URI scheme: {cleaned[:80]!r}"
+    if exec_stem in SHELL_INTERPRETER_STEMS and (
+        _INTERPRETER_EXEC_FLAG_RE.match(cleaned) or _SCRIPT_EXT_RE.search(cleaned)
+    ):
+        return (
+            f"Blocked Tier-3 arbitrary execution argument {raw_arg!r} "
+            f"for interpreter {exec_stem!r}"
+        )
+    return None
 
 DICTATION_BLOCKED_PROCESS_STEMS: frozenset[str] = SHELL_INTERPRETER_STEMS | frozenset(
     {
@@ -973,16 +1003,9 @@ class PolicyEngine:
             if isinstance(raw_launch_args, list):
                 for arg_item in raw_launch_args:
                     if isinstance(arg_item, str):
-                        if _SHELL_METACHAR_RE.search(arg_item):
-                            return "Blocked Tier-3 shell metacharacters in launchArgs"
-                        if stem in SHELL_INTERPRETER_STEMS and (
-                            _INTERPRETER_EXEC_FLAG_RE.match(arg_item.strip())
-                            or _SCRIPT_EXT_RE.search(arg_item.strip())
-                        ):
-                            return (
-                                f"Blocked Tier-3 arbitrary execution argument {arg_item!r} "
-                                f"for interpreter {stem!r}"
-                            )
+                        arg_err = validate_launch_arg_safety(arg_item, exec_stem=stem)
+                        if arg_err is not None:
+                            return arg_err
 
         elif tool_name == "app.focus":
             raw_action = args.get("action")

@@ -129,17 +129,37 @@ function Install-UvSafely {
     }
 
     Write-BootstrapLog "[1/6] Downloading official uv release archive over HTTPS..."
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $secProto = [Net.SecurityProtocolType]::Tls12
+    if ([enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+        $secProto = $secProto -bor [Net.SecurityProtocolType]::Tls13
+    }
+    [Net.ServicePointManager]::SecurityProtocol = $secProto
     $installDir = Join-Path $env:USERPROFILE ".local\bin"
     if (-not (Test-Path -LiteralPath $installDir -PathType Container)) {
         $null = New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop
     }
 
+    $shaUrl = "$ZipUrl.sha256"
+    if (-not (Test-AllowedUvDownloadUrl -Url $shaUrl)) {
+        throw "Blocked untrusted uv checksum URL '$shaUrl'."
+    }
     $tmpTag = [Guid]::NewGuid().ToString("N")
     $tmpZip = Join-Path $env:TEMP ("omni-uv-" + $tmpTag + ".zip")
+    $tmpSha = Join-Path $env:TEMP ("omni-uv-" + $tmpTag + ".sha256")
     $tmpDir = Join-Path $env:TEMP ("omni-uv-" + $tmpTag)
     try {
         Invoke-WebRequest -Uri $ZipUrl -OutFile $tmpZip -MaximumRedirection 5 -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+        Invoke-WebRequest -Uri $shaUrl -OutFile $tmpSha -MaximumRedirection 5 -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        $shaContent = [System.IO.File]::ReadAllText($tmpSha).Trim()
+        if ($shaContent -notmatch '^([a-fA-F0-9]{64})(?:\s|$)') {
+            throw "Official uv SHA-256 manifest '$shaUrl' had unexpected format."
+        }
+        $expectedSha = $Matches[1].ToLowerInvariant()
+        $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmpZip -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($actualSha -cne $expectedSha) {
+            throw "SHA-256 verification failed for downloaded uv archive (expected $expectedSha, got $actualSha)."
+        }
+        Write-BootstrapLog "[1/6] Verified uv archive SHA-256 ($expectedSha)."
         Expand-Archive -LiteralPath $tmpZip -DestinationPath $tmpDir -Force -ErrorAction Stop
         $uvBin = Get-ChildItem -Path $tmpDir -Filter "uv.exe" -Recurse -File -ErrorAction Stop | Select-Object -First 1
         if ($null -eq $uvBin) {
@@ -165,6 +185,7 @@ function Install-UvSafely {
         return $targetUv
     } finally {
         if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tmpSha) { Remove-Item -LiteralPath $tmpSha -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import psutil  # type: ignore[import-untyped]
 import structlog
-from security_policy import PrivacyFilter, quarantine_untrusted_text
+from security_policy import PrivacyFilter, quarantine_untrusted_text, validate_launch_arg_safety
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.tool_schemas import (
     AppFocusAction,
@@ -1881,10 +1881,11 @@ class WindowsUiaController:
                 f"Blocked Tier-3 elevated or credential application: {ident!r}",
             )
         for arg in params.launch_args:
-            if _SHELL_METACHAR_RE.search(arg) or _DANGEROUS_ARG_RE.search(arg):
+            arg_err = validate_launch_arg_safety(arg, exec_stem=stem)
+            if arg_err is not None or _DANGEROUS_ARG_RE.search(arg):
                 raise WindowsToolError(
                     ToolErrorCode.POLICY_TIER_3_BLOCKED,
-                    "Blocked Tier-3 dangerous launch argument or shell metacharacters",
+                    arg_err or "Blocked Tier-3 dangerous launch argument or shell metacharacters",
                 )
 
         launch_kind, target, is_allowlisted, brave_fallback_url = _resolve_executable(

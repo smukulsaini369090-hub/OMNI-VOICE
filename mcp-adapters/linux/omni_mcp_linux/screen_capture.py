@@ -68,9 +68,8 @@ def _capture_x11_scrot_or_mss(bbox: tuple[int, int, int, int]) -> Image.Image:
         scrot = shutil.which("scrot")
         if not scrot:
             raise
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-        try:
+        with tempfile.TemporaryDirectory(prefix="omni_cap_") as tmp_dir:
+            tmp_path = Path(tmp_dir) / "shot.png"
             proc = subprocess.run(  # noqa: S603
                 [scrot, "-a", f"{left},{top},{width},{height}", "-o", str(tmp_path)],
                 check=False,
@@ -78,11 +77,9 @@ def _capture_x11_scrot_or_mss(bbox: tuple[int, int, int, int]) -> Image.Image:
                 timeout=2.0,
             )
             if proc.returncode != 0 or not tmp_path.is_file():
-                raise RuntimeError("scrot capture failed")
+                raise RuntimeError("scrot capture failed") from None
             with Image.open(tmp_path) as im:
                 return im.convert("RGB")
-        finally:
-            tmp_path.unlink(missing_ok=True)
 
 
 def _encode_scaled_jpeg(

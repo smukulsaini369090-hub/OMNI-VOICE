@@ -180,13 +180,17 @@ object AppUpdateManager {
                 ),
             )
 
-            val expectedDigest = release.checksumAssetUrl?.let { sumsUrl ->
-                runCatching {
-                    val rawSums = executeAllowedGetText(client, sumsUrl, "text/plain")
-                    extractExpectedSha256(rawSums, release.apkAssetName)
-                }.getOrNull()
+            val sumsUrl = release.checksumAssetUrl
+            if (!hasRequiredIntegrityManifest(release) || sumsUrl == null) {
+                return@withContext InstallPreparationResult.Failed(
+                    "Release is missing SHA256SUMS.txt integrity manifest; aborted.",
+                )
             }
-            if (release.checksumAssetUrl != null && expectedDigest == null) {
+            val expectedDigest = runCatching {
+                val rawSums = executeAllowedGetText(client, sumsUrl, "text/plain")
+                extractExpectedSha256(rawSums, release.apkAssetName)
+            }.getOrNull()
+            if (expectedDigest == null) {
                 return@withContext InstallPreparationResult.Failed(
                     "SHA256SUMS.txt missing checksum entry for ${release.apkAssetName}; aborted.",
                 )
@@ -214,7 +218,7 @@ object AppUpdateManager {
                 ),
             )
 
-            if (expectedDigest != null && !expectedDigest.equals(computedSha256, ignoreCase = true)) {
+            if (!expectedDigest.equals(computedSha256, ignoreCase = true)) {
                 runCatching { partFile.delete() }
                 return@withContext InstallPreparationResult.Failed(
                     "SHA-256 verification failed! Downloaded APK did not match official release checksum.",
@@ -233,7 +237,7 @@ object AppUpdateManager {
                 context = context,
                 apkFile = finalApkFile,
                 sha256Digest = computedSha256,
-                checksumVerified = expectedDigest != null,
+                checksumVerified = true,
             )
         } catch (err: Exception) {
             runCatching { partFile.delete() }
@@ -488,6 +492,11 @@ object AppUpdateManager {
     private fun formatMb(bytes: Long): String {
         if (bytes <= 0L) return "0.0"
         return "%.1f".format(bytes / (1024.0 * 1024.0))
+    }
+
+    fun hasRequiredIntegrityManifest(release: AppReleaseInfo): Boolean {
+        return !release.checksumAssetUrl.isNullOrBlank() &&
+            isAllowedGithubUpdateUrl(release.checksumAssetUrl)
     }
 
     fun isAllowedGithubUpdateUrl(rawUrl: String?): Boolean {
