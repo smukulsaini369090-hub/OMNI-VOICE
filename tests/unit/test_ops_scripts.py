@@ -651,3 +651,221 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
         assert proc_bad_url.returncode != 0
 
 
+def _run_bootstrap_ps_harness(
+    tmp_path: Path,
+    script_name: str,
+    harness_body: str,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Run an isolated PowerShell 5.1 AST harness extracting helpers from bootstrap script."""
+    if sys.platform != "win32":
+        pytest.skip("Windows PowerShell bootstrap execution test requires win32")
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+    if ps_exe is None:
+        pytest.skip("PowerShell executable not available")
+
+    harness_ps1 = tmp_path / script_name
+    harness_ps1.write_text(harness_body, encoding="utf-8")
+
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+
+    async def _invoke() -> tuple[int | None, bytes, bytes]:
+        proc = await asyncio.create_subprocess_exec(
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness_ps1),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        return proc.returncode, out_b, err_b
+
+    returncode, stdout_b, stderr_b = asyncio.run(_invoke())
+    stdout = stdout_b.decode("utf-8", errors="replace")
+    stderr = stderr_b.decode("utf-8", errors="replace")
+    assert returncode == 0, f"Harness failed: stderr={stderr!r} stdout={stdout!r}"
+    return dict(json.loads(stdout.strip().splitlines()[-1]))
+
+
+def test_bootstrap_install_uv_safely_isolates_winget_stdout_and_finds_winget_packages(
+    tmp_path: Path,
+) -> None:
+    """Regression test: noisy winget stdout/stderr never corrupts $uvExe."""
+    ps1_path = REPO_ROOT / "scripts" / "bootstrap_windows_install.ps1"
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_local = tmp_path / "localappdata"
+    fake_user = tmp_path / "userprofile"
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    fake_local.mkdir()
+    fake_user.mkdir()
+
+    system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    system_exe = system_root / "System32" / "where.exe"
+    assert system_exe.is_file()
+    fake_uv_src = tmp_path / "uv_stub_src.exe"
+    shutil.copyfile(system_exe, fake_uv_src)
+
+    winget_pkg_rel = (
+        r"Microsoft\WinGet\Packages"
+        r"\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe"
+    )
+    winget_cmd = fake_bin / "winget.cmd"
+    pkg_env_dir = f"%LOCALAPPDATA%\\{winget_pkg_rel}"
+    winget_cmd.write_text(
+        "@echo off\r\n"
+        "echo Found uv [astral-sh.uv] Version 0.13.15\r\n"
+        "echo This application is licensed to you by its owner.\r\n"
+        "echo Third-party dependency check passed.\r\n"
+        "echo Path environment variable modified; restart your shell.\r\n"
+        "echo winget progress stderr notice 1>&2\r\n"
+        f'if not exist "{pkg_env_dir}" mkdir "{pkg_env_dir}"\r\n'
+        f'copy /Y "{fake_uv_src}" "{pkg_env_dir}\\uv.exe" >nul\r\n'
+        f"echo Successfully installed {pkg_env_dir}\\uv.exe\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+    )
+
+    zip_url = (
+        "https://github.com/astral-sh/uv/releases/latest/download/"
+        "uv-x86_64-pc-windows-msvc.zip"
+    )
+    harness_body = f"""
+$ErrorActionPreference = 'Stop'
+$RepoRoot = '{fake_repo}'
+function Write-BootstrapLog {{ param([string]$Message) }}
+
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '{ps1_path}', [ref]$tokens, [ref]$errors
+)
+if ($errors.Count -gt 0) {{ throw "Parse error in bootstrap_windows_install.ps1" }}
+$targetNames = @(
+    'Refresh-SessionPath',
+    'Test-AllowedUvDownloadUrl',
+    'Resolve-UvExecutable',
+    'Install-UvSafely'
+)
+$funcs = $ast.FindAll({{
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    ($targetNames -contains $node.Name)
+}}, $true)
+foreach ($fn in $funcs) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+
+function Get-Command {{
+    param([string]$Name, [System.Management.Automation.ActionPreference]$ErrorAction)
+    if ($Name -eq 'uv') {{ return $null }}
+    if ($Name -eq 'winget') {{
+        return (Microsoft.PowerShell.Core\\Get-Command -Name '{winget_cmd}' -ErrorAction Stop)
+    }}
+    return (Microsoft.PowerShell.Core\\Get-Command @PSBoundParameters)
+}}
+
+function Invoke-WebRequest {{
+    throw "Unexpected network download in winget-success unit test"
+}}
+
+$res = Install-UvSafely -ZipUrl '{zip_url}'
+$isSingleString = ($res -is [string])
+$existsLeaf = ($isSingleString -and (Test-Path -LiteralPath $res -PathType Leaf))
+@{{
+    is_string = $isSingleString
+    type_name = if ($null -eq $res) {{ 'null' }} else {{ $res.GetType().FullName }}
+    value = [string]$res
+    exists_leaf = $existsLeaf
+}} | ConvertTo-Json -Compress
+"""
+    sys32 = str(system_root / "System32")
+    data = _run_bootstrap_ps_harness(
+        tmp_path,
+        "harness.ps1",
+        harness_body,
+        extra_env={
+            "LOCALAPPDATA": str(fake_local),
+            "USERPROFILE": str(fake_user),
+            "PATH": f"{fake_bin};{sys32}",
+        },
+    )
+    expected_uv = fake_local / winget_pkg_rel / "uv.exe"
+    assert data["is_string"] is True, f"Expected single [string], got {data}"
+    val = str(data["value"])
+    assert "Found uv" not in val, f"winget stdout leaked into $uvExe: {data}"
+    assert data["exists_leaf"] is True, f"Returned path missing: {data}"
+    assert Path(val).resolve() == expected_uv.resolve()
+
+
+def test_bootstrap_resolve_uv_finds_winget_links_and_expands_env_path(
+    tmp_path: Path,
+) -> None:
+    """Verify Refresh-SessionPath expands %ENV% and finds WinGet Links."""
+    ps1_path = REPO_ROOT / "scripts" / "bootstrap_windows_install.ps1"
+    fake_local = tmp_path / "localappdata"
+    fake_user = tmp_path / "userprofile"
+    fake_repo = tmp_path / "repo"
+    links_dir = fake_local / "Microsoft" / "WinGet" / "Links"
+    links_dir.mkdir(parents=True)
+    fake_user.mkdir()
+    fake_repo.mkdir()
+
+    system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    system_exe = system_root / "System32" / "where.exe"
+    link_uv = links_dir / "uv.exe"
+    shutil.copyfile(system_exe, link_uv)
+
+    harness_body = f"""
+$ErrorActionPreference = 'Stop'
+$RepoRoot = '{fake_repo}'
+function Write-BootstrapLog {{ param([string]$Message) }}
+
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '{ps1_path}', [ref]$tokens, [ref]$errors
+)
+$targetNames = @('Refresh-SessionPath', 'Resolve-UvExecutable')
+$funcs = $ast.FindAll({{
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    ($targetNames -contains $node.Name)
+}}, $true)
+foreach ($fn in $funcs) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+
+function Get-Command {{
+    param([string]$Name, [System.Management.Automation.ActionPreference]$ErrorAction)
+    if ($Name -eq 'uv') {{ return $null }}
+    return (Microsoft.PowerShell.Core\\Get-Command @PSBoundParameters)
+}}
+
+$env:PATH = '%OMNI_TEST_EXPAND_DIR%;' + $env:PATH
+Refresh-SessionPath
+$found = Resolve-UvExecutable
+@{{
+    path_has_expanded = ($env:PATH -like '*expanded_bin_sentinel*')
+    found = [string]$found
+}} | ConvertTo-Json -Compress
+"""
+    data = _run_bootstrap_ps_harness(
+        tmp_path,
+        "resolve_harness.ps1",
+        harness_body,
+        extra_env={
+            "LOCALAPPDATA": str(fake_local),
+            "USERPROFILE": str(fake_user),
+            "OMNI_TEST_EXPAND_DIR": str(tmp_path / "expanded_bin_sentinel"),
+        },
+    )
+    assert data["path_has_expanded"] is True
+    assert Path(str(data["found"])).resolve() == link_uv.resolve()
+
+
+
