@@ -694,6 +694,10 @@ def _run_bootstrap_ps_harness(
     return dict(json.loads(stdout.strip().splitlines()[-1]))
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows PowerShell bootstrap execution test requires win32",
+)
 def test_bootstrap_install_uv_safely_isolates_winget_stdout_and_finds_winget_packages(
     tmp_path: Path,
 ) -> None:
@@ -804,6 +808,10 @@ $existsLeaf = ($isSingleString -and (Test-Path -LiteralPath $res -PathType Leaf)
     assert Path(val).resolve() == expected_uv.resolve()
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows PowerShell bootstrap execution test requires win32",
+)
 def test_bootstrap_resolve_uv_finds_winget_links_and_expands_env_path(
     tmp_path: Path,
 ) -> None:
