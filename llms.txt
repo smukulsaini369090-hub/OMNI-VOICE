@@ -1,4 +1,4 @@
-# OMNI-VOICE (v2.8.1)
+# OMNI-VOICE (v2.8.2)
 
 > Sub-800ms cross-platform hands-free Voice OS controller powered by Gemini Live Speech-to-Speech, local `<100ms` ONNX barge-in, 21 universal MCP (`2025-03-26`) tools + 5 built-in Hub tools, and a deterministic 3-tier security sandbox. Spans Windows 11, macOS 14+, Linux (Wayland/X11), and Android 14+ with automatic `OfflineCircuitBreaker` failover to local `faster-whisper` + `Ollama` + `Piper` / Kokoro / Sherpa-ONNX.
 

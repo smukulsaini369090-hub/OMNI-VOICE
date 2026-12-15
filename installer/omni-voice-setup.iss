@@ -2,7 +2,7 @@
 ; Compiles cleanly without administrator privileges and bootstraps uv + Python 3.12 + ONNX voice models.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.8.1"
+  #define MyAppVersion "2.8.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\portable-stage"

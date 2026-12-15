@@ -5,6 +5,15 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.2] - 2026-12-15
+
+### Fixed
+- **Windows First-Run `winget` Stdout Leak & Non-`C:` Drive Setup Reliability (`scripts/bootstrap_windows_install.ps1`, `tests/unit/test_ops_scripts.py`):**
+  - Isolated native `winget` stdout/stderr inside `Install-UvSafely` (`@(& $wingetCmd.Source ... 2>&1)` routed exclusively to `Write-BootstrapLog`), silenced ZIP fallback pipeline outputs, and enforced scalar `[string]` leaf-file validation on `$uvExe` so noisy `winget` progress text can never corrupt `& $uvExe python install 3.12`.
+  - Updated `Refresh-SessionPath` and `Resolve-UvExecutable` to expand `%ENV%` PATH segments and locate `uv.exe` under `%LOCALAPPDATA%\Microsoft\WinGet\Links` and `%LOCALAPPDATA%\Microsoft\WinGet\Packages\astral-sh.uv*`.
+  - Normalized stray trailing double-quotes on `-RepoRoot`, initialized `data/`, automatically set `$env:UV_LINK_MODE = "copy"` when installing on secondary volumes (e.g. `D:\OMNI-VOICE`), and centralized `uv` / `setup_models.py` / `generate_dev_certs.py` / `certutil.exe` / `OMNI-VOICE.exe --check` exit-code handling via `Invoke-CheckedNative`.
+  - Added Red-Green PowerShell 5.1 AST sandbox regression tests (`tests/unit/test_ops_scripts.py`) and synchronized `v2.8.2` across Python, Android, Windows Installer/Tray/Launcher, documentation, and the Next.js Vercel download portal.
+
 ## [2.8.1] - 2026-12-14
 
 ### Added

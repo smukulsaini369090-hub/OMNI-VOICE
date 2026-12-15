@@ -383,7 +383,7 @@ export const SECURITY_EXAMPLES: SecurityRuleExample[] = [
   },
 ];
 
-export const RELEASE_VERSION = "2.8.1";
+export const RELEASE_VERSION = "2.8.2";
 const RELEASE_TAG = `v${RELEASE_VERSION}`;
 const RELEASE_BASE = `https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/${RELEASE_TAG}`;
 
