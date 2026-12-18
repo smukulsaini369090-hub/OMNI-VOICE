@@ -79,3 +79,10 @@ certs/*.key
 *.sqlite
 *.sqlite3
 # <<< ANTIGRAVITY SECURITY SHIELD <<<
+
+# Local Kotlin, Playwright, Vitest & Drive conflict artifacts
+mcp-adapters/android/.kotlin/
+web/playwright-report/
+web/test-results/
+.vitest-cache/
+* ([0-9])*
