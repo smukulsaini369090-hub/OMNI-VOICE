@@ -18,6 +18,13 @@ from workers.notification_triage import (
     RawNotification,
     TriagedNotification,
 )
+from workers.scheduler import (
+    NextOccurrenceFn,
+    ReminderFireEvent,
+    ReminderRecordProtocol,
+    ReminderSchedulerWorker,
+    ReminderStoreProtocol,
+)
 
 __all__ = [
     "DEFAULT_FEEDS",
@@ -26,8 +33,13 @@ __all__ = [
     "FocusGuard",
     "FocusState",
     "NewsBriefingWorker",
+    "NextOccurrenceFn",
     "NotificationTriageWorker",
     "RawNotification",
+    "ReminderFireEvent",
+    "ReminderRecordProtocol",
+    "ReminderSchedulerWorker",
+    "ReminderStoreProtocol",
     "SpokeSecuritySync",
     "SsrfBlockedError",
     "TriagedNotification",

@@ -39,6 +39,7 @@ from core_hub.model_router import (
     ModelSelectionDecision,
 )
 from core_hub.offline_fallback import (
+    BilingualPiperTtsRouter,
     CircuitState,
     FasterWhisperSttBackend,
     KokoroOnnxTtsBackend,
@@ -63,6 +64,7 @@ __all__ = [
     "AdaptiveModelRouter",
     "ApiKeyManager",
     "AsyncSQLiteMemoryStore",
+    "BilingualPiperTtsRouter",
     "CircuitState",
     "EphemeralTokenRecord",
     "FailoverOutcome",

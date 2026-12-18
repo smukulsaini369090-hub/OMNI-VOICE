@@ -380,6 +380,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
             >Connecting...</span>
             <span class="hud-model-sub" id="hud-model-label">v__OMNI_VERSION__</span>
           </div>
+          <span class="hud-badge warn" id="hud-timer-pill" style="display: none;">00:00</span>
         </div>
 
         <div class="waveform" id="hud-waveform" aria-hidden="true">
@@ -495,6 +496,8 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
       let tier2DeadlineMs = 0;
       let headphoneDeadlineMs = 0;
       let activeHeadphoneId = null;
+      let activeRingingReminder = null;
+      let activeSoonTimerDueMs = null;
       let subtitleClearTimer = null;
 
       function getUiSessionToken() {
@@ -518,6 +521,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
       const visionLabelEl = document.getElementById("hud-vision-label");
       const listenBtn = document.getElementById("hud-listen-btn");
       const interruptBtn = document.getElementById("hud-interrupt-btn");
+      const timerPillEl = document.getElementById("hud-timer-pill");
       const connNoteEl = document.getElementById("hud-connection-note");
       const bars = Array.from(document.querySelectorAll(".wave-bar"));
 
@@ -587,6 +591,40 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
         }, 7000);
       }
 
+      function updateTimerPill() {
+        if (!timerPillEl) return;
+        if (!activeSoonTimerDueMs) {
+          timerPillEl.style.display = "none";
+          return;
+        }
+        const remMs = activeSoonTimerDueMs - Date.now();
+        if (remMs < -5000 || remMs > 600000) {
+          timerPillEl.style.display = "none";
+          return;
+        }
+        const totalSec = Math.max(0, Math.floor(remMs / 1000));
+        const mins = String(Math.floor(totalSec / 60)).padStart(2, "0");
+        const secs = String(totalSec % 60).padStart(2, "0");
+        timerPillEl.textContent = mins + ":" + secs;
+        timerPillEl.style.display = "inline-flex";
+      }
+
+      function computeSoonestTimerDue(reminders) {
+        if (!Array.isArray(reminders)) return null;
+        const now = Date.now();
+        let best = null;
+        for (const r of reminders) {
+          if (!r || (r.status !== "scheduled" && r.status !== "snoozed")) continue;
+          const due = Number(r.dueEpochMs || 0);
+          if (!due) continue;
+          const diff = due - now;
+          if (diff >= -5000 && diff <= 600000 && (best === null || due < best)) {
+            best = due;
+          }
+        }
+        return best;
+      }
+
       function renderApproval() {
         const now = performance.now();
         if (tier2DeadlineMs > now && latestState && latestState.pendingTier2) {
@@ -598,6 +636,18 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
           cancelBtn.textContent = "Cancel Action";
           const t2Left = Math.max(0, (tier2DeadlineMs - now) / 1000).toFixed(1);
           appTimer.textContent = t2Left + "s left";
+          return;
+        }
+        if (activeRingingReminder) {
+          const rr = activeRingingReminder;
+          const kindLabel = String(rr.kind || "reminder");
+          appCard.className = "hud-approval visible";
+          appTitle.textContent =
+            kindLabel.charAt(0).toUpperCase() + kindLabel.slice(1) + " Ringing";
+          appSummary.textContent = String(rr.title || "Reminder");
+          approveBtn.textContent = "Snooze 5m";
+          cancelBtn.textContent = "Dismiss";
+          appTimer.textContent = "Ringing";
           return;
         }
         if (headphoneDeadlineMs > now && latestState && latestState.pendingHeadphoneSwitch) {
@@ -709,6 +759,13 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
             headphoneDeadlineMs = 0;
           }
         }
+        if (Object.prototype.hasOwnProperty.call(data, "ringingReminder")) {
+          activeRingingReminder = data.ringingReminder || null;
+        }
+        if (Object.prototype.hasOwnProperty.call(data, "activeReminders")) {
+          activeSoonTimerDueMs = computeSoonestTimerDue(data.activeReminders);
+        }
+        updateTimerPill();
         if (Array.isArray(data.recentTranscripts) && data.recentTranscripts.length > 0) {
           const last = data.recentTranscripts[data.recentTranscripts.length - 1];
           setSubtitle(last.role || "assistant", last.text || "", last.source || "Live");
@@ -781,6 +838,13 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
             activeHeadphoneId = null;
             headphoneDeadlineMs = 0;
             applyState({ pendingHeadphoneSwitch: null });
+          } else if (msg.type === "reminder_fired") {
+            if (msg.reminder && !msg.focusSuppressed) {
+              activeRingingReminder = msg.reminder;
+              if (latestState) latestState.ringingReminder = msg.reminder;
+              setSubtitle("assistant", "Reminder: " + String(msg.reminder.title || ""), "Alarm");
+              applyState({ ringingReminder: msg.reminder });
+            }
           }
         };
         ws.onclose = (ev) => {
@@ -819,6 +883,12 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
       approveBtn.addEventListener("click", () => {
         if (tier2DeadlineMs > performance.now()) {
           sendCmd({ type: "tier2_response", approved: true });
+        } else if (activeRingingReminder) {
+          sendCmd({
+            type: "snooze_reminder",
+            reminderId: String(activeRingingReminder.reminderId || ""),
+            minutes: 5
+          });
         } else if (headphoneDeadlineMs > performance.now()) {
           sendCmd({ type: "headphone_response", approved: true, requestId: activeHeadphoneId });
         }
@@ -826,6 +896,11 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
       cancelBtn.addEventListener("click", () => {
         if (tier2DeadlineMs > performance.now()) {
           sendCmd({ type: "tier2_response", approved: false });
+        } else if (activeRingingReminder) {
+          sendCmd({
+            type: "dismiss_reminder",
+            reminderId: String(activeRingingReminder.reminderId || "")
+          });
         } else if (headphoneDeadlineMs > performance.now()) {
           sendCmd({ type: "headphone_response", approved: false, requestId: activeHeadphoneId });
         }
@@ -833,6 +908,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
 
       setInterval(() => {
         const now = performance.now();
+        updateTimerPill();
         if (tier2DeadlineMs > 0) {
           if (tier2DeadlineMs <= now) {
             tier2DeadlineMs = 0;

@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal
 
 from google.genai import types
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from security_policy import PolicyEngine, quarantine_untrusted_text, sanitize_plain_text
 from security_policy.audit_log import HashChainedAuditLogger
+from security_policy.path_guard import PathSecurityError
 from shared_contracts import (
     AuditRecordInput,
     OsPlatform,
@@ -30,12 +33,23 @@ from shared_contracts import (
     inline_schema_defs,
 )
 
-from core_hub.memory_store import AsyncSQLiteMemoryStore, UserMemoryRecord, VoiceRoutineRecord
+from core_hub.memory_store import (
+    AsyncSQLiteMemoryStore,
+    ScheduledReminderRecord,
+    UserMemoryRecord,
+    VoiceRoutineRecord,
+)
 from core_hub.routines import (
     match_routine,
     serialize_routine_record,
     validate_routine_steps,
 )
+from core_hub.time_parser import compute_next_occurrence_epoch_ms, parse_reminder_schedule
+
+if TYPE_CHECKING:
+    from workers.scheduler import ReminderRecordProtocol
+
+    from core_hub.vector_index import HybridKnowledgeStore
 
 
 class RememberMemoryInput(BaseModel):
@@ -207,6 +221,131 @@ class ListSpokesInput(BaseModel):
     )
 
 
+class ManageReminderInput(BaseModel):
+    """Strict schema for creating, listing, snoozing, dismissing, or canceling reminders."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    action: Literal["create", "list", "snooze", "dismiss", "cancel", "pause", "resume"] = Field(
+        description="Operation: create, list, snooze, dismiss, cancel, pause, or resume."
+    )
+    kind: Literal["timer", "alarm", "reminder"] = Field(
+        default="reminder",
+        description="Reminder type: 'timer', 'alarm', or 'reminder'.",
+    )
+    reminder_id: str | None = Field(
+        default=None,
+        alias="reminderId",
+        max_length=64,
+        description="Target reminderId (optional when ringing or matching by title).",
+    )
+    title: str | None = Field(
+        default=None,
+        max_length=160,
+        description="Human title/label (e.g. 'Stretch break', 'Standup meeting').",
+    )
+    duration_seconds: int | None = Field(
+        default=None,
+        alias="durationSeconds",
+        ge=1,
+        le=604800,
+        description="Countdown duration in seconds (1-604800).",
+    )
+    when_text: str | None = Field(
+        default=None,
+        alias="whenText",
+        max_length=120,
+        description="Bilingual Hinglish/English time phrase (e.g. '10 min baad', 'subah 7 baje').",
+    )
+    trigger_at_iso: str | None = Field(
+        default=None,
+        alias="triggerAtIso",
+        max_length=64,
+        description="Optional explicit ISO-8601 datetime when due.",
+    )
+    rrule: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional recurrence rule: DAILY, WEEKDAYS, or WEEKLY:MON,WED,FRI.",
+    )
+    snooze_minutes: int = Field(
+        default=5,
+        alias="snoozeMinutes",
+        ge=1,
+        le=60,
+        description="Minutes to snooze when action='snooze' (1-60, default 5).",
+    )
+    target_device: Literal["host", "android", "both"] = Field(
+        default="host",
+        alias="targetDevice",
+        description="Device alert target: 'host', 'android', or 'both'.",
+    )
+    routine_id: str | None = Field(
+        default=None,
+        alias="routineId",
+        max_length=80,
+        description="Optional saved Tier-1-only routineId to run automatically when due.",
+    )
+
+    @field_validator("duration_seconds", "snooze_minutes", mode="before")
+    @classmethod
+    def _coerce_strict_int(cls, v: Any) -> Any:
+        if v is None:
+            return v
+        if isinstance(v, bool):
+            raise ValueError("Boolean is not a valid integer duration")
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+            return int(v)
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())
+        raise ValueError(f"Expected integer duration, got {v!r}")
+
+
+class QueryKnowledgeInput(BaseModel):
+    """Strict schema for hybrid local document and notes semantic search."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    query: str = Field(
+        min_length=1,
+        max_length=240,
+        description="Search question or keywords across indexed local Documents/Workspace notes.",
+    )
+    scope: Literal["all", "documents", "workspace", "desktop"] = Field(
+        default="all",
+        description="Search scope: 'all', 'documents', 'workspace', or 'desktop'.",
+    )
+    top_k: int = Field(
+        default=3,
+        alias="topK",
+        ge=1,
+        le=5,
+        description="Maximum number of matching snippets to return (1-5).",
+    )
+
+
+class ManageKnowledgeInput(BaseModel):
+    """Strict schema for managing local knowledge folder indexing and status."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    action: Literal["status", "reindex", "add_source", "remove_source"] = Field(
+        description="Knowledge index action: 'status', 'reindex', 'add_source', or 'remove_source'."
+    )
+    scope: Literal["documents", "workspace", "desktop"] = Field(
+        default="documents",
+        description="Safe scope folder: 'documents', 'workspace', or 'desktop'.",
+    )
+    relative_subdir: str = Field(
+        default="",
+        alias="relativeSubdir",
+        max_length=160,
+        description="Optional relative subdirectory inside scope (no '..' or drive paths).",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HubToolSpec:
     """Specification for a Core Hub built-in memory or routine tool."""
@@ -259,6 +398,30 @@ HUB_TOOL_SPECS: dict[str, HubToolSpec] = {
             "Android companion) and whether each device is ready for cross-device commands."
         ),
         input_model=ListSpokesInput,
+    ),
+    "reminder.manage": HubToolSpec(
+        name="reminder.manage",
+        description=(
+            "Create, list, snooze, dismiss, pause, resume, or cancel persistent Hinglish/English "
+            "alarms, countdown timers, and recurring reminders stored in SQLite."
+        ),
+        input_model=ManageReminderInput,
+    ),
+    "knowledge.query": HubToolSpec(
+        name="knowledge.query",
+        description=(
+            "Search opted-in local Documents, notes, and PDFs using hybrid full-text and "
+            "semantic vector search, returning redacted <untrusted_os_data> snippets."
+        ),
+        input_model=QueryKnowledgeInput,
+    ),
+    "knowledge.manage": HubToolSpec(
+        name="knowledge.manage",
+        description=(
+            "Inspect local knowledge index status, trigger incremental reindexing, or add/remove "
+            "safe Documents, Workspace, or Desktop directories."
+        ),
+        input_model=ManageKnowledgeInput,
     ),
 }
 
@@ -364,6 +527,58 @@ def build_hub_ollama_tools() -> list[dict[str, Any]]:
     return tools
 
 
+def serialize_reminder_record(
+    rec: ScheduledReminderRecord | ReminderRecordProtocol,
+    *,
+    quarantine_title: bool = False,
+) -> dict[str, Any]:
+    """Serialize ScheduledReminderRecord into JSON-friendly camelCase dict."""
+    safe_title = sanitize_plain_text(rec.title, max_chars=160)
+    due_dt = datetime.fromtimestamp(rec.due_epoch_ms / 1000.0, tz=UTC)
+    return {
+        "reminderId": rec.reminder_id,
+        "kind": rec.kind,
+        "title": (
+            quarantine_untrusted_text(f"reminder:{rec.reminder_id}", safe_title)
+            if quarantine_title
+            else safe_title
+        ),
+        "dueEpochMs": rec.due_epoch_ms,
+        "dueIso": due_dt.isoformat(),
+        "localTimeHhmm": rec.local_time_hhmm,
+        "tzName": rec.tz_name,
+        "rrule": rec.rrule,
+        "status": rec.status,
+        "targetDevice": rec.target_device,
+        "routineId": rec.routine_id,
+        "snoozeCount": rec.snooze_count,
+        "createdUtc": getattr(rec, "created_utc", ""),
+        "updatedUtc": getattr(rec, "updated_utc", ""),
+    }
+
+
+def _resolve_reminder_target(
+    candidates: Sequence[ScheduledReminderRecord],
+    *,
+    reminder_id: str | None,
+    title: str | None,
+) -> ScheduledReminderRecord | None:
+    if reminder_id:
+        for item in candidates:
+            if item.reminder_id == reminder_id.strip():
+                return item
+    for item in candidates:
+        if item.status == "ringing":
+            return item
+    if title:
+        q = title.strip().lower()
+        for item in candidates:
+            if q and q in item.title.lower():
+                return item
+    active = [c for c in candidates if c.status in {"scheduled", "snoozed", "ringing"}]
+    return active[0] if len(active) == 1 else (active[0] if active else None)
+
+
 def _memory_record_to_dict(
     rec: UserMemoryRecord,
     *,
@@ -464,6 +679,8 @@ async def execute_hub_tool(
     policy_engine: PolicyEngine | None = None,
     routine_runner: RoutineRunnerFn | None = None,
     spokes_provider: SpokesProviderFn | None = None,
+    knowledge_store: HybridKnowledgeStore | None = None,
+    reminder_scheduler: Any | None = None,
 ) -> ToolResultEnvelope:
     """Validate, audit, and execute a Hub-built-in memory or voice routine tool cleanly."""
     t0 = time.perf_counter()
@@ -864,6 +1081,315 @@ async def execute_hub_tool(
                         else serialize_routine_record(target, quarantine_for_llm=False)
                     ),
                 }
+    elif isinstance(validated, ManageReminderInput):
+        if validated.action == "list":
+            rems = await memory_store.list_reminders(
+                statuses=("scheduled", "ringing", "snoozed", "paused"),
+                limit=50,
+            )
+            data = {
+                "action": "list",
+                "count": len(rems),
+                "reminders": [
+                    serialize_reminder_record(item, quarantine_title=True) for item in rems
+                ],
+            }
+        elif validated.action == "create":
+            try:
+                parsed_sched = parse_reminder_schedule(
+                    duration_seconds=validated.duration_seconds,
+                    when_text=validated.when_text,
+                    trigger_at_iso=validated.trigger_at_iso,
+                    rrule=validated.rrule,
+                )
+            except ValueError as exc:
+                lat = (time.perf_counter() - t0) * 1000.0
+                _append_audit(
+                    audit_logger,
+                    tool_name=tool_name,
+                    args=arguments,
+                    platform=platform,
+                    actor=actor,
+                    session_id=session_id,
+                    outcome="VALIDATION_ERROR",
+                    decision_kind="DENY_VALIDATION",
+                    latency_ms=lat,
+                )
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.VALIDATION_ERROR,
+                    message=str(exc),
+                    latency_ms=lat,
+                )
+
+            if validated.routine_id:
+                attached_rtn = await memory_store.get_routine(validated.routine_id)
+                if attached_rtn is None:
+                    lat = (time.perf_counter() - t0) * 1000.0
+                    return _hub_error_envelope(
+                        tool_name,
+                        platform=platform,
+                        code=ToolErrorCode.TARGET_NOT_FOUND,
+                        message=f"Unknown routineId: {validated.routine_id!r}",
+                        latency_ms=lat,
+                    )
+                try:
+                    validate_routine_steps(
+                        [
+                            {
+                                "toolName": st.tool_name,
+                                "arguments": dict(st.arguments),
+                                "delayMs": st.delay_ms,
+                                "onError": st.on_error,
+                                "label": st.label,
+                                "targetPlatform": st.target_platform,
+                            }
+                            for st in attached_rtn.steps
+                        ],
+                        platform=platform,
+                        policy_engine=policy_engine,
+                        require_tier1_only=True,
+                    )
+                except ValueError as exc:
+                    lat = (time.perf_counter() - t0) * 1000.0
+                    _append_audit(
+                        audit_logger,
+                        tool_name=tool_name,
+                        args=arguments,
+                        platform=platform,
+                        actor=actor,
+                        session_id=session_id,
+                        outcome="DENY_TIER_3",
+                        decision_kind="DENY_TIER_3",
+                        latency_ms=lat,
+                    )
+                    return _hub_error_envelope(
+                        tool_name,
+                        platform=platform,
+                        code=ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                        message=str(exc),
+                        latency_ms=lat,
+                        security_tier=SecurityTier.TIER_3,
+                    )
+
+            clean_title = (validated.title or "").strip() or validated.kind.title()
+            created_rem = await memory_store.create_reminder(
+                kind=validated.kind,
+                title=clean_title,
+                due_epoch_ms=parsed_sched.due_epoch_ms,
+                local_time_hhmm=parsed_sched.local_time_hhmm,
+                tz_name=parsed_sched.tz_name,
+                rrule=parsed_sched.rrule,
+                target_device=validated.target_device,
+                routine_id=validated.routine_id,
+            )
+            data = {
+                "action": "create",
+                "saved": True,
+                "scheduleSummary": parsed_sched.normalized_summary,
+                "reminder": serialize_reminder_record(created_rem),
+            }
+        else:
+            all_rems = await memory_store.list_reminders(limit=100)
+            target_rem = _resolve_reminder_target(
+                all_rems,
+                reminder_id=validated.reminder_id,
+                title=validated.title,
+            )
+            if target_rem is None:
+                lat = (time.perf_counter() - t0) * 1000.0
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.TARGET_NOT_FOUND,
+                    message="No matching scheduled or ringing reminder found.",
+                    latency_ms=lat,
+                )
+
+            if validated.action == "snooze":
+                if reminder_scheduler is not None:
+                    upd = await reminder_scheduler.snooze_active(
+                        target_rem.reminder_id,
+                        minutes=validated.snooze_minutes,
+                    )
+                else:
+                    next_ms = int(time.time() * 1000) + (validated.snooze_minutes * 60_000)
+                    upd = await memory_store.update_reminder_state(
+                        target_rem.reminder_id,
+                        status="snoozed",
+                        due_epoch_ms=next_ms,
+                        snooze_count=target_rem.snooze_count + 1,
+                    )
+                data = {
+                    "action": "snooze",
+                    "snoozeMinutes": validated.snooze_minutes,
+                    "reminder": serialize_reminder_record(upd or target_rem),
+                }
+            elif validated.action == "dismiss":
+                if reminder_scheduler is not None:
+                    upd = await reminder_scheduler.dismiss_active(target_rem.reminder_id)
+                else:
+                    now_ms = int(time.time() * 1000)
+                    next_due_ms: int | None = (
+                        compute_next_occurrence_epoch_ms(
+                            target_rem.due_epoch_ms,
+                            target_rem.rrule,
+                            local_time_hhmm=target_rem.local_time_hhmm,
+                            tz_name=target_rem.tz_name,
+                            now_epoch_ms=now_ms,
+                        )
+                        if target_rem.rrule
+                        else None
+                    )
+                    if next_due_ms is not None:
+                        upd = await memory_store.update_reminder_state(
+                            target_rem.reminder_id,
+                            status="scheduled",
+                            due_epoch_ms=next_due_ms,
+                            snooze_count=0,
+                        )
+                    else:
+                        upd = await memory_store.update_reminder_state(
+                            target_rem.reminder_id,
+                            status="dismissed",
+                        )
+                data = {
+                    "action": "dismiss",
+                    "reminder": serialize_reminder_record(upd or target_rem),
+                }
+            elif validated.action == "cancel":
+                if reminder_scheduler is not None and target_rem.status == "ringing":
+                    await reminder_scheduler.dismiss_active(target_rem.reminder_id)
+                deleted = await memory_store.delete_reminder(target_rem.reminder_id)
+                data = {
+                    "action": "cancel",
+                    "deleted": deleted,
+                    "reminderId": target_rem.reminder_id,
+                    "title": sanitize_plain_text(target_rem.title, max_chars=160),
+                }
+            elif validated.action in {"pause", "resume"}:
+                new_status = "paused" if validated.action == "pause" else "scheduled"
+                upd = await memory_store.update_reminder_state(
+                    target_rem.reminder_id,
+                    status=new_status,
+                )
+                data = {
+                    "action": validated.action,
+                    "reminder": serialize_reminder_record(upd or target_rem),
+                }
+            else:
+                data = {}
+    elif isinstance(validated, (QueryKnowledgeInput, ManageKnowledgeInput)):
+        if knowledge_store is None:
+            lat = (time.perf_counter() - t0) * 1000.0
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=ToolErrorCode.INTERNAL_ERROR,
+                message="Local knowledge index is not configured in this context.",
+                latency_ms=lat,
+            )
+        if isinstance(validated, QueryKnowledgeInput):
+            matches_kb = await knowledge_store.query(
+                validated.query,
+                scope=validated.scope,
+                top_k=validated.top_k,
+            )
+            data = {
+                "query": sanitize_plain_text(validated.query, max_chars=240),
+                "scope": validated.scope,
+                "count": len(matches_kb),
+                "matches": [
+                    {
+                        "relPath": m.rel_path,
+                        "scope": m.scope,
+                        "chunkIndex": m.chunk_index,
+                        "score": round(m.score, 4),
+                        "quarantinedSnippet": m.quarantined_snippet,
+                    }
+                    for m in matches_kb
+                ],
+            }
+        else:
+            if validated.action == "status":
+                data = {"action": "status", **asdict(await knowledge_store.status())}
+            elif validated.action == "reindex":
+                await knowledge_store.ensure_default_documents_source()
+                reidx = await knowledge_store.reindex_all()
+                snap_kb = await knowledge_store.status()
+                data = {
+                    "action": "reindex",
+                    "sourcesScanned": reidx.sources_scanned,
+                    "filesSeen": reidx.files_seen,
+                    "filesIndexed": reidx.files_indexed,
+                    "filesSkippedUnchanged": reidx.files_skipped_unchanged,
+                    "filesSkippedUnsafeOrError": reidx.files_skipped_unsafe_or_error,
+                    "chunksWritten": reidx.chunks_written,
+                    "filesPruned": reidx.files_pruned,
+                    "status": asdict(snap_kb),
+                }
+            elif validated.action == "add_source":
+                try:
+                    added_src = await knowledge_store.add_source(
+                        validated.scope,
+                        validated.relative_subdir,
+                    )
+                    reidx_src = await knowledge_store.reindex_source(added_src.source_id)
+                except PathSecurityError as exc:
+                    lat = (time.perf_counter() - t0) * 1000.0
+                    _append_audit(
+                        audit_logger,
+                        tool_name=tool_name,
+                        args=arguments,
+                        platform=platform,
+                        actor=actor,
+                        session_id=session_id,
+                        outcome="VALIDATION_ERROR",
+                        decision_kind="DENY_VALIDATION",
+                        latency_ms=lat,
+                    )
+                    return _hub_error_envelope(
+                        tool_name,
+                        platform=platform,
+                        code=ToolErrorCode.VALIDATION_ERROR,
+                        message=str(exc),
+                        latency_ms=lat,
+                    )
+                data = {
+                    "action": "add_source",
+                    "source": {
+                        "sourceId": added_src.source_id,
+                        "scope": added_src.scope,
+                        "rootRelPath": added_src.root_rel_path,
+                    },
+                    "filesIndexed": reidx_src.files_indexed,
+                    "chunksWritten": reidx_src.chunks_written,
+                }
+            elif validated.action == "remove_source":
+                sources_list = await knowledge_store.list_sources()
+                clean_sub = validated.relative_subdir.strip().strip("/\\").replace("\\", "/")
+                target_src = next(
+                    (
+                        s
+                        for s in sources_list
+                        if s.scope == validated.scope and s.root_rel_path == clean_sub
+                    ),
+                    None,
+                )
+                removed = (
+                    await knowledge_store.remove_source(target_src.source_id)
+                    if target_src is not None
+                    else False
+                )
+                data = {
+                    "action": "remove_source",
+                    "removed": removed,
+                    "scope": validated.scope,
+                    "relativeSubdir": clean_sub,
+                }
+            else:
+                data = {}
     else:
         data = {}
 

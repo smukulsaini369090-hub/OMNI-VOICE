@@ -46,6 +46,9 @@ def test_hinglish_system_instruction_and_hub_declarations_preserve_14_os_parity(
         "routine.run",
         "routine.manage",
         "device.list_spokes",
+        "reminder.manage",
+        "knowledge.query",
+        "knowledge.manage",
     }
     assert {d["name"] for d in hub_decls} == expected_hub_tools
     ollama_tools = build_hub_ollama_tools()

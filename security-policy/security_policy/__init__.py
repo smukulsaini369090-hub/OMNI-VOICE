@@ -29,7 +29,13 @@ from security_policy.engine import (
     validate_youtube_url,
 )
 from security_policy.nonce_manager import NonceManager, canonical_action_digest
-from security_policy.path_guard import PathGuard, PathSecurityError
+from security_policy.path_guard import (
+    INDEX_ALLOWED_EXTS,
+    INDEX_BLOCKED_DIRS,
+    INDEX_BLOCKED_EXTS,
+    PathGuard,
+    PathSecurityError,
+)
 from security_policy.privacy_filter import (
     LOCKED_PRIVACY_DEFAULT_LABELS,
     CustomPrivacyRule,
@@ -53,6 +59,9 @@ __all__ = [
     "GENESIS_PREV_HASH",
     "HashChainedAuditLogger",
     "IMMUTABLE_TIER3_BLOCKED_APP_STEMS",
+    "INDEX_ALLOWED_EXTS",
+    "INDEX_BLOCKED_DIRS",
+    "INDEX_BLOCKED_EXTS",
     "LOCKED_PRIVACY_DEFAULT_LABELS",
     "NonceManager",
     "PROTECTED_SECURITY_PROCESSES_RE",

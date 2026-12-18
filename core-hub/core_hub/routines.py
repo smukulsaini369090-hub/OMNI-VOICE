@@ -244,6 +244,7 @@ def validate_routine_steps(
     *,
     platform: OsPlatform,
     policy_engine: PolicyEngine | None = None,
+    require_tier1_only: bool = False,
 ) -> tuple[VoiceRoutineStepData, ...]:
     """Validate step tool names, arguments against TOOL_REGISTRY, and save-time PolicyEngine."""
     if not raw_steps:
@@ -283,13 +284,14 @@ def validate_routine_steps(
         canonical_args.pop("confirmationNonce", None)
         canonical_args.pop("confirmation_nonce", None)
 
-        if policy_engine is not None:
+        eval_engine = policy_engine or (PolicyEngine() if require_tier1_only else None)
+        if eval_engine is not None:
             step_eval_plat = (
                 platform
                 if step_model.target_platform == "host"
                 else OsPlatform(step_model.target_platform)
             )
-            decision = policy_engine.evaluate(
+            decision = eval_engine.evaluate(
                 PolicyEvaluationRequest(
                     tool_name=tname,
                     args=canonical_args,
@@ -304,6 +306,11 @@ def validate_routine_steps(
             if decision.tier == SecurityTier.TIER_3 and not decision.allowed:
                 raise ValueError(
                     f"Step {idx} ({tname}) blocked by Tier-3 security policy: {decision.reason}"
+                )
+            if require_tier1_only and decision.tier != SecurityTier.TIER_1:
+                raise ValueError(
+                    f"Step {idx} ({tname}) requires interactive confirmation "
+                    f"({decision.tier.value}) and cannot run in an unattended Tier-1 reminder."
                 )
 
         clean_label = (
@@ -652,6 +659,7 @@ class RoutineExecutor:
         start_index: int = 0,
         prior_results: Sequence[RoutineStepExecutionRecord] = (),
         platform: OsPlatform = OsPlatform.WINDOWS,
+        unattended: bool = False,
     ) -> tuple[ToolResultEnvelope, PausedRoutineState | None]:
         """Run routine steps [start_index .. end], pausing on Tier-2 or aborting on barge-in."""
         total_steps = len(routine.steps)
@@ -735,6 +743,36 @@ class RoutineExecutor:
                 and env.error is not None
                 and env.error.code == ToolErrorCode.POLICY_TIER_2_REQUIRED
             ):
+                if unattended:
+                    results.append(
+                        RoutineStepExecutionRecord(
+                            step_index=idx + 1,
+                            tool_name=step.tool_name,
+                            label=step.label,
+                            ok=False,
+                            paused_for_tier2=False,
+                            error_code=ToolErrorCode.POLICY_TIER_3_BLOCKED.value,
+                            error_message=(
+                                "Unattended routine execution blocked on non-Tier-1 step."
+                            ),
+                            data=None,
+                        )
+                    )
+                    emit_ui(
+                        {
+                            "type": "routine_step",
+                            "routineId": routine.routine_id,
+                            "routineName": routine.name,
+                            "stepIndex": idx + 1,
+                            "totalSteps": total_steps,
+                            "toolName": step.tool_name,
+                            "label": step.label or step.tool_name,
+                            "targetPlatform": step.target_platform,
+                            "status": "failed",
+                            "error": "Unattended Tier-1-only enforcement blocked confirmation.",
+                        }
+                    )
+                    break
                 results.append(
                     RoutineStepExecutionRecord(
                         step_index=idx + 1,

@@ -76,9 +76,9 @@ _APPROVAL_H = 156
 
 @dataclass(frozen=True, slots=True)
 class HudApprovalPrompt:
-    """Active confirmation challenge displayed inside the expanded Dynamic Island."""
+    """Active confirmation challenge or ringing alarm inside the expanded Dynamic Island."""
 
-    kind: Literal["tier2", "headphone"]
+    kind: Literal["tier2", "headphone", "reminder"]
     title: str
     summary: str
     request_id: str | None
@@ -108,6 +108,9 @@ class HudState:
     subtitle_source: str = ""
     subtitle_updated_mono: float = 0.0
     approval: HudApprovalPrompt | None = None
+    ringing_reminder_id: str | None = None
+    next_timer_due_ms: int | None = None
+    next_timer_label: str | None = None
     high_contrast: bool = False
     reduced_motion: bool = False
     error_note: str = ""
@@ -168,14 +171,72 @@ def _merge_caption(prev: str, incoming: str) -> str:
     return f"{old} {inc}" if old[-1] in ".!?" else f"{old} {inc}"
 
 
+def build_approval_action_payload(
+    approval: HudApprovalPrompt,
+    *,
+    approved: bool,
+) -> dict[str, Any]:
+    """Translate an expanded Dynamic Island banner button press into a /ws/ui command."""
+    if approval.kind == "tier2":
+        return {"type": "tier2_response", "approved": approved}
+    if approval.kind == "reminder":
+        if approved:
+            return {
+                "type": "snooze_reminder",
+                "reminderId": approval.request_id,
+                "minutes": 5,
+            }
+        return {
+            "type": "dismiss_reminder",
+            "reminderId": approval.request_id,
+        }
+    return {
+        "type": "headphone_response",
+        "approved": approved,
+        "requestId": approval.request_id,
+    }
+
+
+def _compute_next_soon_timer(
+    reminders: Any,
+    *,
+    now_epoch_ms: int | None = None,
+) -> tuple[int | None, str | None]:
+    if not isinstance(reminders, list):
+        return None, None
+    now_ms = int(time.time() * 1000) if now_epoch_ms is None else now_epoch_ms
+    soonest_ms: int | None = None
+    for item in reminders:
+        if not isinstance(item, Mapping):
+            continue
+        status = str(item.get("status") or "scheduled")
+        if status not in {"scheduled", "snoozed"}:
+            continue
+        raw_due = item.get("dueEpochMs")
+        if not isinstance(raw_due, (int, float)) or isinstance(raw_due, bool):
+            continue
+        due_ms = int(raw_due)
+        delta_ms = due_ms - now_ms
+        if -5_000 <= delta_ms <= 600_000 and (soonest_ms is None or due_ms < soonest_ms):
+            soonest_ms = due_ms
+    if soonest_ms is None:
+        return None, None
+    rem_s = max(0, (soonest_ms - now_ms) // 1000)
+    return soonest_ms, f"{rem_s // 60:02d}:{rem_s % 60:02d}"
+
+
 def classify_hud_tone_and_label(state: HudState) -> tuple[HudTone, str, str]:
     """Compute semantic tone, headline status label, and concise sublabel."""
     if not state.connected:
         return HudTone.ERROR, "Reconnecting...", "Core Hub offline"
     if state.approval is not None:
-        tone = HudTone.WARN if state.approval.kind == "tier2" else HudTone.IDLE
-        head = "Approval Required" if state.approval.kind == "tier2" else "Headphones Ready"
-        return tone, head, state.active_model or "OMNI-VOICE"
+        if state.approval.kind == "tier2":
+            return HudTone.WARN, "Approval Required", state.active_model or "OMNI-VOICE"
+        if state.approval.kind == "reminder":
+            return HudTone.WARN, "Alarm Ringing", state.approval.summary[:36] or "Reminder"
+        return HudTone.IDLE, "Headphones Ready", state.active_model or "OMNI-VOICE"
+    if state.next_timer_label:
+        return HudTone.WARN, f"Timer {state.next_timer_label}", state.active_model or "OMNI-VOICE"
     if state.muted:
         engine = state.ollama_model if state.local_only else (state.active_model or "Gemini Live")
         return HudTone.WARN, "Mic Muted", engine
@@ -305,6 +366,28 @@ def reduce_hud_event(
             return replace(state, connected=True, approval=None)
         return replace(state, connected=True)
 
+    if ev_type == "reminder_fired":
+        rem = payload.get("reminder")
+        if isinstance(rem, Mapping) and not payload.get("focusSuppressed"):
+            rid = str(rem.get("reminderId") or "").strip() or None
+            rtitle = str(rem.get("title") or "Reminder").strip() or "Reminder"
+            rkind = str(rem.get("kind") or "reminder").title()
+            if state.approval is None or state.approval.kind != "tier2":
+                return replace(
+                    state,
+                    connected=True,
+                    ringing_reminder_id=rid,
+                    approval=HudApprovalPrompt(
+                        kind="reminder",
+                        title=f"{rkind} Ringing",
+                        summary=rtitle,
+                        request_id=rid,
+                        expires_at_mono=now + 300.0,
+                        ttl_seconds=300.0,
+                    ),
+                )
+        return replace(state, connected=True)
+
     # Initial/enriched state_snapshot or /health JSON
     raw_vm = str(payload.get("visionMode") or state.vision_mode).strip().lower()
     norm_vm: Literal["off", "screen", "camera"] = (
@@ -380,6 +463,38 @@ def reduce_hud_event(
             )
         elif next_state.approval and next_state.approval.kind == "headphone":
             next_state = replace(next_state, approval=None)
+
+    if "activeReminders" in payload:
+        due_ms, due_lbl = _compute_next_soon_timer(payload.get("activeReminders"))
+        next_state = replace(
+            next_state,
+            next_timer_due_ms=due_ms,
+            next_timer_label=due_lbl,
+        )
+
+    if "ringingReminder" in payload:
+        rr = payload.get("ringingReminder")
+        if isinstance(rr, Mapping):
+            rid = str(rr.get("reminderId") or "").strip() or None
+            rtitle = str(rr.get("title") or "Reminder").strip() or "Reminder"
+            rkind = str(rr.get("kind") or "reminder").title()
+            next_state = replace(next_state, ringing_reminder_id=rid)
+            if next_state.approval is None or next_state.approval.kind != "tier2":
+                next_state = replace(
+                    next_state,
+                    approval=HudApprovalPrompt(
+                        kind="reminder",
+                        title=f"{rkind} Ringing",
+                        summary=rtitle,
+                        request_id=rid,
+                        expires_at_mono=now + 300.0,
+                        ttl_seconds=300.0,
+                    ),
+                )
+        else:
+            next_state = replace(next_state, ringing_reminder_id=None)
+            if next_state.approval and next_state.approval.kind == "reminder":
+                next_state = replace(next_state, approval=None)
 
     recent_t = payload.get("recentTranscripts")
     if isinstance(recent_t, list) and recent_t:
@@ -1012,8 +1127,9 @@ def render_hud_surface(
     if geom.mode == "approval" and state.approval is not None:
         ap = state.approval
         is_t2 = ap.kind == "tier2"
-        ap_accent = (251, 191, 36) if is_t2 else (56, 189, 248)
-        ap_bg = (34, 25, 12, 232) if is_t2 else (13, 25, 43, 232)
+        is_rem = ap.kind == "reminder"
+        ap_accent = (251, 191, 36) if (is_t2 or is_rem) else (56, 189, 248)
+        ap_bg = (34, 25, 12, 232) if (is_t2 or is_rem) else (13, 25, 43, 232)
         cx0, cy0, cx1, cy1 = 12 * s, 58 * s, w_px - 12 * s, h_px - 8 * s
         overlay_draw.rounded_rectangle(
             [cx0, cy0, cx1, cy1],
@@ -1023,7 +1139,7 @@ def render_hud_surface(
             width=max(1, round(1.2 * s)),
         )
         rem = max(0.0, ap.expires_at_mono - now)
-        timer_txt = f"{rem:.1f}s left"
+        timer_txt = "Ringing" if is_rem else f"{rem:.1f}s left"
         draw.text(
             (cx0 + 10 * s, cy0 + 8 * s),
             ap.title[:34],
@@ -1060,12 +1176,20 @@ def render_hud_surface(
                 fill_b = (248, 250, 252, 255) if not is_h else (125, 211, 252, 255)
                 out_b = (255, 255, 255, 240)
                 txt_b = (8, 12, 20, 255)
-                lbl_b = "Approve Action" if is_t2 else "Switch Audio"
+                lbl_b = (
+                    "Approve Action"
+                    if is_t2
+                    else ("Snooze 5m" if is_rem else "Switch Audio")
+                )
             else:
                 fill_b = (56, 22, 26, 230) if not is_h else (82, 28, 34, 245)
                 out_b = (248, 113, 113, 210)
                 txt_b = (248, 113, 113, 255)
-                lbl_b = "Cancel Action" if is_t2 else "Keep Speakers"
+                lbl_b = (
+                    "Cancel Action"
+                    if is_t2
+                    else ("Dismiss" if is_rem else "Keep Speakers")
+                )
             overlay_draw.rounded_rectangle(
                 [bx0, by0, bx1, by1],
                 radius=19 * s,
@@ -1220,14 +1344,7 @@ class HudHubBridge:
                 rest_action = "toggle_screen_share"
         elif action in {"approve", "cancel"} and st.approval is not None:
             approved = action == "approve"
-            if st.approval.kind == "tier2":
-                payload = {"type": "tier2_response", "approved": approved}
-            else:
-                payload = {
-                    "type": "headphone_response",
-                    "approved": approved,
-                    "requestId": st.approval.request_id,
-                }
+            payload = build_approval_action_payload(st.approval, approved=approved)
         elif action == "high_contrast" and high_contrast_cb is not None:
             high_contrast_cb()
             return

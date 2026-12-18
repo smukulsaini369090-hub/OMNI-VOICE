@@ -53,6 +53,7 @@ class ModelArtifactSpec:
     min_bytes: int = 1024
     is_json: bool = False
     sha256: str | None = None
+    opt_in_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +81,7 @@ class ModelBootstrapReport:
     missingCount: int
     downloadedCount: int
     artifacts: tuple[ArtifactStatus, ...]
+    includeOptional: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Serialize report into a JSON-friendly dictionary."""
@@ -87,6 +89,7 @@ class ModelBootstrapReport:
             "ready": self.ready,
             "checkOnly": self.checkOnly,
             "skipPiper": self.skipPiper,
+            "includeOptional": self.includeOptional,
             "modelsDir": self.modelsDir,
             "missingCount": self.missingCount,
             "downloadedCount": self.downloadedCount,
@@ -153,6 +156,52 @@ MODEL_SPECS: Final[tuple[ModelArtifactSpec, ...]] = (
         min_bytes=64,
         is_json=True,
     ),
+    ModelArtifactSpec(
+        name="piper_hi_in_rohan_onnx",
+        relative_path="hi_IN-rohan-medium.onnx",
+        url=(
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
+            "hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx"
+        ),
+        optional=True,
+        min_bytes=1024,
+        sha256="e82106e40596a508ee0fabea75cdcd0386cb2a7df87a26e81aef9b08d79eb592",
+        opt_in_only=True,
+    ),
+    ModelArtifactSpec(
+        name="piper_hi_in_rohan_json",
+        relative_path="hi_IN-rohan-medium.onnx.json",
+        url=(
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
+            "hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx.json"
+        ),
+        optional=True,
+        min_bytes=64,
+        is_json=True,
+        sha256="1432f8a0649ffdd1ef43a78f2289028a5e2a9eecb9e4d3cb0071da26badc90ec",
+        opt_in_only=True,
+    ),
+    ModelArtifactSpec(
+        name="minilm_l6_v2_onnx",
+        relative_path="minilm/all-MiniLM-L6-v2-int8.onnx",
+        url=(
+            "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/"
+            "onnx/model_quantized.onnx"
+        ),
+        optional=True,
+        min_bytes=1024,
+        sha256="afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
+        opt_in_only=True,
+    ),
+    ModelArtifactSpec(
+        name="minilm_l6_v2_vocab",
+        relative_path="minilm/vocab.txt",
+        url="https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/vocab.txt",
+        optional=True,
+        min_bytes=1024,
+        sha256="07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+        opt_in_only=True,
+    ),
 )
 
 
@@ -191,11 +240,22 @@ def validate_model_url(raw_url: str) -> str:
     return cleaned
 
 
-def select_model_specs(*, skip_piper: bool = False) -> tuple[ModelArtifactSpec, ...]:
-    """Return active model specs respecting --skip-piper."""
-    if skip_piper:
-        return tuple(spec for spec in MODEL_SPECS if not spec.optional)
-    return MODEL_SPECS
+def select_model_specs(
+    *,
+    skip_piper: bool = False,
+    include_optional: bool = False,
+) -> tuple[ModelArtifactSpec, ...]:
+    """Return active model specs respecting --skip-piper and --include-optional."""
+    selected: list[ModelArtifactSpec] = []
+    for spec in MODEL_SPECS:
+        if spec.opt_in_only and not include_optional:
+            continue
+        if skip_piper and (
+            spec.name.startswith("piper_") or (not include_optional and spec.optional)
+        ):
+            continue
+        selected.append(spec)
+    return tuple(selected)
 
 
 def _resolve_safe_destination(models_dir: Path, relative_path: str) -> Path:
@@ -331,13 +391,14 @@ def ensure_models(
     models_dir: Path = _DEFAULT_MODELS_DIR,
     check_only: bool = False,
     skip_piper: bool = False,
+    include_optional: bool = False,
     force: bool = False,
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
     http_client: httpx.Client | None = None,
 ) -> ModelBootstrapReport:
     """Verify and optionally download ONNX models into models_dir."""
     resolved_dir = models_dir.resolve()
-    specs = select_model_specs(skip_piper=skip_piper)
+    specs = select_model_specs(skip_piper=skip_piper, include_optional=include_optional)
     statuses: list[ArtifactStatus] = []
     missing_count = 0
     downloaded_count = 0
@@ -429,6 +490,7 @@ def ensure_models(
         ready=missing_count == 0,
         checkOnly=check_only,
         skipPiper=skip_piper,
+        includeOptional=include_optional,
         modelsDir=str(resolved_dir),
         missingCount=missing_count,
         downloadedCount=downloaded_count,
@@ -458,7 +520,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-piper",
         action="store_true",
-        help="Skip optional Piper TTS voice model (en_US-lessac-medium.onnx + .json).",
+        help="Skip optional Piper TTS voice models (piper_*).",
+    )
+    parser.add_argument(
+        "--include-optional",
+        action="store_true",
+        help=(
+            "Include optional bilingual Hindi Piper (hi_IN-rohan-medium) and "
+            "MiniLM-L6-v2 INT8 embedding models."
+        ),
     )
     parser.add_argument(
         "--force",
@@ -482,6 +552,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         models_dir=args.models_dir,
         check_only=bool(args.check),
         skip_piper=bool(args.skip_piper),
+        include_optional=bool(args.include_optional),
         force=bool(args.force),
         timeout_seconds=float(args.timeout),
     )

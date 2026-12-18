@@ -200,6 +200,11 @@ class HubSettings(BaseModel):
     ollama_model: str = Field(default="llama3.2", min_length=1)
     whisper_model_size: str = Field(default="small", min_length=1)
     piper_model_path: Path | None = Field(default=None)
+    piper_hi_model_path: Path | None = Field(default=None)
+    minilm_model_path: Path | None = Field(default=None)
+    minilm_vocab_path: Path | None = Field(default=None)
+    knowledge_max_file_bytes: int = Field(default=5_242_880, ge=1024, le=52_428_800)
+    knowledge_max_pdf_pages: int = Field(default=100, ge=1, le=1000)
     kokoro_model_path: Path | None = Field(default=None)
     kokoro_voices_path: Path | None = Field(default=None)
     kokoro_voice: str = Field(default="af_heart", min_length=1, max_length=64)
@@ -325,6 +330,34 @@ class HubSettings(BaseModel):
             if piper_raw
             else _discover_default_model_file(Path("models/en_US-lessac-medium.onnx"))
         )
+        piper_hi_raw = (
+            os.environ.get("OMNI_PIPER_HI_MODEL_PATH")
+            or os.environ.get("PIPER_HI_MODEL_PATH")
+            or ""
+        ).strip()
+        piper_hi_path = (
+            Path(piper_hi_raw)
+            if piper_hi_raw
+            else _discover_default_model_file(Path("models/hi_IN-rohan-medium.onnx"))
+        )
+        minilm_model_raw = (os.environ.get("OMNI_MINILM_MODEL_PATH") or "").strip()
+        minilm_model_path = (
+            Path(minilm_model_raw)
+            if minilm_model_raw
+            else _discover_default_model_file(Path("models/minilm/all-MiniLM-L6-v2-int8.onnx"))
+        )
+        minilm_vocab_raw = (os.environ.get("OMNI_MINILM_VOCAB_PATH") or "").strip()
+        minilm_vocab_path = (
+            Path(minilm_vocab_raw)
+            if minilm_vocab_raw
+            else _discover_default_model_file(Path("models/minilm/vocab.txt"))
+        )
+        knowledge_max_file_bytes = int(
+            _env_or_default("OMNI_KNOWLEDGE_MAX_FILE_BYTES", "5242880")
+        )
+        knowledge_max_pdf_pages = int(
+            _env_or_default("OMNI_KNOWLEDGE_MAX_PDF_PAGES", "100")
+        )
         kokoro_model_raw = (os.environ.get("OMNI_KOKORO_MODEL_PATH") or "").strip()
         kokoro_model_path = (
             Path(kokoro_model_raw)
@@ -433,6 +466,11 @@ class HubSettings(BaseModel):
             ollama_model=ollama_model,
             whisper_model_size=whisper_size,
             piper_model_path=piper_path,
+            piper_hi_model_path=piper_hi_path,
+            minilm_model_path=minilm_model_path,
+            minilm_vocab_path=minilm_vocab_path,
+            knowledge_max_file_bytes=knowledge_max_file_bytes,
+            knowledge_max_pdf_pages=knowledge_max_pdf_pages,
             kokoro_model_path=kokoro_model_path,
             kokoro_voices_path=kokoro_voices_path,
             kokoro_voice=kokoro_voice,

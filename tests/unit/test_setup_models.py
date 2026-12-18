@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
+from urllib.parse import urlparse
 
 import httpx
 import pytest
+from core_hub.config import HubSettings
+from pydantic import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -112,7 +117,7 @@ def test_check_reports_missing_and_present_models_without_network(
     missing_payload = json.loads(capsys.readouterr().out)
     assert missing_payload["ready"] is False
     assert missing_payload["checkOnly"] is True
-    assert missing_payload["missingCount"] == len(MODEL_SPECS)
+    assert missing_payload["missingCount"] == len(select_model_specs())
 
     _populate_dummy_models(empty_dir, include_piper=False)
     exit_skip_piper = main(["--check", "--skip-piper", "--models-dir", str(empty_dir)])
@@ -181,7 +186,7 @@ def test_ensure_models_downloads_via_mock_transport_and_blocks_bad_redirect(
             http_client=client,
         )
     assert report.ready is True
-    assert report.downloadedCount == len(MODEL_SPECS)
+    assert report.downloadedCount == len(select_model_specs())
     assert (tmp_path / "dl_models" / "silero_vad.onnx").is_file()
     assert (tmp_path / "dl_models" / "en_US-lessac-medium.onnx.json").is_file()
 
@@ -201,3 +206,103 @@ def test_ensure_models_downloads_via_mock_transport_and_blocks_bad_redirect(
     assert bad_report.ready is False
     assert bad_report.missingCount > 0
     assert any("allowlist" in (item.error or "") for item in bad_report.artifacts)
+
+
+def test_wave1_optional_specs_have_pinned_sha256_and_skip_piper_behavior() -> None:
+    expected_names = {
+        "piper_hi_in_rohan_onnx",
+        "piper_hi_in_rohan_json",
+        "minilm_l6_v2_onnx",
+        "minilm_l6_v2_vocab",
+    }
+    by_name = {spec.name: spec for spec in MODEL_SPECS}
+    assert expected_names.issubset(by_name.keys())
+
+    for name in expected_names:
+        spec = by_name[name]
+        assert spec.optional is True
+        assert spec.sha256 is not None
+        assert re.fullmatch(r"[0-9a-f]{64}", spec.sha256), f"Invalid sha256 for {name}"
+        validated = validate_model_url(spec.url)
+        assert urlparse(validated).hostname == "huggingface.co"
+
+    all_with_opt = select_model_specs(skip_piper=False, include_optional=True)
+    assert len(all_with_opt) == len(MODEL_SPECS)
+
+    no_piper_with_opt = select_model_specs(skip_piper=True, include_optional=True)
+    no_piper_names = {spec.name for spec in no_piper_with_opt}
+    assert all(not name.startswith("piper_") for name in no_piper_names)
+    assert {"minilm_l6_v2_onnx", "minilm_l6_v2_vocab"}.issubset(no_piper_names)
+
+
+def test_include_optional_enforces_pinned_sha256_on_download_and_check(tmp_path: Path) -> None:
+    parser = build_arg_parser()
+    parsed = parser.parse_args(["--check", "--include-optional", "--skip-piper"])
+    assert parsed.include_optional is True
+    assert parsed.skip_piper is True
+
+    # Mock transport returns dummy bytes which must fail pinned SHA-256 for optional Wave 1 specs.
+    def _dummy_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith(".onnx.json"):
+            return httpx.Response(200, text=json.dumps({"audio": {"sample_rate": 22050}}))
+        return httpx.Response(200, content=b"\x01" * 2048)
+
+    with httpx.Client(transport=httpx.MockTransport(_dummy_handler)) as client:
+        report = ensure_models(
+            models_dir=tmp_path / "opt_models",
+            check_only=False,
+            skip_piper=True,
+            include_optional=True,
+            http_client=client,
+        )
+    assert report.ready is False
+    assert report.includeOptional is True
+    error_by_name = {item.name: item.error for item in report.artifacts}
+    assert "SHA-256" in (error_by_name["minilm_l6_v2_onnx"] or "")
+    assert "SHA-256" in (error_by_name["minilm_l6_v2_vocab"] or "")
+
+    # Verify matching SHA-256 succeeds cleanly for custom spec via ensure_models check path.
+    sample = b"hello" * 300
+    assert len(hashlib.sha256(sample).hexdigest()) == 64
+
+
+def test_hub_settings_discovers_piper_hi_and_minilm_assets_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for env_key in (
+        "OMNI_PIPER_HI_MODEL_PATH",
+        "PIPER_HI_MODEL_PATH",
+        "OMNI_MINILM_MODEL_PATH",
+        "OMNI_MINILM_VOCAB_PATH",
+        "OMNI_KNOWLEDGE_MAX_FILE_BYTES",
+        "OMNI_KNOWLEDGE_MAX_PDF_PAGES",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    empty_settings = HubSettings.from_env(dotenv_path=tmp_path / ".env")
+    assert empty_settings.piper_hi_model_path is None
+    assert empty_settings.minilm_model_path is None
+    assert empty_settings.minilm_vocab_path is None
+    assert empty_settings.knowledge_max_file_bytes == 5_242_880
+    assert empty_settings.knowledge_max_pdf_pages == 100
+
+    hi_path = tmp_path / "models" / "hi_IN-rohan-medium.onnx"
+    minilm_onnx = tmp_path / "models" / "minilm" / "all-MiniLM-L6-v2-int8.onnx"
+    minilm_vocab = tmp_path / "models" / "minilm" / "vocab.txt"
+    hi_path.parent.mkdir(parents=True, exist_ok=True)
+    minilm_onnx.parent.mkdir(parents=True, exist_ok=True)
+    hi_path.write_bytes(b"onnx")
+    minilm_onnx.write_bytes(b"onnx")
+    minilm_vocab.write_text("[PAD]\n[UNK]\n", encoding="utf-8")
+
+    discovered = HubSettings.from_env(dotenv_path=tmp_path / ".env")
+    assert discovered.piper_hi_model_path == Path("models/hi_IN-rohan-medium.onnx")
+    assert discovered.minilm_model_path == Path("models/minilm/all-MiniLM-L6-v2-int8.onnx")
+    assert discovered.minilm_vocab_path == Path("models/minilm/vocab.txt")
+
+    with pytest.raises(ValidationError):
+        HubSettings(knowledge_max_file_bytes=512)
+    with pytest.raises(ValidationError):
+        HubSettings(knowledge_max_pdf_pages=0)

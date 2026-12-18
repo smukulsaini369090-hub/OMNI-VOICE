@@ -85,6 +85,31 @@ _EXPLICIT_SCREEN_OR_TYPE_RE = re.compile(
     r"(?is)\b(?:type|likho|click|find|dhundh|browse|google|youtube)\b"
 )
 _MODEL_OR_ENGINE_TERM_RE = re.compile(r"(?is)\b(?:model|gemini|ollama|jv9|llama|qwen)\b")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?।\n,;])\s+")
+_OLLAMA_ALARM_INTENT_RE = re.compile(
+    r"(?is)\b(?:alarm|timer|remind|reminder|snooze|dismiss|band|stop|baje|ghant|min|minute|"
+    r"subah|shaam|raat|kal|daily|schedule|yaad)\b"
+)
+_OLLAMA_KNOWLEDGE_INTENT_RE = re.compile(
+    r"(?is)\b(?:doc|docs|document|file|pdf|docx|resume|notes|folder|knowledge|padh|search my|"
+    r"local|index|reindex)\b"
+)
+_OLLAMA_ROUTINE_INTENT_RE = re.compile(
+    r"(?is)\b(?:routine|mode|macro|coding|morning|focus|banao|save|list|enable|disable)\b"
+)
+_OLLAMA_MEDIA_BROWSER_INTENT_RE = re.compile(
+    r"(?is)\b(?:youtube|song|gaana|music|video|play|pause|next|prev|tab|browser|brave|chrome|"
+    r"history|bookmark|private|close|band|volume|mute)\b"
+)
+_OLLAMA_VISION_INPUT_INTENT_RE = re.compile(
+    r"(?is)\b(?:screen|dekh|read|click|type|likho|paste|copy|clipboard|scroll|snap|alt|enter|"
+    r"window|search|dhundh|inspect|find)\b"
+)
+_OLLAMA_INFO_SPOKE_INTENT_RE = re.compile(
+    r"(?is)\b(?:news|weather|mausam|taaza|khabar|notif|message|whatsapp|phone|android|mobile|"
+    r"device|spoke|battery|power|wifi|bluetooth|airplane|hotspot|dnd|night light|dark)\b"
+)
 
 
 def _is_model_switch_intent(user_text: str) -> bool:
@@ -100,7 +125,7 @@ def _is_model_switch_intent(user_text: str) -> bool:
 
 def _build_offline_model_switch_reply(model_name: str) -> str:
     """Explain active Local Ollama fallback mode clearly without invoking ui.search."""
-    active = sanitize_speech_first_reply(model_name or "qwen2.5:3b")
+    active = sanitize_speech_first_reply(model_name or "llama3.2")
     return (
         f"Abhi main Local Ollama ({active}) offline fallback mode mein hoon; voice se AI model "
         "switch nahi hota. Cloud Gemini Live aur Local Ollama ke beech switch karne ke liye "
@@ -290,6 +315,68 @@ def format_tool_result_for_speech(
             state_word = "enabled" if action == "enable" else "disabled"
             return f"Routine {rname} {state_word}."
         return "Updated voice routines."
+
+    if tool_name == "reminder.manage":
+        action = str(data.get("action") or "")
+        rem = data.get("reminder")
+        rem_dict = rem if isinstance(rem, dict) else {}
+        kind_word = sanitize_speech_first_reply(str(rem_dict.get("kind") or "reminder")).lower()
+        raw_title = rem_dict.get("title") or data.get("title") or ""
+        title_word = sanitize_speech_first_reply(str(raw_title))
+        hhmm = sanitize_speech_first_reply(str(rem_dict.get("localTimeHhmm") or ""))
+        summary = sanitize_speech_first_reply(str(data.get("scheduleSummary") or ""))
+        if action == "create":
+            if hhmm and hhmm != "Done.":
+                return sanitize_speech_first_reply(
+                    f"Set {kind_word} {title_word} for {hhmm}."
+                )
+            if summary and summary != "Done.":
+                return sanitize_speech_first_reply(
+                    f"Set {kind_word} {title_word} {summary}."
+                )
+            return f"Scheduled your {kind_word}."
+        if action == "list":
+            cnt = int(data.get("count") or 0)
+            if cnt == 0:
+                return "You have no active alarms or reminders."
+            return f"You have {cnt} active alarm or reminder{'s' if cnt != 1 else ''}."
+        if action == "snooze":
+            mins = int(data.get("snoozeMinutes") or 5)
+            return f"Snoozed {kind_word} for {mins} minutes."
+        if action == "dismiss":
+            return f"Dismissed {kind_word}."
+        if action == "cancel":
+            return "Canceled the reminder."
+        if action in {"pause", "resume"}:
+            state_word = "Paused" if action == "pause" else "Resumed"
+            return f"{state_word} your {kind_word}."
+        return "Updated your reminders."
+
+    if tool_name == "knowledge.query":
+        matches = data.get("matches")
+        cnt = len(matches) if isinstance(matches, list) else int(data.get("count") or 0)
+        if cnt <= 0 or not isinstance(matches, list):
+            return "I could not find matching notes in your local documents."
+        top = matches[0] if isinstance(matches[0], dict) else {}
+        excerpt = sanitize_speech_first_reply(str(top.get("quarantinedSnippet") or ""))
+        if excerpt and excerpt != "Done.":
+            return f"Found {cnt} matching note{'s' if cnt != 1 else ''}: {excerpt[:180]}"
+        return f"Found {cnt} matching local document note{'s' if cnt != 1 else ''}."
+
+    if tool_name == "knowledge.manage":
+        action = str(data.get("action") or "status")
+        if action == "reindex":
+            indexed = int(data.get("filesIndexed") or 0)
+            chunks = int(data.get("chunksWritten") or 0)
+            return f"Indexed {indexed} file{'s' if indexed != 1 else ''} into {chunks} chunks."
+        if action == "add_source":
+            indexed = int(data.get("filesIndexed") or 0)
+            return f"Added folder and indexed {indexed} file{'s' if indexed != 1 else ''}."
+        if action == "remove_source":
+            return "Removed folder from your local knowledge index."
+        chunks_total = int(data.get("chunks_count") or data.get("chunksCount") or 0)
+        docs_total = int(data.get("documents_count") or data.get("documentsCount") or 0)
+        return f"Local knowledge index has {docs_total} documents and {chunks_total} chunks."
 
     if tool_name == "clipboard.manage":
         return "Clipboard updated."
@@ -970,6 +1057,91 @@ class OllamaLlmBackend:
         tools.extend(build_hub_ollama_tools())
         return tools
 
+    @staticmethod
+    def _compact_schema_node(node: Any) -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for key, val in node.items():
+                if key in {"title", "default", "additionalProperties"}:
+                    continue
+                if key == "description" and isinstance(val, str):
+                    out[key] = val[:72]
+                    continue
+                out[key] = OllamaLlmBackend._compact_schema_node(val)
+            return out
+        if isinstance(node, list):
+            return [OllamaLlmBackend._compact_schema_node(item) for item in node]
+        return node
+
+    @classmethod
+    def _select_tools_for_utterance(
+        cls,
+        user_text: str,
+        *,
+        include_target_platform: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Select a compact intent-relevant tool slice staying safely under num_ctx=4096."""
+        cleaned = str(user_text or "").strip()
+        selected_names: set[str] = {
+            "app.launch",
+            "system.volume_brightness",
+            "system.control_center",
+            "memory.remember",
+            "memory.recall",
+            "reminder.manage",
+        }
+        if _OLLAMA_ALARM_INTENT_RE.search(cleaned):
+            selected_names.update({"reminder.manage", "routine.run"})
+        if _OLLAMA_KNOWLEDGE_INTENT_RE.search(cleaned):
+            selected_names.update({"knowledge.query", "knowledge.manage", "file.search"})
+        if _OLLAMA_ROUTINE_INTENT_RE.search(cleaned):
+            selected_names.update({"routine.run", "routine.manage"})
+        if _OLLAMA_MEDIA_BROWSER_INTENT_RE.search(cleaned):
+            selected_names.update({"browser.control", "media.control", "app.focus"})
+        if _OLLAMA_VISION_INPUT_INTENT_RE.search(cleaned):
+            selected_names.update(
+                {
+                    "screen.capture_safe",
+                    "screen.find_text",
+                    "ui.inspect",
+                    "ui.search",
+                    "ui.click",
+                    "input.dictate",
+                    "input.shortcut",
+                    "input.scroll",
+                    "clipboard.manage",
+                }
+            )
+        if _OLLAMA_INFO_SPOKE_INTENT_RE.search(cleaned):
+            selected_names.update(
+                {
+                    "news.briefing",
+                    "notifications.triage",
+                    "system.power",
+                    "system.control_center",
+                    "device.list_spokes",
+                }
+            )
+
+        all_tools = cls._build_ollama_tools(include_target_platform=include_target_platform)
+        compacted: list[dict[str, Any]] = []
+        for entry in all_tools:
+            fn = entry.get("function", {})
+            fname = str(fn.get("name") or "")
+            if fname not in selected_names:
+                continue
+            compacted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": fname,
+                        "description": str(fn.get("description") or "")[:96],
+                        "parameters": cls._compact_schema_node(dict(fn.get("parameters") or {})),
+                    },
+                }
+            )
+        return compacted
+
     async def propose_tool_or_reply(
         self,
         user_text: str,
@@ -1014,7 +1186,7 @@ class OllamaLlmBackend:
             "keep_alive": "15m",
             "options": {"num_ctx": 4096},
             "messages": messages,
-            "tools": self._build_ollama_tools(),
+            "tools": self._select_tools_for_utterance(user_text),
         }
 
         client = self._external_client or httpx.AsyncClient(timeout=self._timeout_s)
@@ -1104,7 +1276,7 @@ def _read_piper_sample_rate(model_path: Path | None) -> int:
 
 
 class PiperTtsBackend:
-    """Local 24 kHz PCM Piper TTS backend with Windows SAPI offline synthesis fallback."""
+    """Local 24 kHz PCM Piper TTS backend (in-process PiperVoice -> CLI -> SAPI fallback)."""
 
     def __init__(
         self,
@@ -1112,12 +1284,16 @@ class PiperTtsBackend:
         model_path: Path | None = None,
         synthesize_fn: Callable[[str], bytes | Awaitable[bytes]] | None = None,
         enable_windows_sapi: bool = True,
+        voice_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self._model_path = model_path
         self._synthesize_fn = synthesize_fn
         self._enable_windows_sapi = enable_windows_sapi
+        self._voice_factory = voice_factory
         self._piper_exe: str | None = _resolve_piper_executable()
         self._source_sample_rate: int = _read_piper_sample_rate(model_path)
+        self._piper_voice: Any | None = None
+        self._load_lock = threading.Lock()
 
     @property
     def source_sample_rate(self) -> int:
@@ -1126,16 +1302,59 @@ class PiperTtsBackend:
 
     @property
     def available(self) -> bool:
-        """Return True if an injected synthesizer, Piper binary+model, or Windows SAPI is ready."""
-        if self._synthesize_fn is not None:
+        """Return True if injected, in-process PiperVoice + model, CLI, or Windows SAPI is ready."""
+        if self._synthesize_fn is not None or self._voice_factory is not None:
             return True
         if (
-            self._piper_exe is not None
-            and self._model_path is not None
+            self._model_path is not None
             and self._model_path.is_file()
+            and (self._piper_exe is not None or _has_importable_module("piper.voice"))
         ):
             return True
         return self._enable_windows_sapi and sys.platform.startswith("win")
+
+    def _synthesize_in_process_sync(self, text: str) -> bytes:
+        if self._model_path is None or not self._model_path.is_file():
+            return b""
+        # Dummy 4-byte placeholder test fixtures stay cleanly delegated to subprocess/fallback.
+        if self._voice_factory is None and self._model_path.stat().st_size < 64:
+            return b""
+        with self._load_lock:
+            if self._piper_voice is None:
+                if self._voice_factory is not None:
+                    self._piper_voice = self._voice_factory(self._model_path)
+                else:
+                    piper_voice_mod: Any = importlib.import_module("piper.voice")
+                    cfg_path = Path(f"{self._model_path}.json")
+                    self._piper_voice = piper_voice_mod.PiperVoice.load(
+                        self._model_path,
+                        config_path=cfg_path if cfg_path.is_file() else None,
+                    )
+            voice = self._piper_voice
+
+        pcm_parts: list[bytes] = []
+        chunk_sr = self._source_sample_rate
+        for audio_chunk in voice.synthesize(text):
+            chunk_sr = int(getattr(audio_chunk, "sample_rate", chunk_sr) or chunk_sr)
+            raw_bytes = getattr(audio_chunk, "audio_int16_bytes", None)
+            if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                even_part = bytes(raw_bytes[: len(raw_bytes) & ~1])
+                if even_part:
+                    pcm_parts.append(even_part)
+                continue
+            raw_float = getattr(audio_chunk, "audio_float_array", None)
+            if raw_float is not None:
+                pcm_parts.append(
+                    _pcm16_output_from_normalized_float32(raw_float, OUTPUT_SAMPLE_RATE)
+                )
+                chunk_sr = OUTPUT_SAMPLE_RATE
+
+        combined = b"".join(pcm_parts)
+        if not combined:
+            return b""
+        if chunk_sr != OUTPUT_SAMPLE_RATE:
+            return resample_pcm16(combined, chunk_sr, OUTPUT_SAMPLE_RATE)
+        return combined
 
     @staticmethod
     def _synthesize_windows_sapi_sync(text: str) -> bytes:
@@ -1174,6 +1393,16 @@ class PiperTtsBackend:
             if inspect.isawaitable(out):
                 return await out
             return out
+
+        if self._model_path is not None and self._model_path.is_file() and (
+            self._voice_factory is not None or _has_importable_module("piper.voice")
+        ):
+            try:
+                inproc_pcm = await asyncio.to_thread(self._synthesize_in_process_sync, text)
+                if inproc_pcm:
+                    return inproc_pcm
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("piper_tts.in_process_failed_fallback", error=str(exc))
 
         if self._piper_exe and self._model_path and self._model_path.is_file():
             proc = await asyncio.create_subprocess_exec(
@@ -1218,8 +1447,93 @@ class PiperTtsBackend:
         return silence_frame(OUTPUT_FRAME_BYTES) * frame_count
 
     def close(self) -> None:
-        """Release Piper TTS metadata references cleanly."""
+        """Release cached in-process PiperVoice and accelerator memory cleanly."""
+        with self._load_lock:
+            self._piper_voice = None
         _release_accelerator_memory()
+
+
+class BilingualPiperTtsRouter:
+    """Routes Devanagari clauses to hi_IN Piper and Latin clauses to en_US Piper seamlessly."""
+
+    def __init__(
+        self,
+        *,
+        en_backend: PiperTtsBackend | None = None,
+        hi_backend: PiperTtsBackend | None = None,
+    ) -> None:
+        self._en_backend = en_backend or PiperTtsBackend()
+        self._hi_backend = hi_backend
+
+    @property
+    def en_backend(self) -> PiperTtsBackend:
+        """Primary English Piper/SAPI backend."""
+        return self._en_backend
+
+    @property
+    def hi_backend(self) -> PiperTtsBackend | None:
+        """Optional Hindi Devanagari Piper backend."""
+        return self._hi_backend
+
+    @property
+    def hindi_available(self) -> bool:
+        """Return True when a dedicated Hindi Devanagari Piper model is ready."""
+        return (
+            self._hi_backend is not None
+            and self._hi_backend._model_path is not None
+            and self._hi_backend._model_path.is_file()
+            and self._hi_backend.available
+        )
+
+    @property
+    def available(self) -> bool:
+        """Return True when either English or Hindi Piper backend is ready."""
+        return bool(self._en_backend.available or self.hindi_available)
+
+    @staticmethod
+    def _split_bilingual_clauses(text: str) -> list[tuple[bool, str]]:
+        clean = str(text or "").strip()
+        if not clean:
+            return []
+        raw_parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(clean) if p and p.strip()]
+        if not raw_parts:
+            return [(_DEVANAGARI_RE.search(clean) is not None, clean)]
+        grouped: list[tuple[bool, str]] = []
+        for part in raw_parts:
+            has_dev = _DEVANAGARI_RE.search(part) is not None
+            if grouped and grouped[-1][0] == has_dev:
+                grouped[-1] = (has_dev, f"{grouped[-1][1]} {part}")
+            else:
+                grouped.append((has_dev, part))
+        return grouped
+
+    async def synthesize(self, text: str) -> bytes:
+        """Synthesize 24 kHz mono PCM, splitting Hindi Devanagari vs English clauses."""
+        clauses = self._split_bilingual_clauses(text)
+        if not clauses:
+            return silence_frame(OUTPUT_FRAME_BYTES)
+
+        hi_backend = self._hi_backend
+        if not self.hindi_available or hi_backend is None:
+            pcm = await self._en_backend.synthesize(text)
+            return pcm[: len(pcm) & ~1]
+
+        chunks: list[bytes] = []
+        for is_hindi_clause, clause_text in clauses:
+            target = hi_backend if is_hindi_clause else self._en_backend
+            raw = await target.synthesize(clause_text)
+            if is_hindi_clause and not raw:
+                raw = await self._en_backend.synthesize(clause_text)
+            if raw:
+                chunks.append(raw[: len(raw) & ~1])
+        combined = b"".join(chunks)
+        return combined if combined else silence_frame(OUTPUT_FRAME_BYTES)
+
+    def close(self) -> None:
+        """Close underlying English and Hindi Piper backends."""
+        self._en_backend.close()
+        if self._hi_backend is not None:
+            self._hi_backend.close()
 
 
 class KokoroOnnxTtsBackend:
@@ -1441,18 +1755,20 @@ class SherpaOnnxTtsBackend:
 
 
 class UnifiedOfflineTtsBackend:
-    """Cascading 24 kHz local TTS: Kokoro-ONNX -> Sherpa-ONNX -> Piper/Windows SAPI."""
+    """Cascading 24 kHz local TTS: Kokoro-ONNX -> Sherpa-ONNX -> Bilingual Piper/SAPI."""
 
     def __init__(
         self,
         *,
         kokoro_backend: KokoroOnnxTtsBackend | None = None,
         sherpa_backend: SherpaOnnxTtsBackend | None = None,
-        piper_backend: PiperTtsBackend | None = None,
+        piper_backend: PiperTtsBackend | BilingualPiperTtsRouter | None = None,
     ) -> None:
         self._kokoro_backend = kokoro_backend
         self._sherpa_backend = sherpa_backend
-        self._piper_backend = piper_backend or PiperTtsBackend()
+        self._piper_backend: PiperTtsBackend | BilingualPiperTtsRouter = (
+            piper_backend or PiperTtsBackend()
+        )
 
     @property
     def available(self) -> bool:
@@ -1521,6 +1837,18 @@ class OfflineCircuitBreaker:
             base_url=settings.ollama_base_url,
             model=settings.ollama_model,
         )
+        en_piper = PiperTtsBackend(model_path=settings.piper_model_path)
+        piper_or_bilingual: PiperTtsBackend | BilingualPiperTtsRouter = (
+            BilingualPiperTtsRouter(
+                en_backend=en_piper,
+                hi_backend=PiperTtsBackend(
+                    model_path=settings.piper_hi_model_path,
+                    enable_windows_sapi=False,
+                ),
+            )
+            if settings.piper_hi_model_path is not None
+            else en_piper
+        )
         self._tts_backend: TtsBackend = tts_backend or UnifiedOfflineTtsBackend(
             kokoro_backend=KokoroOnnxTtsBackend(
                 model_path=settings.kokoro_model_path,
@@ -1531,7 +1859,7 @@ class OfflineCircuitBreaker:
                 model_dir=settings.sherpa_tts_dir,
                 provider=settings.offline_tts_provider,
             ),
-            piper_backend=PiperTtsBackend(model_path=settings.piper_model_path),
+            piper_backend=piper_or_bilingual,
         )
         self._clock = clock
         self._recovery_cooldown_s = max(1.0, recovery_cooldown_s)
@@ -1564,6 +1892,16 @@ class OfflineCircuitBreaker:
     def trip_reason(self) -> str | None:
         """Diagnostic reason for the most recent OPEN transition."""
         return self._trip_reason
+
+    @property
+    def hindi_tts_available(self) -> bool:
+        """Return True if Hindi Devanagari Piper TTS is configured and available."""
+        direct = getattr(self._tts_backend, "hindi_available", None)
+        if isinstance(direct, bool):
+            return direct
+        piper_nested = getattr(self._tts_backend, "_piper_backend", None)
+        nested_val = getattr(piper_nested, "hindi_available", None)
+        return bool(nested_val) if isinstance(nested_val, bool) else False
 
     def trip(self, reason: str) -> None:
         """Force transition to OPEN state."""
@@ -1668,6 +2006,8 @@ class OfflineCircuitBreaker:
         memory_store: AsyncSQLiteMemoryStore | None = None,
         routine_runner: Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]] | None = None,
         spokes_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
+        knowledge_store: Any | None = None,
+        reminder_scheduler: Any | None = None,
     ) -> OfflineTurnResult:
         """Run offline STT -> Ollama -> PolicyEngine -> McpRouter -> Piper TTS turn."""
         if transcript_override is not None:
@@ -1881,6 +2221,8 @@ class OfflineCircuitBreaker:
                         policy_engine=policy_engine,
                         routine_runner=effective_routine_runner,
                         spokes_provider=spokes_provider,
+                        knowledge_store=knowledge_store,
+                        reminder_scheduler=reminder_scheduler,
                     )
                 else:
                     policy_req = PolicyEvaluationRequest(

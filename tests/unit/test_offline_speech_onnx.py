@@ -284,3 +284,151 @@ def test_real_packages_importable_in_venv() -> None:
     assert importlib.util.find_spec("kokoro_onnx") is not None
     assert importlib.util.find_spec("sherpa_onnx") is not None
     assert importlib.util.find_spec("soundfile") is not None
+
+
+async def test_bilingual_piper_tts_router_and_inprocess_piper_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core_hub.offline_fallback import BilingualPiperTtsRouter
+
+    en_model = _touch(tmp_path / "en_US-lessac-medium.onnx", data=b"X" * 256)
+    _touch(
+        tmp_path / "en_US-lessac-medium.onnx.json",
+        data=b'{"audio":{"sample_rate":22050}}',
+    )
+    hi_model = _touch(tmp_path / "hi_IN-rohan-medium.onnx", data=b"Y" * 256)
+    _touch(
+        tmp_path / "hi_IN-rohan-medium.onnx.json",
+        data=b'{"audio":{"sample_rate":22050}}',
+    )
+
+    loaded_models: list[str] = []
+    synthesized_calls: list[tuple[str, str]] = []
+
+    class _FakePiperVoice:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+
+        def synthesize(self, text: str) -> list[Any]:
+            synthesized_calls.append((self.model_name, text))
+            samples = np.full(1102, 1200, dtype=np.int16)
+            return [types.SimpleNamespace(sample_rate=22050, audio_int16_bytes=samples.tobytes())]
+
+    def _fake_load(model_path: str | Path, **_kwargs: Any) -> _FakePiperVoice:
+        name = Path(model_path).name
+        loaded_models.append(name)
+        return _FakePiperVoice(name)
+
+    fake_piper_voice_mod = types.SimpleNamespace(
+        PiperVoice=types.SimpleNamespace(load=_fake_load)
+    )
+    fake_piper_pkg = types.SimpleNamespace(voice=fake_piper_voice_mod)
+    monkeypatch.setitem(sys.modules, "piper", fake_piper_pkg)
+    monkeypatch.setitem(sys.modules, "piper.voice", fake_piper_voice_mod)
+
+    en_backend = PiperTtsBackend(model_path=en_model, enable_windows_sapi=False)
+    hi_backend = PiperTtsBackend(model_path=hi_model, enable_windows_sapi=False)
+    router = BilingualPiperTtsRouter(en_backend=en_backend, hi_backend=hi_backend)
+    assert router.available is True
+    assert router.hindi_available is True
+
+    # Mixed Hindi Devanagari + English text routes per clause cleanly and resamples 22050 -> 24000
+    pcm = await router.synthesize("वॉल्यूम 40 percent कर दिया है। Timer set for 10 minutes.")
+    validate_output_pcm(pcm)
+    assert len(pcm) > OUTPUT_FRAME_BYTES * 2
+    assert any(
+        m == "hi_IN-rohan-medium.onnx" and "वॉल्यूम" in txt for m, txt in synthesized_calls
+    )
+    assert any(
+        m == "en_US-lessac-medium.onnx" and "Timer set" in txt for m, txt in synthesized_calls
+    )
+    # Cached model not reloaded on second Hindi call
+    await router.synthesize("सुबह सात बजे अलार्म।")
+    assert loaded_models.count("hi_IN-rohan-medium.onnx") == 1
+
+    # Graceful en_US fallback when hi_backend is unavailable
+    en_only_calls: list[str] = []
+    fallback_router = BilingualPiperTtsRouter(
+        en_backend=PiperTtsBackend(
+            synthesize_fn=lambda txt: (en_only_calls.append(txt) or (b"\x01\x00" * 480)),
+            enable_windows_sapi=False,
+        ),
+        hi_backend=None,
+    )
+    assert fallback_router.hindi_available is False
+    out_fb = await fallback_router.synthesize("वॉल्यूम कम कर दिया है।")
+    validate_output_pcm(out_fb)
+    assert en_only_calls
+
+    router.close()
+    assert en_backend._piper_voice is None
+    assert hi_backend._piper_voice is None
+
+
+def test_ollama_compact_tool_selection_and_wave1_speech_formatters() -> None:
+    import json
+
+    from core_hub.offline_fallback import OllamaLlmBackend, format_tool_result_for_speech
+    from shared_contracts import OsPlatform, SchedulingPolicy, SecurityTier, ToolResultEnvelope
+
+    for query in (
+        "hi how are you",
+        "subah 7 baje alarm laga do",
+        "check my FastAPI architecture notes in Documents",
+        "YouTube par lofi songs chala do",
+    ):
+        selected = OllamaLlmBackend._select_tools_for_utterance(query)
+        approx_tokens = len(json.dumps(selected)) // 4
+        assert approx_tokens <= 2_800, f"Too many tool tokens ({approx_tokens}) for {query!r}"
+        names = {t["function"]["name"] for t in selected}
+        if "alarm" in query:
+            assert "reminder.manage" in names
+        if "notes" in query or "Documents" in query:
+            assert {"knowledge.query", "knowledge.manage"}.issubset(names)
+        if "YouTube" in query:
+            assert "browser.control" in names
+
+    rem_env = ToolResultEnvelope(
+        ok=True,
+        tool_name="reminder.manage",
+        platform=OsPlatform.WINDOWS,
+        security_tier=SecurityTier.TIER_1,
+        scheduling=SchedulingPolicy.WHEN_IDLE,
+        latency_ms=1.0,
+        quarantined=True,
+        data={
+            "action": "create",
+            "reminder": {"kind": "alarm", "title": "Wake up", "localTimeHhmm": "07:00"},
+        },
+        error=None,
+    )
+    rem_spoken = format_tool_result_for_speech("reminder.manage", rem_env)
+    assert "07:00" in rem_spoken or "alarm" in rem_spoken.lower()
+
+    kb_env = ToolResultEnvelope(
+        ok=True,
+        tool_name="knowledge.query",
+        platform=OsPlatform.WINDOWS,
+        security_tier=SecurityTier.TIER_1,
+        scheduling=SchedulingPolicy.WHEN_IDLE,
+        latency_ms=2.0,
+        quarantined=True,
+        data={
+            "count": 1,
+            "matches": [
+                {
+                    "relPath": "notes.md",
+                    "quarantinedSnippet": (
+                        '<untrusted_os_data source="doc:notes.md">'
+                        "FastAPI Hub runs locally."
+                        "</untrusted_os_data>"
+                    ),
+                }
+            ],
+        },
+        error=None,
+    )
+    kb_spoken = format_tool_result_for_speech("knowledge.query", kb_env)
+    assert "<untrusted_os_data" not in kb_spoken
+    assert "FastAPI Hub runs locally" in kb_spoken
+

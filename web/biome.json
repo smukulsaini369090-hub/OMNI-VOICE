@@ -4,7 +4,7 @@
     "enabled": false
   },
   "files": {
-    "includes": ["src/**", "tests/**", "!**/.next", "!**/node_modules"]
+    "includes": ["src/**", "tests/**", "e2e/**", "playwright.config.ts", "!**/.next", "!**/node_modules", "!**/test-results", "!**/playwright-report"]
   },
   "formatter": {
     "enabled": true,

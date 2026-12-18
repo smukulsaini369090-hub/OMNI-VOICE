@@ -31,7 +31,7 @@ cp .env.example .env
 
 ## 2. Engineering & Security Standards
 
-All contributions must comply with [`GEMINI.md`](GEMINI.md) and [`SECURITY_MATRIX.md`](SECURITY_MATRIX.md):
+All contributions must comply with [`.agents/rules/omnivoice-context.md`](.agents/rules/omnivoice-context.md) and [`SECURITY_MATRIX.md`](SECURITY_MATRIX.md):
 
 - **Allowed Gemini Live Models Only:** Use `gemini-3.8-live`, `gemini-3.8-live-extended-thinking` (with `ThinkingConfig(thinking_level=HIGH)`), or `AdaptiveModelRouter` / `Ollama` fallback. Never introduce deprecated or non-Live model IDs.
 - **Strict Typing & Validation:** Every Python function, method, and return value requires strict type annotations (`mypy --strict`). All MCP schemas and policy payloads use Pydantic v2 (`ConfigDict(strict=True, extra="forbid")`).
