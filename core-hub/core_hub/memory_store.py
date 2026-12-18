@@ -3,24 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import aiosqlite
+import numpy as np
+import structlog
 from audio_pipeline.hotkeys import HOTKEY_ACTION_DEFAULTS, validate_hotkey_map
+from numpy.typing import NDArray
 from security_policy.engine import validate_custom_tier1_app_name
 from security_policy.privacy_filter import PrivacyRuleKind, validate_custom_privacy_rule
 from security_policy.sanitizer import quarantine_untrusted_text, sanitize_plain_text
 from shared_contracts.tool_schemas import NewsCategory
 from workers.news_briefing import WeatherUnit, validate_custom_rss_feed_url
+
+from core_hub.vector_index import (
+    build_fts5_match_query,
+    cosine_top_k,
+    decode_vector_blob,
+    encode_vector_blob,
+    reciprocal_rank_fusion,
+)
+
+if TYPE_CHECKING:
+    from core_hub.vector_index import LocalOnnxEmbedder
+
+_LOGGER = structlog.get_logger(__name__)
+
+SCHEMA_VERSION: Final[int] = 2
 
 
 def _utc_iso_now() -> str:
@@ -117,6 +136,51 @@ class VoiceRoutineRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ScheduledReminderRecord:
+    """Persisted bilingual alarm, timer, or reminder scheduled in SQLite."""
+
+    reminder_id: str
+    kind: str
+    title: str
+    due_epoch_ms: int
+    local_time_hhmm: str | None = None
+    tz_name: str = "UTC"
+    rrule: str | None = None
+    status: str = "scheduled"
+    target_device: str = "host"
+    routine_id: str | None = None
+    snooze_count: int = 0
+    created_utc: str = ""
+    updated_utc: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeSourceRecord:
+    """Persisted opted-in filesystem directory scope registered for knowledge indexing."""
+
+    source_id: str
+    scope: str
+    root_rel_path: str
+    enabled: bool = True
+    last_indexed_utc: str | None = None
+    created_utc: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeChunkRecord:
+    """Persisted redacted text chunk indexed into FTS5 and optional vector storage."""
+
+    chunk_id: str
+    source_id: str
+    scope: str
+    rel_path: str
+    chunk_index: int
+    mtime_ns: int
+    sha256: str
+    content_text: str
+
+
+@dataclass(frozen=True, slots=True)
 class WeatherSettingsRecord:
     """Persisted custom Open-Meteo weather location & unit preferences."""
 
@@ -198,11 +262,21 @@ def _sanitize_clean_memory_text(raw: str, *, source: str, max_chars: int = 500) 
 class AsyncSQLiteMemoryStore:
     """Async WAL-backed SQLite store for session state, quarantined turns, and auth tokens."""
 
-    def __init__(self, db_path: Path | str = Path("data/omni_voice.db")) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = Path("data/omni_voice.db"),
+        *,
+        embedder: LocalOnnxEmbedder | None = None,
+    ) -> None:
         self._db_path_str: str = str(db_path)
         self._db_path: Path | None = None if self._db_path_str == ":memory:" else Path(db_path)
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._embedder: LocalOnnxEmbedder | None = embedder
+
+    def set_embedder(self, embedder: LocalOnnxEmbedder | None) -> None:
+        """Attach or detach an optional local ONNX embedder for hybrid user_memories recall."""
+        self._embedder = embedder
 
     async def __aenter__(self) -> AsyncSQLiteMemoryStore:
         await self.initialize()
@@ -239,103 +313,315 @@ class AsyncSQLiteMemoryStore:
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
             await conn.execute("PRAGMA busy_timeout=5000;")
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS session_resumption (
-                    session_id TEXT PRIMARY KEY,
-                    handle TEXT NOT NULL,
-                    model_name TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS recent_turns (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    quarantined_text TEXT NOT NULL,
-                    created_utc TEXT NOT NULL
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_recent_turns_session_id
-                ON recent_turns (session_id, id DESC);
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ephemeral_tokens (
-                    token_id TEXT PRIMARY KEY,
-                    expires_at_epoch_ms INTEGER NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS cached_briefings (
-                    cache_key TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    expires_at_epoch_ms INTEGER NOT NULL,
-                    updated_utc TEXT NOT NULL
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_memories (
-                    memory_key TEXT PRIMARY KEY,
-                    category TEXT NOT NULL,
-                    value_text TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_user_memories_category
-                ON user_memories (category, updated_utc DESC);
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS operator_settings (
-                    setting_key TEXT PRIMARY KEY,
-                    value_json TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS voice_routines (
-                    routine_id TEXT PRIMARY KEY,
-                    slug TEXT UNIQUE NOT NULL,
-                    name TEXT NOT NULL,
-                    trigger_phrases_json TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    steps_json TEXT NOT NULL,
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    is_builtin INTEGER NOT NULL DEFAULT 0,
-                    run_count INTEGER NOT NULL DEFAULT 0,
-                    last_run_utc TEXT,
-                    created_utc TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL
-                );
-                """
-            )
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_voice_routines_enabled
-                ON voice_routines (enabled, updated_utc DESC);
-                """
-            )
-            await conn.commit()
+            async with conn.execute("PRAGMA user_version;") as cursor:
+                ver_row = await cursor.fetchone()
+                current_version = int(ver_row[0]) if ver_row is not None else 0
+
+            if current_version < 1:
+                await self._apply_migration_v1(conn)
+                await conn.execute("PRAGMA user_version = 1;")
+                await conn.commit()
+                current_version = 1
+
+            if current_version < 2:
+                await self._apply_migration_v2(conn)
+                await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+                await conn.commit()
+
             self._conn = conn
+
+    async def _apply_migration_v1(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_resumption (
+                session_id TEXT PRIMARY KEY,
+                handle TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recent_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                quarantined_text TEXT NOT NULL,
+                created_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_recent_turns_session_id
+            ON recent_turns (session_id, id DESC);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ephemeral_tokens (
+                token_id TEXT PRIMARY KEY,
+                expires_at_epoch_ms INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cached_briefings (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                expires_at_epoch_ms INTEGER NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_memories (
+                memory_key TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                value_text TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_user_memories_category
+            ON user_memories (category, updated_utc DESC);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS operator_settings (
+                setting_key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_routines (
+                routine_id TEXT PRIMARY KEY,
+                slug TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                trigger_phrases_json TEXT NOT NULL,
+                description TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                last_run_utc TEXT,
+                created_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_voice_routines_enabled
+            ON voice_routines (enabled, updated_utc DESC);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_reminders (
+                reminder_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                due_epoch_ms INTEGER NOT NULL,
+                local_time_hhmm TEXT,
+                tz_name TEXT NOT NULL DEFAULT 'UTC',
+                rrule TEXT,
+                status TEXT NOT NULL DEFAULT 'scheduled',
+                target_device TEXT NOT NULL DEFAULT 'host',
+                routine_id TEXT,
+                snooze_count INTEGER NOT NULL DEFAULT 0,
+                created_utc TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_status_due
+            ON scheduled_reminders (status, due_epoch_ms);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS user_memories_fts USING fts5(
+                memory_key UNINDEXED,
+                category,
+                value_text
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_memory_vectors (
+                memory_key TEXT PRIMARY KEY,
+                embedding_blob BLOB NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO user_memories_fts (memory_key, category, value_text)
+            SELECT um.memory_key, um.category, um.value_text
+            FROM user_memories um
+            WHERE NOT EXISTS (
+                SELECT 1 FROM user_memories_fts f WHERE f.memory_key = um.memory_key
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS knowledge_sources (
+                source_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                root_rel_path TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_indexed_utc TEXT,
+                created_utc TEXT NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                chunk_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                content_text TEXT NOT NULL,
+                embedding_blob BLOB,
+                FOREIGN KEY (source_id) REFERENCES knowledge_sources(source_id)
+                    ON DELETE CASCADE
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_source_file
+            ON knowledge_chunks (source_id, rel_path, chunk_index);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+                chunk_id UNINDEXED,
+                rel_path,
+                content_text
+            );
+            """
+        )
+
+    async def _apply_migration_v2(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ephemeral_tokens_expires
+            ON ephemeral_tokens (expires_at_epoch_ms);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_cached_briefings_expires
+            ON cached_briefings (expires_at_epoch_ms);
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO knowledge_chunks_fts (chunk_id, rel_path, content_text)
+            SELECT kc.chunk_id, kc.rel_path, kc.content_text
+            FROM knowledge_chunks kc
+            WHERE NOT EXISTS (
+                SELECT 1 FROM knowledge_chunks_fts f WHERE f.chunk_id = kc.chunk_id
+            );
+            """
+        )
+
+    async def get_schema_version(self) -> int:
+        """Return the current SQLite PRAGMA user_version schema version."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute("PRAGMA user_version;") as cursor:
+                row = await cursor.fetchone()
+                return int(row[0]) if row is not None else 0
+
+    async def get_table_row_counts(self) -> dict[str, int]:
+        """Return exact row counts for all canonical non-virtual tables."""
+        async with self._lock:
+            conn = self._require_conn()
+            sql = (
+                "SELECT 'session_resumption', COUNT(*) FROM session_resumption "
+                "UNION ALL SELECT 'recent_turns', COUNT(*) FROM recent_turns "
+                "UNION ALL SELECT 'ephemeral_tokens', COUNT(*) FROM ephemeral_tokens "
+                "UNION ALL SELECT 'cached_briefings', COUNT(*) FROM cached_briefings "
+                "UNION ALL SELECT 'user_memories', COUNT(*) FROM user_memories "
+                "UNION ALL SELECT 'user_memory_vectors', COUNT(*) FROM user_memory_vectors "
+                "UNION ALL SELECT 'operator_settings', COUNT(*) FROM operator_settings "
+                "UNION ALL SELECT 'voice_routines', COUNT(*) FROM voice_routines "
+                "UNION ALL SELECT 'scheduled_reminders', COUNT(*) FROM scheduled_reminders "
+                "UNION ALL SELECT 'knowledge_sources', COUNT(*) FROM knowledge_sources "
+                "UNION ALL SELECT 'knowledge_chunks', COUNT(*) FROM knowledge_chunks;"
+            )
+            counts: dict[str, int] = {}
+            async with conn.execute(sql) as cursor:
+                rows = await cursor.fetchall()
+                for row in rows:
+                    counts[str(row[0])] = int(row[1])
+            return counts
+
+    async def prune_stale_records(
+        self,
+        *,
+        max_recent_turns: int = 1000,
+        now_epoch_ms: int | None = None,
+        checkpoint_wal: bool = True,
+    ) -> dict[str, int]:
+        """Evict expired tokens/briefings, cap recent_turns, and optionally checkpoint WAL."""
+        cutoff_ms = _epoch_ms_now() if now_epoch_ms is None else int(now_epoch_ms)
+        keep_turns = max(0, int(max_recent_turns))
+        async with self._lock:
+            conn = self._require_conn()
+            cur_tok = await conn.execute(
+                "DELETE FROM ephemeral_tokens WHERE expires_at_epoch_ms < ?;",
+                (cutoff_ms,),
+            )
+            tokens_deleted = max(0, int(cur_tok.rowcount or 0))
+            cur_brief = await conn.execute(
+                "DELETE FROM cached_briefings WHERE expires_at_epoch_ms < ?;",
+                (cutoff_ms,),
+            )
+            briefings_deleted = max(0, int(cur_brief.rowcount or 0))
+            cur_turns = await conn.execute(
+                """
+                DELETE FROM recent_turns
+                WHERE id NOT IN (
+                    SELECT id FROM recent_turns ORDER BY id DESC LIMIT ?
+                );
+                """,
+                (keep_turns,),
+            )
+            turns_deleted = max(0, int(cur_turns.rowcount or 0))
+            await conn.commit()
+
+            if checkpoint_wal and self._db_path is not None:
+                await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+        return {
+            "ephemeral_tokens_deleted": tokens_deleted,
+            "cached_briefings_deleted": briefings_deleted,
+            "recent_turns_deleted": turns_deleted,
+        }
 
     async def get_journal_mode(self) -> str:
         """Query the active SQLite PRAGMA journal_mode."""
@@ -571,7 +857,48 @@ class AsyncSQLiteMemoryStore:
                 """,
                 (clean_key, clean_cat, clean_val, updated_utc),
             )
+            await conn.execute(
+                "DELETE FROM user_memories_fts WHERE memory_key = ?;",
+                (clean_key,),
+            )
+            await conn.execute(
+                """
+                INSERT INTO user_memories_fts (memory_key, category, value_text)
+                VALUES (?, ?, ?);
+                """,
+                (clean_key, clean_cat, clean_val),
+            )
             await conn.commit()
+
+        embedder = self._embedder
+        if embedder is not None and embedder.available():
+            try:
+                vec = await embedder.aembed_text(f"{clean_key} ({clean_cat}): {clean_val}")
+                blob = encode_vector_blob(vec)
+                async with self._lock:
+                    conn = self._require_conn()
+                    async with conn.execute(
+                        "SELECT 1 FROM user_memories WHERE memory_key = ?;",
+                        (clean_key,),
+                    ) as cursor:
+                        exists = await cursor.fetchone()
+                    if exists is not None:
+                        await conn.execute(
+                            """
+                            INSERT INTO user_memory_vectors (
+                                memory_key, embedding_blob, updated_utc
+                            )
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(memory_key) DO UPDATE SET
+                                embedding_blob = excluded.embedding_blob,
+                                updated_utc = excluded.updated_utc;
+                            """,
+                            (clean_key, blob, updated_utc),
+                        )
+                        await conn.commit()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("memory_vector_upsert_failed", key=clean_key, error=str(exc))
+
         return UserMemoryRecord(
             memory_key=clean_key,
             category=clean_cat,
@@ -590,15 +917,54 @@ class AsyncSQLiteMemoryStore:
         category: str | None = None,
         limit: int = 20,
     ) -> list[UserMemoryRecord]:
-        """Search user_memories by substring match on key or value (and optional category)."""
+        """Hybrid search across user_memories using LIKE + FTS5 BM25 + optional vector cosine."""
         if limit <= 0:
             return []
         clean_query = query.strip()
         clean_cat = category.strip() if category else ""
+        if not clean_query:
+            async with self._lock:
+                conn = self._require_conn()
+                if clean_cat:
+                    async with conn.execute(
+                        """
+                        SELECT memory_key, category, value_text, updated_utc
+                        FROM user_memories
+                        WHERE LOWER(category) = LOWER(?)
+                        ORDER BY updated_utc DESC
+                        LIMIT ?;
+                        """,
+                        (clean_cat, limit),
+                    ) as cursor:
+                        rows = await cursor.fetchall()
+                else:
+                    async with conn.execute(
+                        """
+                        SELECT memory_key, category, value_text, updated_utc
+                        FROM user_memories
+                        ORDER BY updated_utc DESC
+                        LIMIT ?;
+                        """,
+                        (limit,),
+                    ) as cursor:
+                        rows = await cursor.fetchall()
+            return [
+                UserMemoryRecord(
+                    memory_key=str(row["memory_key"]),
+                    category=str(row["category"]),
+                    value_text=str(row["value_text"]),
+                    updated_utc=str(row["updated_utc"]),
+                )
+                for row in rows
+            ]
+
+        like = f"%{self._escape_like(clean_query)}%"
+        fts_expr = build_fts5_match_query(clean_query)
+        candidate_cap = max(limit * 3, 25)
+
         async with self._lock:
             conn = self._require_conn()
-            if clean_query and clean_cat:
-                like = f"%{self._escape_like(clean_query)}%"
+            if clean_cat:
                 async with conn.execute(
                     """
                     SELECT memory_key, category, value_text, updated_utc
@@ -611,11 +977,10 @@ class AsyncSQLiteMemoryStore:
                     ORDER BY updated_utc DESC
                     LIMIT ?;
                     """,
-                    (like, like, clean_cat, limit),
+                    (like, like, clean_cat, candidate_cap),
                 ) as cursor:
-                    rows = await cursor.fetchall()
-            elif clean_query:
-                like = f"%{self._escape_like(clean_query)}%"
+                    like_rows = await cursor.fetchall()
+            else:
                 async with conn.execute(
                     """
                     SELECT memory_key, category, value_text, updated_utc
@@ -625,41 +990,125 @@ class AsyncSQLiteMemoryStore:
                     ORDER BY updated_utc DESC
                     LIMIT ?;
                     """,
-                    (like, like, limit),
+                    (like, like, candidate_cap),
                 ) as cursor:
-                    rows = await cursor.fetchall()
-            elif clean_cat:
-                async with conn.execute(
-                    """
-                    SELECT memory_key, category, value_text, updated_utc
-                    FROM user_memories
-                    WHERE LOWER(category) = LOWER(?)
-                    ORDER BY updated_utc DESC
-                    LIMIT ?;
-                    """,
-                    (clean_cat, limit),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-            else:
-                async with conn.execute(
-                    """
-                    SELECT memory_key, category, value_text, updated_utc
-                    FROM user_memories
-                    ORDER BY updated_utc DESC
-                    LIMIT ?;
-                    """,
-                    (limit,),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-        return [
-            UserMemoryRecord(
+                    like_rows = await cursor.fetchall()
+
+            fts_rows: list[aiosqlite.Row] = []
+            if fts_expr:
+                if clean_cat:
+                    async with conn.execute(
+                        """
+                        SELECT um.memory_key, um.category, um.value_text, um.updated_utc
+                        FROM user_memories_fts
+                        JOIN user_memories um ON um.memory_key = user_memories_fts.memory_key
+                        WHERE user_memories_fts MATCH ?
+                          AND LOWER(um.category) = LOWER(?)
+                        ORDER BY bm25(user_memories_fts) ASC
+                        LIMIT ?;
+                        """,
+                        (fts_expr, clean_cat, candidate_cap),
+                    ) as cursor:
+                        fts_rows = list(await cursor.fetchall())
+                else:
+                    async with conn.execute(
+                        """
+                        SELECT um.memory_key, um.category, um.value_text, um.updated_utc
+                        FROM user_memories_fts
+                        JOIN user_memories um ON um.memory_key = user_memories_fts.memory_key
+                        WHERE user_memories_fts MATCH ?
+                        ORDER BY bm25(user_memories_fts) ASC
+                        LIMIT ?;
+                        """,
+                        (fts_expr, candidate_cap),
+                    ) as cursor:
+                        fts_rows = list(await cursor.fetchall())
+
+            vec_db_rows: list[aiosqlite.Row] = []
+            embedder = self._embedder
+            if embedder is not None and embedder.available():
+                if clean_cat:
+                    async with conn.execute(
+                        """
+                        SELECT um.memory_key, um.category, um.value_text, um.updated_utc,
+                               v.embedding_blob
+                        FROM user_memory_vectors v
+                        JOIN user_memories um ON um.memory_key = v.memory_key
+                        WHERE LOWER(um.category) = LOWER(?);
+                        """,
+                        (clean_cat,),
+                    ) as cursor:
+                        vec_db_rows = list(await cursor.fetchall())
+                else:
+                    async with conn.execute(
+                        """
+                        SELECT um.memory_key, um.category, um.value_text, um.updated_utc,
+                               v.embedding_blob
+                        FROM user_memory_vectors v
+                        JOIN user_memories um ON um.memory_key = v.memory_key;
+                        """
+                    ) as cursor:
+                        vec_db_rows = list(await cursor.fetchall())
+
+        records_by_key: dict[str, UserMemoryRecord] = {}
+        like_keys: list[str] = []
+        for row in like_rows:
+            rec = UserMemoryRecord(
                 memory_key=str(row["memory_key"]),
                 category=str(row["category"]),
                 value_text=str(row["value_text"]),
                 updated_utc=str(row["updated_utc"]),
             )
-            for row in rows
-        ]
+            records_by_key[rec.memory_key] = rec
+            like_keys.append(rec.memory_key)
+
+        fts_keys: list[str] = []
+        for row in fts_rows:
+            k = str(row["memory_key"])
+            if k not in records_by_key:
+                records_by_key[k] = UserMemoryRecord(
+                    memory_key=k,
+                    category=str(row["category"]),
+                    value_text=str(row["value_text"]),
+                    updated_utc=str(row["updated_utc"]),
+                )
+            fts_keys.append(k)
+
+        vec_keys: list[str] = []
+        if vec_db_rows and embedder is not None and embedder.available():
+            try:
+                query_vec = await embedder.aembed_text(clean_query)
+                expected_dim = int(query_vec.shape[0])
+                cand_ids: list[str] = []
+                cand_mats: list[NDArray[np.float32]] = []
+                for row in vec_db_rows:
+                    try:
+                        decoded = decode_vector_blob(bytes(row["embedding_blob"]))
+                    except (ValueError, TypeError):
+                        continue
+                    if decoded.shape[0] != expected_dim:
+                        continue
+                    k = str(row["memory_key"])
+                    if k not in records_by_key:
+                        records_by_key[k] = UserMemoryRecord(
+                            memory_key=k,
+                            category=str(row["category"]),
+                            value_text=str(row["value_text"]),
+                            updated_utc=str(row["updated_utc"]),
+                        )
+                    cand_ids.append(k)
+                    cand_mats.append(decoded)
+                if cand_ids:
+                    mat = np.stack(cand_mats, axis=0)
+                    top_vec = cosine_top_k(query_vec, cand_ids, mat, top_k=15)
+                    vec_keys = [cid for cid, score in top_vec if score > 0.15]
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("memory_vector_search_failed", error=str(exc))
+
+        # Preserve lexical priority cleanly while fusing semantic vector hits.
+        combined_text_ranks = list(dict.fromkeys([*like_keys, *fts_keys]))
+        fused = reciprocal_rank_fusion(combined_text_ranks, vec_keys, k=60)
+        return [records_by_key[k] for k, _ in fused[:limit] if k in records_by_key]
 
     async def list_memories(self, *, limit: int = 100) -> list[UserMemoryRecord]:
         """Return all stored user_memories ordered by most recently updated."""
@@ -676,6 +1125,14 @@ class AsyncSQLiteMemoryStore:
                 "DELETE FROM user_memories WHERE memory_key = ?;",
                 (clean_key,),
             )
+            await conn.execute(
+                "DELETE FROM user_memories_fts WHERE memory_key = ?;",
+                (clean_key,),
+            )
+            await conn.execute(
+                "DELETE FROM user_memory_vectors WHERE memory_key = ?;",
+                (clean_key,),
+            )
             await conn.commit()
             return cursor.rowcount > 0
 
@@ -684,6 +1141,8 @@ class AsyncSQLiteMemoryStore:
         conn = self._require_conn()
         async with self._lock:
             cursor = await conn.execute("DELETE FROM user_memories;")
+            await conn.execute("DELETE FROM user_memories_fts;")
+            await conn.execute("DELETE FROM user_memory_vectors;")
             await conn.commit()
             return int(cursor.rowcount)
 
@@ -1458,6 +1917,576 @@ class AsyncSQLiteMemoryStore:
                 is_builtin=True,
             )
         return True
+
+    @staticmethod
+    def _row_to_reminder(row: aiosqlite.Row) -> ScheduledReminderRecord:
+        return ScheduledReminderRecord(
+            reminder_id=str(row["reminder_id"]),
+            kind=str(row["kind"]),
+            title=str(row["title"]),
+            due_epoch_ms=int(row["due_epoch_ms"]),
+            local_time_hhmm=str(row["local_time_hhmm"]) if row["local_time_hhmm"] else None,
+            tz_name=str(row["tz_name"] or "UTC"),
+            rrule=str(row["rrule"]) if row["rrule"] else None,
+            status=str(row["status"]),
+            target_device=str(row["target_device"] or "host"),
+            routine_id=str(row["routine_id"]) if row["routine_id"] else None,
+            snooze_count=int(row["snooze_count"] or 0),
+            created_utc=str(row["created_utc"] or ""),
+            updated_utc=str(row["updated_utc"] or ""),
+        )
+
+    async def create_reminder(
+        self,
+        *,
+        kind: str,
+        title: str,
+        due_epoch_ms: int,
+        local_time_hhmm: str | None = None,
+        tz_name: str = "UTC",
+        rrule: str | None = None,
+        target_device: str = "host",
+        routine_id: str | None = None,
+        reminder_id: str | None = None,
+    ) -> ScheduledReminderRecord:
+        """Create and persist a scheduled alarm, timer, or reminder in SQLite."""
+        kind_norm = kind.strip().lower()
+        if kind_norm not in {"timer", "alarm", "reminder"}:
+            raise ValueError(f"Unsupported reminder kind: {kind!r}")
+        clean_title = _sanitize_clean_memory_text(title, source="reminder", max_chars=160)
+        if not clean_title:
+            raise ValueError("Reminder title must not be empty")
+        dev_norm = target_device.strip().lower()
+        if dev_norm not in {"host", "android", "both"}:
+            dev_norm = "host"
+        rid = (reminder_id or f"rem_{secrets.token_urlsafe(8)}").strip()
+        clean_hhmm = (
+            local_time_hhmm.strip()
+            if isinstance(local_time_hhmm, str) and local_time_hhmm.strip()
+            else None
+        )
+        clean_tz = tz_name.strip() or "UTC"
+        clean_rrule = rrule.strip().upper() if isinstance(rrule, str) and rrule.strip() else None
+        clean_rtn = (
+            routine_id.strip() if isinstance(routine_id, str) and routine_id.strip() else None
+        )
+        now_utc = _utc_iso_now()
+
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO scheduled_reminders (
+                    reminder_id, kind, title, due_epoch_ms, local_time_hhmm, tz_name,
+                    rrule, status, target_device, routine_id, snooze_count, created_utc, updated_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, 0, ?, ?);
+                """,
+                (
+                    rid,
+                    kind_norm,
+                    clean_title,
+                    int(due_epoch_ms),
+                    clean_hhmm,
+                    clean_tz,
+                    clean_rrule,
+                    dev_norm,
+                    clean_rtn,
+                    now_utc,
+                    now_utc,
+                ),
+            )
+            await conn.commit()
+        return ScheduledReminderRecord(
+            reminder_id=rid,
+            kind=kind_norm,
+            title=clean_title,
+            due_epoch_ms=int(due_epoch_ms),
+            local_time_hhmm=clean_hhmm,
+            tz_name=clean_tz,
+            rrule=clean_rrule,
+            status="scheduled",
+            target_device=dev_norm,
+            routine_id=clean_rtn,
+            snooze_count=0,
+            created_utc=now_utc,
+            updated_utc=now_utc,
+        )
+
+    async def get_reminder(self, reminder_id: str) -> ScheduledReminderRecord | None:
+        """Fetch a single reminder record by ID, or None if not found."""
+        clean_id = reminder_id.strip()
+        if not clean_id:
+            return None
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT reminder_id, kind, title, due_epoch_ms, local_time_hhmm, tz_name,
+                       rrule, status, target_device, routine_id, snooze_count, created_utc,
+                       updated_utc
+                FROM scheduled_reminders
+                WHERE reminder_id = ?;
+                """,
+                (clean_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return self._row_to_reminder(row) if row is not None else None
+
+    async def list_reminders(
+        self,
+        *,
+        statuses: Sequence[str] | None = None,
+        limit: int = 100,
+    ) -> list[ScheduledReminderRecord]:
+        """List reminders filtered by optional statuses ordered by due_epoch_ms ascending."""
+        if limit <= 0:
+            return []
+        clean_statuses = [str(s).strip().lower() for s in (statuses or ()) if str(s).strip()]
+        async with self._lock:
+            conn = self._require_conn()
+            if clean_statuses:
+                padded = list(clean_statuses[:5])
+                while len(padded) < 5:
+                    padded.append(padded[0])
+                async with conn.execute(
+                    """
+                    SELECT reminder_id, kind, title, due_epoch_ms, local_time_hhmm, tz_name,
+                           rrule, status, target_device, routine_id, snooze_count, created_utc,
+                           updated_utc
+                    FROM scheduled_reminders
+                    WHERE status IN (?, ?, ?, ?, ?)
+                    ORDER BY due_epoch_ms ASC, created_utc ASC
+                    LIMIT ?;
+                    """,
+                    (*padded, int(limit)),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            else:
+                async with conn.execute(
+                    """
+                    SELECT reminder_id, kind, title, due_epoch_ms, local_time_hhmm, tz_name,
+                           rrule, status, target_device, routine_id, snooze_count, created_utc,
+                           updated_utc
+                    FROM scheduled_reminders
+                    ORDER BY due_epoch_ms ASC, created_utc ASC
+                    LIMIT ?;
+                    """,
+                    (int(limit),),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+        return [self._row_to_reminder(r) for r in rows]
+
+    async def list_due_reminders(self, now_epoch_ms: int) -> list[ScheduledReminderRecord]:
+        """Return scheduled/snoozed reminders whose due_epoch_ms <= now_epoch_ms."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT reminder_id, kind, title, due_epoch_ms, local_time_hhmm, tz_name,
+                       rrule, status, target_device, routine_id, snooze_count, created_utc,
+                       updated_utc
+                FROM scheduled_reminders
+                WHERE status IN ('scheduled', 'snoozed')
+                  AND due_epoch_ms <= ?
+                ORDER BY due_epoch_ms ASC, created_utc ASC;
+                """,
+                (int(now_epoch_ms),),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [self._row_to_reminder(r) for r in rows]
+
+    async def update_reminder_state(
+        self,
+        reminder_id: str,
+        *,
+        status: str,
+        due_epoch_ms: int | None = None,
+        snooze_count: int | None = None,
+    ) -> ScheduledReminderRecord | None:
+        """Update reminder status and optional next due timestamp or snooze count."""
+        clean_id = reminder_id.strip()
+        if not clean_id:
+            return None
+        status_norm = status.strip().lower()
+        if status_norm not in {"scheduled", "ringing", "snoozed", "dismissed", "paused"}:
+            raise ValueError(f"Unsupported reminder status: {status!r}")
+        now_utc = _utc_iso_now()
+        due_val = int(due_epoch_ms) if due_epoch_ms is not None else None
+        snooze_val = max(0, int(snooze_count)) if snooze_count is not None else None
+
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                """
+                UPDATE scheduled_reminders
+                SET status = ?,
+                    updated_utc = ?,
+                    due_epoch_ms = COALESCE(?, due_epoch_ms),
+                    snooze_count = COALESCE(?, snooze_count)
+                WHERE reminder_id = ?;
+                """,
+                (status_norm, now_utc, due_val, snooze_val, clean_id),
+            )
+            await conn.commit()
+            if (cur.rowcount or 0) <= 0:
+                return None
+        return await self.get_reminder(clean_id)
+
+    async def delete_reminder(self, reminder_id: str) -> bool:
+        """Delete a scheduled reminder by ID; return True if removed."""
+        clean_id = reminder_id.strip()
+        if not clean_id:
+            return False
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                "DELETE FROM scheduled_reminders WHERE reminder_id = ?;",
+                (clean_id,),
+            )
+            await conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    @staticmethod
+    def _row_to_knowledge_source(row: aiosqlite.Row) -> KnowledgeSourceRecord:
+        return KnowledgeSourceRecord(
+            source_id=str(row["source_id"]),
+            scope=str(row["scope"]),
+            root_rel_path=str(row["root_rel_path"] or ""),
+            enabled=bool(int(row["enabled"])),
+            last_indexed_utc=str(row["last_indexed_utc"]) if row["last_indexed_utc"] else None,
+            created_utc=str(row["created_utc"] or ""),
+        )
+
+    @staticmethod
+    def _row_to_knowledge_chunk(row: aiosqlite.Row) -> KnowledgeChunkRecord:
+        return KnowledgeChunkRecord(
+            chunk_id=str(row["chunk_id"]),
+            source_id=str(row["source_id"]),
+            scope=str(row["scope"]),
+            rel_path=str(row["rel_path"]),
+            chunk_index=int(row["chunk_index"]),
+            mtime_ns=int(row["mtime_ns"]),
+            sha256=str(row["sha256"]),
+            content_text=str(row["content_text"]),
+        )
+
+    async def upsert_knowledge_source(
+        self,
+        *,
+        source_id: str,
+        scope: str,
+        root_rel_path: str = "",
+        enabled: bool = True,
+    ) -> KnowledgeSourceRecord:
+        """Register or update an opted-in directory source in knowledge_sources."""
+        now_utc = _utc_iso_now()
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO knowledge_sources (
+                    source_id, scope, root_rel_path, enabled, last_indexed_utc, created_utc
+                )
+                VALUES (?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(source_id) DO UPDATE SET
+                    scope = excluded.scope,
+                    root_rel_path = excluded.root_rel_path,
+                    enabled = excluded.enabled;
+                """,
+                (source_id, scope, root_rel_path, 1 if enabled else 0, now_utc),
+            )
+            await conn.commit()
+            async with conn.execute(
+                """
+                SELECT source_id, scope, root_rel_path, enabled, last_indexed_utc, created_utc
+                FROM knowledge_sources
+                WHERE source_id = ?;
+                """,
+                (source_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return KnowledgeSourceRecord(
+                source_id=source_id,
+                scope=scope,
+                root_rel_path=root_rel_path,
+                enabled=enabled,
+                created_utc=now_utc,
+            )
+        return self._row_to_knowledge_source(row)
+
+    async def list_knowledge_sources(self) -> list[KnowledgeSourceRecord]:
+        """List all persisted knowledge_sources ordered by creation time."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT source_id, scope, root_rel_path, enabled, last_indexed_utc, created_utc
+                FROM knowledge_sources
+                ORDER BY created_utc ASC, source_id ASC;
+                """
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [self._row_to_knowledge_source(r) for r in rows]
+
+    async def remove_knowledge_source(self, source_id: str) -> bool:
+        """Delete a registered knowledge source and all associated chunks and FTS entries."""
+        clean_id = source_id.strip()
+        if not clean_id:
+            return False
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                DELETE FROM knowledge_chunks_fts
+                WHERE chunk_id IN (
+                    SELECT chunk_id FROM knowledge_chunks WHERE source_id = ?
+                );
+                """,
+                (clean_id,),
+            )
+            cur = await conn.execute(
+                "DELETE FROM knowledge_sources WHERE source_id = ?;",
+                (clean_id,),
+            )
+            await conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def get_source_chunk_hashes(self, source_id: str) -> dict[str, tuple[int, str]]:
+        """Return persisted (mtime_ns, sha256) keyed by rel_path for incremental skipping."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT DISTINCT rel_path, mtime_ns, sha256
+                FROM knowledge_chunks
+                WHERE source_id = ?;
+                """,
+                (source_id,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return {
+            str(r["rel_path"]): (int(r["mtime_ns"]), str(r["sha256"]))
+            for r in rows
+        }
+
+    async def replace_file_chunks(
+        self,
+        *,
+        source_id: str,
+        scope: str,
+        rel_path: str,
+        mtime_ns: int,
+        sha256: str,
+        chunks: Sequence[str],
+        embedding_blobs: Sequence[bytes | None],
+    ) -> None:
+        """Atomically replace all FTS5 and vector chunks for one source file."""
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                DELETE FROM knowledge_chunks_fts
+                WHERE chunk_id IN (
+                    SELECT chunk_id FROM knowledge_chunks WHERE source_id = ? AND rel_path = ?
+                );
+                """,
+                (source_id, rel_path),
+            )
+            await conn.execute(
+                "DELETE FROM knowledge_chunks WHERE source_id = ? AND rel_path = ?;",
+                (source_id, rel_path),
+            )
+            for idx, chunk_text_val in enumerate(chunks):
+                chunk_id = hashlib.sha256(
+                    f"{source_id}:{rel_path}:{idx}".encode()
+                ).hexdigest()[:24]
+                blob = embedding_blobs[idx] if idx < len(embedding_blobs) else None
+                await conn.execute(
+                    """
+                    INSERT INTO knowledge_chunks (
+                        chunk_id, source_id, scope, rel_path, chunk_index,
+                        mtime_ns, sha256, content_text, embedding_blob
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        chunk_id,
+                        source_id,
+                        scope,
+                        rel_path,
+                        idx,
+                        int(mtime_ns),
+                        sha256,
+                        chunk_text_val,
+                        blob,
+                    ),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO knowledge_chunks_fts (chunk_id, rel_path, content_text)
+                    VALUES (?, ?, ?);
+                    """,
+                    (chunk_id, rel_path, chunk_text_val),
+                )
+            await conn.commit()
+
+    async def prune_missing_files(
+        self,
+        source_id: str,
+        seen_rel_paths: set[str] | frozenset[str],
+    ) -> int:
+        """Remove chunks belonging to deleted files no longer seen under source_id."""
+        conn = self._require_conn()
+        async with self._lock:
+            async with conn.execute(
+                "SELECT DISTINCT rel_path FROM knowledge_chunks WHERE source_id = ?;",
+                (source_id,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+            missing = [str(r["rel_path"]) for r in rows if str(r["rel_path"]) not in seen_rel_paths]
+            for rel_p in missing:
+                await conn.execute(
+                    """
+                    DELETE FROM knowledge_chunks_fts
+                    WHERE chunk_id IN (
+                        SELECT chunk_id FROM knowledge_chunks
+                        WHERE source_id = ? AND rel_path = ?
+                    );
+                    """,
+                    (source_id, rel_p),
+                )
+                await conn.execute(
+                    "DELETE FROM knowledge_chunks WHERE source_id = ? AND rel_path = ?;",
+                    (source_id, rel_p),
+                )
+            if missing:
+                await conn.commit()
+        return len(missing)
+
+    async def mark_knowledge_source_indexed(self, source_id: str) -> None:
+        """Update last_indexed_utc for source_id after a successful scan."""
+        now_utc = _utc_iso_now()
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                "UPDATE knowledge_sources SET last_indexed_utc = ? WHERE source_id = ?;",
+                (now_utc, source_id),
+            )
+            await conn.commit()
+
+    async def search_knowledge_fts(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        limit: int = 15,
+    ) -> list[KnowledgeChunkRecord]:
+        """Execute an injection-safe FTS5 BM25 query over enabled knowledge chunks."""
+        fts_expr = build_fts5_match_query(query)
+        if not fts_expr or limit <= 0:
+            return []
+        norm_scope = scope.strip().lower() or "all"
+        async with self._lock:
+            conn = self._require_conn()
+            if norm_scope == "all":
+                async with conn.execute(
+                    """
+                    SELECT c.chunk_id, c.source_id, c.scope, c.rel_path, c.chunk_index,
+                           c.mtime_ns, c.sha256, c.content_text
+                    FROM knowledge_chunks_fts
+                    JOIN knowledge_chunks c ON c.chunk_id = knowledge_chunks_fts.chunk_id
+                    JOIN knowledge_sources s ON s.source_id = c.source_id
+                    WHERE knowledge_chunks_fts MATCH ?
+                      AND s.enabled = 1
+                    ORDER BY bm25(knowledge_chunks_fts) ASC
+                    LIMIT ?;
+                    """,
+                    (fts_expr, int(limit)),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            else:
+                async with conn.execute(
+                    """
+                    SELECT c.chunk_id, c.source_id, c.scope, c.rel_path, c.chunk_index,
+                           c.mtime_ns, c.sha256, c.content_text
+                    FROM knowledge_chunks_fts
+                    JOIN knowledge_chunks c ON c.chunk_id = knowledge_chunks_fts.chunk_id
+                    JOIN knowledge_sources s ON s.source_id = c.source_id
+                    WHERE knowledge_chunks_fts MATCH ?
+                      AND s.enabled = 1
+                      AND c.scope = ?
+                    ORDER BY bm25(knowledge_chunks_fts) ASC
+                    LIMIT ?;
+                    """,
+                    (fts_expr, norm_scope, int(limit)),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+        return [self._row_to_knowledge_chunk(r) for r in rows]
+
+    async def load_knowledge_vectors(
+        self,
+        *,
+        scope: str = "all",
+    ) -> list[tuple[KnowledgeChunkRecord, bytes]]:
+        """Load float32 embedding BLOBs and chunk metadata for enabled knowledge sources."""
+        norm_scope = scope.strip().lower() or "all"
+        async with self._lock:
+            conn = self._require_conn()
+            if norm_scope == "all":
+                async with conn.execute(
+                    """
+                    SELECT c.chunk_id, c.source_id, c.scope, c.rel_path, c.chunk_index,
+                           c.mtime_ns, c.sha256, c.content_text, c.embedding_blob
+                    FROM knowledge_chunks c
+                    JOIN knowledge_sources s ON s.source_id = c.source_id
+                    WHERE s.enabled = 1
+                      AND c.embedding_blob IS NOT NULL;
+                    """
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            else:
+                async with conn.execute(
+                    """
+                    SELECT c.chunk_id, c.source_id, c.scope, c.rel_path, c.chunk_index,
+                           c.mtime_ns, c.sha256, c.content_text, c.embedding_blob
+                    FROM knowledge_chunks c
+                    JOIN knowledge_sources s ON s.source_id = c.source_id
+                    WHERE s.enabled = 1
+                      AND c.scope = ?
+                      AND c.embedding_blob IS NOT NULL;
+                    """,
+                    (norm_scope,),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+        return [
+            (self._row_to_knowledge_chunk(r), bytes(r["embedding_blob"]))
+            for r in rows
+            if r["embedding_blob"] is not None
+        ]
+
+    async def get_knowledge_counts(self) -> dict[str, int]:
+        """Return aggregate source, document, chunk, and vector counts for status reporting."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute("SELECT COUNT(*) FROM knowledge_sources;") as cur:
+                src_row = await cur.fetchone()
+            async with conn.execute(
+                """
+                SELECT COUNT(DISTINCT source_id || ':' || rel_path),
+                       COUNT(*),
+                       SUM(CASE WHEN embedding_blob IS NOT NULL THEN 1 ELSE 0 END)
+                FROM knowledge_chunks;
+                """
+            ) as cur:
+                chk_row = await cur.fetchone()
+        return {
+            "sources": int(src_row[0]) if src_row is not None else 0,
+            "documents": int(chk_row[0] or 0) if chk_row is not None else 0,
+            "chunks": int(chk_row[1] or 0) if chk_row is not None else 0,
+            "vectors": int(chk_row[2] or 0) if chk_row is not None else 0,
+        }
 
     async def close(self) -> None:
         """Close the SQLite connection cleanly."""

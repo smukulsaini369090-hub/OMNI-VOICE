@@ -566,6 +566,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .dot.err { background: var(--err); }
     .panel {
       min-width: 0;
+      scroll-margin-top: 18px;
       background: var(--glass-bg);
       backdrop-filter: blur(12px) saturate(135%);
       -webkit-backdrop-filter: blur(12px) saturate(135%);
@@ -1293,7 +1294,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           </div>
         </div>
         <div class="form-row">
-          <input class="input" id="mem-key-input" type="text" aria-label="Memory key" placeholder="Key (e.g. city, vip_mom)" style="flex: 1 1 130px;" autocomplete="off">
+          <input class="input" id="mem-key-input" type="text" aria-label="Memory key" placeholder="Key (e.g. city, vip)" style="flex: 1 1 130px;" autocomplete="off">
           <select class="select" id="mem-category-select" aria-label="Memory category">
             <option value="preference">Preference</option>
             <option value="city">City</option>
@@ -1330,7 +1331,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <input class="input" id="rt-name-input" type="text" aria-label="Routine name"
                    placeholder="Routine name (e.g. Night Chill)" style="flex: 1 1 180px;" autocomplete="off">
             <input class="input" id="rt-triggers-input" type="text" aria-label="Spoken trigger phrases"
-                   placeholder="Voice triggers separated by comma (e.g. night chill, chill mode)"
+                   placeholder="Triggers (e.g. focus, chill mode)"
                    style="flex: 2 1 260px;" autocomplete="off">
           </div>
           <div class="form-row">
@@ -1348,6 +1349,70 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="routine-list" id="routines-list">
           <div class="panel-sub">Loading saved voice routines...</div>
         </div>
+      </section>
+
+      <section class="panel" id="reminders-panel" aria-label="Alarms, Timers &amp; Reminders">
+        <div class="panel-head">
+          <span class="panel-title">Alarms, Timers &amp; Reminders</span>
+          <div class="actions">
+            <span class="panel-sub mono" id="reminders-count">0 scheduled</span>
+            <button class="btn btn-sm" id="reminders-refresh-btn" type="button">Refresh Alarms</button>
+          </div>
+        </div>
+        <div class="settings-feedback" id="rem-ringing-banner" role="alert" aria-live="assertive">
+          <div class="routine-head">
+            <span class="routine-title" id="rem-ringing-title">Alarm Ringing</span>
+            <div class="actions">
+              <button class="btn btn-warn btn-sm" id="rem-banner-snooze-btn" type="button">Snooze 5m</button>
+              <button class="btn btn-danger btn-sm" id="rem-banner-dismiss-btn" type="button">Dismiss</button>
+            </div>
+          </div>
+        </div>
+        <div class="settings-feedback" id="reminder-feedback" role="status" aria-live="polite"></div>
+        <div class="form-row">
+          <select class="select" id="rem-kind-select" aria-label="Schedule kind">
+            <option value="reminder">Reminder</option>
+            <option value="alarm">Alarm</option>
+            <option value="timer">Timer</option>
+          </select>
+          <input class="input" id="rem-title-input" type="text" aria-label="Reminder title"
+                 placeholder="Title (e.g. Tea break, Standup)" style="flex: 2 1 160px;" autocomplete="off">
+          <input class="input" id="rem-when-input" type="text" aria-label="When to trigger"
+                 placeholder="When (e.g. in 10 minutes, 07:00 daily)" style="flex: 2 1 170px;" autocomplete="off">
+          <button class="btn btn-primary" id="rem-add-btn" type="button">Add Schedule</button>
+        </div>
+        <div class="routine-list" id="reminders-list">
+          <div class="panel-sub">Loading scheduled alarms and reminders...</div>
+        </div>
+      </section>
+
+      <section class="panel" id="knowledge-panel" aria-label="Local Knowledge Folders">
+        <div class="panel-head">
+          <span class="panel-title">Local Knowledge Index</span>
+          <div class="actions">
+            <span class="panel-sub mono" id="knowledge-count">0 docs · 0 chunks</span>
+            <button class="btn btn-primary btn-sm" id="kb-reindex-btn" type="button">Reindex Now</button>
+          </div>
+        </div>
+        <div class="settings-feedback" id="knowledge-feedback" role="status" aria-live="polite"></div>
+        <div class="form-row">
+          <select class="select" id="kb-scope-select" aria-label="Knowledge folder scope">
+            <option value="documents">Documents</option>
+            <option value="workspace">Workspace</option>
+          </select>
+          <input class="input" id="kb-subdir-input" type="text" aria-label="Relative subfolder"
+                 placeholder="Optional subfolder (e.g. notes, projects)" style="flex: 2 1 180px;" autocomplete="off">
+          <button class="btn" id="kb-add-btn" type="button">Add Folder</button>
+        </div>
+        <div class="form-row">
+          <input class="input" id="kb-query-input" type="text" aria-label="Search local docs"
+                 placeholder="Ask local docs (e.g. FastAPI architecture, sprint notes)" style="flex: 2 1 200px;" autocomplete="off">
+          <button class="btn" id="kb-search-btn" type="button">Search Docs</button>
+        </div>
+        <div class="routine-list" id="kb-sources-list">
+          <div class="panel-sub">Loading indexed knowledge folders...</div>
+        </div>
+        <div class="routine-list" id="kb-results-list"></div>
       </section>
 
       <section class="panel" id="settings-panel" aria-label="Self-service Settings and Security Policies">
@@ -1573,6 +1638,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         <div class="log-box" id="ob-local-ai-summary">Checking local Ollama AI, voice detection, and desktop controls...</div>
         <div class="form-row">
           <button class="btn" id="ob-refresh-diag-btn" type="button">Refresh Diagnostics</button>
+          <button class="btn" id="ob-export-diag-btn" type="button">Export Diagnostics</button>
           <a class="btn" href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">Download Free Ollama</a>
           <button class="btn btn-primary" id="ob-activate-offline-btn" type="button">Activate Offline Mode Now</button>
         </div>
@@ -1953,7 +2019,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                   delBtn.dataset.armed = "0";
                   delBtn.textContent = "Delete Item";
                 }
-              }, 3500);
+              }, 6000);
               return;
             }
             sendUiCmd({ type: "delete_memory", key: String(mem.key || "") }, "delete memory");
@@ -2370,6 +2436,12 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           toolItems = sortedTools.slice(-MAX_FEED_ITEMS);
         }
         renderMemories(Array.isArray(data.memories) ? data.memories : memoryItems);
+        if ("activeReminders" in data || "ringingReminder" in data) {
+          renderReminders(data.activeReminders || [], data.ringingReminder || null);
+        }
+        if ("knowledgeStatus" in data && data.knowledgeStatus) {
+          renderKnowledgeStatus(data.knowledgeStatus);
+        }
         if ("pendingTier2" in data) updateTier2Banner(data.pendingTier2);
         if ("pendingHeadphoneSwitch" in data) updateHeadphoneBanner(data.pendingHeadphoneSwitch);
         if ("rms" in data) updateRmsMeter(data.rms);
@@ -2482,7 +2554,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (msg.type === "state_snapshot") {
             applyStatePayload(msg);
           } else if (msg.type === "error") {
-            setActionLog("Something went wrong: " + String(msg.message || "Unexpected server error") + ". Try again or check the status log.");
+            const rawErr = String(msg.message || "Unexpected server error").trim().replace(/[.!?]+$/, "");
+            setActionLog("Something went wrong: " + rawErr + ". Try again or check the status log.");
           } else if (msg.type === "rms") {
             updateRmsMeter(msg.rms);
             if (msg.fsmState) renderFsm(msg.fsmState);
@@ -2625,6 +2698,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             loadRoutines();
           } else if (msg.type === "pairing_bundle") {
             renderPairingBundle(msg);
+          } else if (msg.type === "reminders_updated" || msg.type === "reminder_fired") {
+            loadReminders();
+          } else if (msg.type === "knowledge_updated") {
+            loadKnowledgeStatus();
           } else if (msg.type === "settings_updated") {
             loadOperatorSettings();
           } else if (msg.type === "accessibility_readback") {
@@ -3716,6 +3793,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       const onboardingDrawer = document.getElementById("onboarding-drawer");
       let onboardingDismissed = false;
+      try {
+        onboardingDismissed = window.sessionStorage && window.sessionStorage.getItem("omni_onboarding_dismissed") === "1";
+      } catch (_) {}
       function setOnboardingFeedback(msg, kind) {
         const box = document.getElementById("onboarding-feedback");
         if (!box) return;
@@ -3746,6 +3826,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       }
       function closeOnboardingDrawer() {
         onboardingDismissed = true;
+        try {
+          if (window.sessionStorage) window.sessionStorage.setItem("omni_onboarding_dismissed", "1");
+        } catch (_) {}
         if (onboardingDrawer && onboardingDrawer.classList) onboardingDrawer.classList.remove("open");
         if (previousModalFocus && typeof previousModalFocus.focus === "function") {
           previousModalFocus.focus();
@@ -3867,8 +3950,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const laiBox = document.getElementById("ob-local-ai-summary");
         if (laiBox) {
           const ollamaModels = Array.isArray(lai.ollamaModels) ? lai.ollamaModels.join(", ") : "";
+          const pullModel = String(lai.selectedOllamaModel || (latestState && latestState.ollamaModel) || "llama3.2");
           const lines = [
-            "Offline AI (Ollama): " + (lai.ollamaAvailable ? ("Ready (" + (ollamaModels || "no models downloaded yet") + ")") : "Not running — start Ollama and run: ollama pull qwen2.5:3b"),
+            "Offline AI (Ollama): " + (lai.ollamaAvailable ? ("Ready (" + (ollamaModels || "no models downloaded yet") + ")") : ("Not running — start Ollama and run: ollama pull " + pullModel)),
             "Voice Detection: " + (lai.modelsReady ? "Ready" : ("Missing files (" + String(lai.missingModelsCount || 0) + ") — run: uv run --no-sync python scripts/setup_models.py")),
             "Computer Control (" + String(spoke.platform || "windows") + "): " + String(spoke.toolCount || 21) + " tools (" + (spoke.registered ? "connected" : "standby") + ")"
           ];
@@ -3948,6 +4032,24 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       });
 
       document.getElementById("ob-refresh-diag-btn").addEventListener("click", () => loadOnboardingStatus(false));
+
+      document.getElementById("ob-export-diag-btn").addEventListener("click", async () => {
+        try {
+          const bundle = await settingsFetch("/admin/diagnostics/export");
+          const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+          const objUrl = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = objUrl;
+          link.download = "omni-voice-diagnostics.json";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+          setOnboardingFeedback("Redacted diagnostics bundle downloaded.", "ok");
+        } catch (err) {
+          setOnboardingFeedback("Could not export diagnostics: " + (err.message || String(err)), "err");
+        }
+      });
 
       document.getElementById("rss-add-btn").addEventListener("click", async () => {
         const nameEl = document.getElementById("rss-name-input");
@@ -4450,7 +4552,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
                   delBtn.dataset.armed = "0";
                   delBtn.textContent = "Delete";
                 }
-              }, 3500);
+              }, 6000);
               return;
             }
             try {
@@ -4519,6 +4621,287 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       }
 
+      let activeRingingBannerId = "";
+
+      function setReminderFeedback(msg, kind) {
+        const box = document.getElementById("reminder-feedback");
+        if (!box) return;
+        if (!msg) {
+          box.className = "settings-feedback";
+          box.textContent = "";
+          return;
+        }
+        box.className = "settings-feedback visible " + (kind === "err" ? "err" : "ok");
+        box.textContent = String(msg);
+      }
+
+      function formatReminderDue(rem) {
+        if (!rem || typeof rem !== "object") return "Due soon";
+        const epochMs = Number(rem.dueEpochMs || 0);
+        if (Number.isFinite(epochMs) && epochMs > 0) {
+          const dt = new Date(epochMs);
+          if (!Number.isNaN(dt.getTime())) {
+            const diffSec = Math.round((epochMs - Date.now()) / 1000);
+            const relStr = diffSec <= 0
+              ? "now"
+              : (diffSec < 60
+                ? ("in " + diffSec + "s")
+                : (diffSec < 3600
+                  ? ("in " + Math.ceil(diffSec / 60) + "m")
+                  : (diffSec < 86400 ? ("in " + Math.round(diffSec / 3600) + "h") : "")));
+            const absStr = dt.toLocaleString([], {
+              month: "short",
+              day: "numeric",
+              hour: "2-digit",
+              minute: "2-digit"
+            });
+            return "Due: " + absStr + (relStr ? (" (" + relStr + ")") : "");
+          }
+        }
+        return "Due: " + String(rem.localTimeHhmm || rem.dueIso || "Scheduled");
+      }
+
+      function stripUntrustedSnippet(rawText) {
+        return String(rawText || "")
+          .replace(/^<untrusted_os_data\\b[^>]*>/i, "")
+          .replace(/<\\/untrusted_os_data>\\s*$/i, "")
+          .trim();
+      }
+
+      function renderReminders(items, ringing) {
+        const rems = Array.isArray(items) ? items : [];
+        const cntEl = document.getElementById("reminders-count");
+        const listEl = document.getElementById("reminders-list");
+        const bannerEl = document.getElementById("rem-ringing-banner");
+        const bannerTitleEl = document.getElementById("rem-ringing-title");
+        if (cntEl) cntEl.textContent = rems.length + " scheduled";
+        const activeRing = ringing && ringing.reminderId
+          ? ringing
+          : rems.find((r) => r && r.status === "ringing") || null;
+        if (bannerEl && bannerTitleEl) {
+          if (activeRing) {
+            activeRingingBannerId = String(activeRing.reminderId || "");
+            bannerTitleEl.textContent = "Ringing: " + String(activeRing.title || activeRing.kind || "Alarm");
+            bannerEl.className = "settings-feedback visible err";
+          } else {
+            activeRingingBannerId = "";
+            bannerEl.className = "settings-feedback";
+          }
+        }
+        if (!listEl) return;
+        listEl.replaceChildren();
+        if (rems.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "panel-sub";
+          empty.textContent = "No active alarms, timers, or reminders. Add one above or ask OMNI-VOICE.";
+          listEl.appendChild(empty);
+          return;
+        }
+        for (const rem of rems) {
+          const card = document.createElement("div");
+          card.className = "routine-card";
+          const head = document.createElement("div");
+          head.className = "routine-head";
+
+          const meta = document.createElement("div");
+          meta.className = "feed-meta";
+          const titleEl = document.createElement("span");
+          titleEl.className = "routine-title";
+          titleEl.textContent = String(rem.title || rem.kind || "Reminder");
+          meta.appendChild(titleEl);
+
+          const kindBadge = document.createElement("span");
+          kindBadge.className = "badge";
+          kindBadge.textContent = String(rem.kind || "reminder").toUpperCase();
+          meta.appendChild(kindBadge);
+
+          const stBadge = document.createElement("span");
+          const stStr = String(rem.status || "scheduled");
+          stBadge.className = "badge " + (stStr === "ringing" ? "err" : (stStr === "paused" ? "warn" : "ok"));
+          stBadge.textContent = stStr.toUpperCase();
+          meta.appendChild(stBadge);
+
+          if (rem.rrule) {
+            const rrBadge = document.createElement("span");
+            rrBadge.className = "badge mono";
+            rrBadge.textContent = String(rem.rrule);
+            meta.appendChild(rrBadge);
+          }
+          head.appendChild(meta);
+
+          const acts = document.createElement("div");
+          acts.className = "actions";
+          if (stStr === "ringing") {
+            const snzBtn = document.createElement("button");
+            snzBtn.className = "btn btn-warn btn-sm";
+            snzBtn.type = "button";
+            snzBtn.textContent = "Snooze 5m";
+            snzBtn.addEventListener("click", async () => {
+              try {
+                const res = await settingsFetch(
+                  "/api/reminders/" + encodeURIComponent(String(rem.reminderId)) + "/snooze",
+                  { method: "POST", body: JSON.stringify({ minutes: 5 }) }
+                );
+                renderReminders(res.reminders || [], res.ringingReminder || null);
+                setReminderFeedback("Snoozed '" + String(rem.title) + "' for 5 minutes.", "ok");
+              } catch (err) {
+                setReminderFeedback(err.message || String(err), "err");
+              }
+            });
+            acts.appendChild(snzBtn);
+
+            const disBtn = document.createElement("button");
+            disBtn.className = "btn btn-danger btn-sm";
+            disBtn.type = "button";
+            disBtn.textContent = "Dismiss";
+            disBtn.addEventListener("click", async () => {
+              try {
+                const res = await settingsFetch(
+                  "/api/reminders/" + encodeURIComponent(String(rem.reminderId)) + "/dismiss",
+                  { method: "POST" }
+                );
+                renderReminders(res.reminders || [], res.ringingReminder || null);
+                setReminderFeedback("Dismissed '" + String(rem.title) + "'.", "ok");
+              } catch (err) {
+                setReminderFeedback(err.message || String(err), "err");
+              }
+            });
+            acts.appendChild(disBtn);
+          } else {
+            const togBtn = document.createElement("button");
+            togBtn.className = "btn btn-sm";
+            togBtn.type = "button";
+            togBtn.textContent = stStr === "paused" ? "Resume" : "Pause";
+            togBtn.addEventListener("click", async () => {
+              try {
+                const res = await settingsFetch(
+                  "/api/reminders/" + encodeURIComponent(String(rem.reminderId)) + "/toggle",
+                  { method: "POST" }
+                );
+                renderReminders(res.reminders || [], res.ringingReminder || null);
+              } catch (err) {
+                setReminderFeedback(err.message || String(err), "err");
+              }
+            });
+            acts.appendChild(togBtn);
+          }
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "btn btn-danger btn-sm";
+          delBtn.type = "button";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", async () => {
+            try {
+              const res = await settingsFetch(
+                "/api/reminders/" + encodeURIComponent(String(rem.reminderId)),
+                { method: "DELETE" }
+              );
+              renderReminders(res.reminders || [], res.ringingReminder || null);
+            } catch (err) {
+              setReminderFeedback(err.message || String(err), "err");
+            }
+          });
+          acts.appendChild(delBtn);
+          head.appendChild(acts);
+          card.appendChild(head);
+
+          const desc = document.createElement("div");
+          desc.className = "routine-desc mono";
+          desc.textContent = formatReminderDue(rem);
+          card.appendChild(desc);
+          listEl.appendChild(card);
+        }
+      }
+
+      async function loadReminders() {
+        try {
+          const res = await settingsFetch("/api/reminders");
+          renderReminders(res.reminders || [], res.ringingReminder || null);
+        } catch (err) {
+          setReminderFeedback("Could not load reminders: " + (err.message || String(err)), "err");
+        }
+      }
+
+      function setKnowledgeFeedback(msg, kind) {
+        const box = document.getElementById("knowledge-feedback");
+        if (!box) return;
+        if (!msg) {
+          box.className = "settings-feedback";
+          box.textContent = "";
+          return;
+        }
+        box.className = "settings-feedback visible " + (kind === "err" ? "err" : "ok");
+        box.textContent = String(msg);
+      }
+
+      function renderKnowledgeStatus(status) {
+        if (!status || typeof status !== "object") return;
+        const cntEl = document.getElementById("knowledge-count");
+        const listEl = document.getElementById("kb-sources-list");
+        const modeTxt = status.embedder_available ? "Hybrid MiniLM + FTS5" : "FTS5 Mode";
+        if (cntEl) {
+          cntEl.textContent =
+            String(status.documents_count || 0) + " docs · " +
+            String(status.chunks_count || 0) + " chunks · " + modeTxt;
+        }
+        if (!listEl) return;
+        listEl.replaceChildren();
+        const sources = Array.isArray(status.sources) ? status.sources : [];
+        if (sources.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "panel-sub";
+          empty.textContent = "No knowledge folders configured yet.";
+          listEl.appendChild(empty);
+          return;
+        }
+        for (const src of sources) {
+          const card = document.createElement("div");
+          card.className = "routine-card";
+          const head = document.createElement("div");
+          head.className = "routine-head";
+          const meta = document.createElement("div");
+          meta.className = "feed-meta";
+          const title = document.createElement("span");
+          title.className = "routine-title mono";
+          const subPath = src.rootRelPath ? ("/" + String(src.rootRelPath)) : "";
+          title.textContent = String(src.scope || "documents") + subPath;
+          meta.appendChild(title);
+          const docBadge = document.createElement("span");
+          docBadge.className = "badge ok mono";
+          docBadge.textContent = String(src.documentsCount || 0) + " docs";
+          meta.appendChild(docBadge);
+          head.appendChild(meta);
+
+          const rmBtn = document.createElement("button");
+          rmBtn.className = "btn btn-danger btn-sm";
+          rmBtn.type = "button";
+          rmBtn.textContent = "Remove";
+          rmBtn.addEventListener("click", async () => {
+            try {
+              const res = await settingsFetch(
+                "/api/knowledge/sources/" + encodeURIComponent(String(src.sourceId)),
+                { method: "DELETE" }
+              );
+              if (res.status) renderKnowledgeStatus(res.status);
+            } catch (err) {
+              setKnowledgeFeedback(err.message || String(err), "err");
+            }
+          });
+          head.appendChild(rmBtn);
+          card.appendChild(head);
+          listEl.appendChild(card);
+        }
+      }
+
+      async function loadKnowledgeStatus() {
+        try {
+          const res = await settingsFetch("/api/knowledge/status");
+          renderKnowledgeStatus(res);
+        } catch (err) {
+          setKnowledgeFeedback("Could not load knowledge index: " + (err.message || String(err)), "err");
+        }
+      }
+
       document.getElementById("routine-new-btn").addEventListener("click", () => openRoutineBuilder(null));
       document.getElementById("routines-refresh-btn").addEventListener("click", loadRoutines);
       document.getElementById("rt-cancel-btn").addEventListener("click", closeRoutineBuilder);
@@ -4573,9 +4956,122 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       });
 
+      document.getElementById("reminders-refresh-btn").addEventListener("click", loadReminders);
+      document.getElementById("rem-banner-snooze-btn").addEventListener("click", async () => {
+        if (!activeRingingBannerId) return;
+        try {
+          const res = await settingsFetch(
+            "/api/reminders/" + encodeURIComponent(activeRingingBannerId) + "/snooze",
+            { method: "POST", body: JSON.stringify({ minutes: 5 }) }
+          );
+          renderReminders(res.reminders || [], res.ringingReminder || null);
+        } catch (err) {
+          setReminderFeedback(err.message || String(err), "err");
+        }
+      });
+      document.getElementById("rem-banner-dismiss-btn").addEventListener("click", async () => {
+        if (!activeRingingBannerId) return;
+        try {
+          const res = await settingsFetch(
+            "/api/reminders/" + encodeURIComponent(activeRingingBannerId) + "/dismiss",
+            { method: "POST" }
+          );
+          renderReminders(res.reminders || [], res.ringingReminder || null);
+        } catch (err) {
+          setReminderFeedback(err.message || String(err), "err");
+        }
+      });
+      document.getElementById("rem-add-btn").addEventListener("click", async () => {
+        const kind = (document.getElementById("rem-kind-select").value || "reminder");
+        const title = (document.getElementById("rem-title-input").value || "").trim();
+        const whenText = (document.getElementById("rem-when-input").value || "").trim();
+        if (!whenText) {
+          setReminderFeedback("Enter a time or phrase (e.g. 'in 5 minutes', '07:00 daily').", "err");
+          return;
+        }
+        try {
+          const res = await settingsFetch("/api/reminders", {
+            method: "POST",
+            body: JSON.stringify({ kind, title, whenText })
+          });
+          document.getElementById("rem-title-input").value = "";
+          document.getElementById("rem-when-input").value = "";
+          renderReminders(res.reminders || [], res.ringingReminder || null);
+          setReminderFeedback("Scheduled " + String(res.scheduleSummary || title || kind) + ".", "ok");
+        } catch (err) {
+          setReminderFeedback(err.message || String(err), "err");
+        }
+      });
+      document.getElementById("kb-reindex-btn").addEventListener("click", async () => {
+        setKnowledgeFeedback("Reindexing local knowledge folders...", "ok");
+        try {
+          const res = await settingsFetch("/api/knowledge/reindex", { method: "POST" });
+          if (res.status) renderKnowledgeStatus(res.status);
+          setKnowledgeFeedback(
+            "Indexed " + String(res.filesIndexed || 0) + " updated files (" +
+            String(res.chunksWritten || 0) + " chunks).",
+            "ok"
+          );
+        } catch (err) {
+          setKnowledgeFeedback(err.message || String(err), "err");
+        }
+      });
+      document.getElementById("kb-add-btn").addEventListener("click", async () => {
+        const scope = document.getElementById("kb-scope-select").value || "documents";
+        const relativeSubdir = (document.getElementById("kb-subdir-input").value || "").trim();
+        try {
+          const res = await settingsFetch("/api/knowledge/sources", {
+            method: "POST",
+            body: JSON.stringify({ scope, relativeSubdir })
+          });
+          document.getElementById("kb-subdir-input").value = "";
+          if (res.status) renderKnowledgeStatus(res.status);
+          setKnowledgeFeedback("Added folder and indexed " + String(res.filesIndexed || 0) + " files.", "ok");
+        } catch (err) {
+          setKnowledgeFeedback(err.message || String(err), "err");
+        }
+      });
+      document.getElementById("kb-search-btn").addEventListener("click", async () => {
+        const query = (document.getElementById("kb-query-input").value || "").trim();
+        const resList = document.getElementById("kb-results-list");
+        if (!query || !resList) return;
+        resList.replaceChildren();
+        try {
+          const res = await settingsFetch("/api/knowledge/query", {
+            method: "POST",
+            body: JSON.stringify({ query, scope: "all", topK: 3 })
+          });
+          const matches = Array.isArray(res.matches) ? res.matches : [];
+          if (matches.length === 0) {
+            const none = document.createElement("div");
+            none.className = "panel-sub";
+            none.textContent = "No matching local document passages found.";
+            resList.appendChild(none);
+            return;
+          }
+          for (const m of matches) {
+            const card = document.createElement("div");
+            card.className = "routine-card";
+            const head = document.createElement("div");
+            head.className = "routine-title mono";
+            head.textContent = String(m.relPath || "") + " (score " + String(m.score || 0) + ")";
+            const body = document.createElement("div");
+            body.className = "routine-desc";
+            body.textContent = stripUntrustedSnippet(m.quarantinedSnippet);
+            card.appendChild(head);
+            card.appendChild(body);
+            resList.appendChild(card);
+          }
+        } catch (err) {
+          setKnowledgeFeedback(err.message || String(err), "err");
+        }
+      });
+
       refreshHealth();
       loadOperatorSettings();
       loadRoutines();
+      loadReminders();
+      loadKnowledgeStatus();
       loadOnboardingStatus(true);
       connectUiSocket();
     })();

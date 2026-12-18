@@ -8,12 +8,15 @@ import binascii
 import contextlib
 import json
 import os
+import platform
 import re
 import secrets
 import signal
+import sys
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlparse
@@ -29,7 +32,13 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from security_policy import validate_custom_privacy_rule, validate_custom_tier1_app_name
+from security_policy import (
+    redact_secrets,
+    sanitize_plain_text,
+    validate_custom_privacy_rule,
+    validate_custom_tier1_app_name,
+)
+from security_policy.path_guard import PathSecurityError
 from shared_contracts import (
     MCP_PROTOCOL_VERSION,
     TOOL_REGISTRY,
@@ -47,6 +56,7 @@ from workers.news_briefing import (
 from core_hub.config import HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.desktop_health import probe_interactive_desktop
+from core_hub.hub_tools import serialize_reminder_record
 from core_hub.hud import render_floating_hud_html
 from core_hub.key_manager import normalize_and_repair_key
 from core_hub.mcp_router import ReverseMcpSessionTransport, build_host_stdio_spoke_client
@@ -72,6 +82,7 @@ from core_hub.routines import (
     validate_routine_steps,
 )
 from core_hub.secret_store import EncryptedSecretVault, default_vault_backend
+from core_hub.time_parser import parse_reminder_schedule
 from core_hub.version import get_app_version
 
 
@@ -143,6 +154,40 @@ class _OnboardingKeySaveRequest(BaseModel):
     label: str = Field(default="", max_length=64)
 
 
+class _ReminderCreateRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    kind: Literal["alarm", "timer", "reminder"] = "reminder"
+    title: str = Field(default="", max_length=160)
+    durationSeconds: int | None = Field(default=None, ge=1, le=86400 * 30)
+    whenText: str | None = Field(default=None, max_length=160)
+    triggerAtIso: str | None = Field(default=None, max_length=64)
+    rrule: str | None = Field(default=None, max_length=120)
+    targetDevice: str = Field(default="hub", min_length=1, max_length=24)
+    routineId: str | None = Field(default=None, max_length=64)
+
+
+class _ReminderSnoozeRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    minutes: int = Field(default=5, ge=1, le=60)
+
+
+class _KnowledgeSourceRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    scope: Literal["documents", "workspace"] = "documents"
+    relativeSubdir: str = Field(default="", max_length=240)
+
+
+class _KnowledgeQueryRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    query: str = Field(min_length=1, max_length=240)
+    scope: Literal["all", "documents", "workspace"] = "all"
+    topK: int = Field(default=3, ge=1, le=10)
+
+
 class _OnboardingAudioDefaultsRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -170,6 +215,10 @@ def _inspect_local_models_status() -> dict[str, Any]:
     sherpa_tts_dir = models_dir / "sherpa-onnx" / "tts"
     sherpa_stt_ok = sherpa_stt_dir.is_dir() and any(sherpa_stt_dir.glob("*.onnx"))
     sherpa_tts_ok = sherpa_tts_dir.is_dir() and any(sherpa_tts_dir.glob("*.onnx"))
+    piper_hi_ok = (models_dir / "hi_IN-rohan-medium.onnx").is_file()
+    minilm_ok = (models_dir / "all-MiniLM-L6-v2.onnx").is_file() and (
+        models_dir / "all-MiniLM-L6-v2.vocab.txt"
+    ).is_file()
     items = [
         {"name": "Silero VAD", "path": "models/silero_vad.onnx", "ready": silero_ok},
         {"name": "OpenWakeWord", "path": "models/openwakeword", "ready": wake_ok},
@@ -183,6 +232,8 @@ def _inspect_local_models_status() -> dict[str, Any]:
         "kokoroTtsReady": kokoro_ok,
         "sherpaSttReady": sherpa_stt_ok,
         "sherpaTtsReady": sherpa_tts_ok,
+        "piperHiTtsReady": piper_hi_ok,
+        "minilmReady": minilm_ok,
     }
 
 
@@ -1321,6 +1372,7 @@ def create_app(
         endpoint: str,
         *,
         require_json: bool = False,
+        require_ui_read: bool = False,
     ) -> JSONResponse | None:
         await _ensure_store_ready()
         token = _extract_bearer_token(request.headers)
@@ -1391,8 +1443,9 @@ def create_app(
             "DELETE",
             "PATCH",
         }
+        needs_ui_token = (is_mutating_api or require_ui_read) and endpoint.startswith("/api/")
         client_host = request.client.host.strip().lower() if request.client else ""
-        if is_mutating_api and _should_require_ui_token(client_host) and not has_valid_ui_tok:
+        if needs_ui_token and _should_require_ui_token(client_host) and not has_valid_ui_tok:
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Missing UI capability token or Bearer authorization"},
@@ -1708,6 +1761,174 @@ def create_app(
                 **active_orchestrator.vision_status_dict(),
                 **pairing_manager.status(),
             },
+        )
+
+    @app.get("/admin/diagnostics/export")
+    async def admin_export_diagnostics(request: Request) -> JSONResponse:
+        await _ensure_store_ready()
+        bearer_tok = _extract_bearer_token(request.headers)
+        bearer_ok = bearer_tok is not None and await _is_authorized_token(
+            bearer_tok, cfg, active_orchestrator
+        )
+        ui_tok = request.headers.get("x-omni-ui-token")
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        ui_ok = (
+            _is_loopback_client(request)
+            and sec_fetch_site != "cross-site"
+            and _is_valid_ui_token(ui_tok)
+        )
+        if not (bearer_ok or ui_ok):
+            return JSONResponse(
+                status_code=401 if _is_loopback_client(request) else 403,
+                content={"detail": "Valid X-Omni-UI-Token or Bearer token required"},
+            )
+
+        secret_literals: list[str] = [
+            s
+            for s in (
+                cfg.streamable_http_bearer_token,
+                ui_session_token,
+                cfg.gemini_api_key or "",
+                *cfg.gemini_api_keys,
+            )
+            if s
+        ]
+        with contextlib.suppress(Exception):
+            vault_obj = active_orchestrator.key_manager.vault
+            if vault_obj is not None:
+                secret_literals.extend(k for k in vault_obj.get_raw_keys() if k)
+        secret_tuple = tuple(dict.fromkeys(secret_literals))
+
+        def _scrub(val: Any) -> Any:
+            if isinstance(val, str):
+                cleaned = val
+                for lit in secret_tuple:
+                    if len(lit) >= 6 and lit in cleaned:
+                        cleaned = cleaned.replace(lit, "[REDACTED_SECRET]")
+                return redact_secrets(cleaned)
+            if isinstance(val, Mapping):
+                return {str(k): _scrub(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_scrub(item) for item in val]
+            if isinstance(val, tuple):
+                return [_scrub(item) for item in val]
+            return val
+
+        schema_ver = await active_orchestrator.memory_store.get_schema_version()
+        journal_mode = await active_orchestrator.memory_store.get_journal_mode()
+        table_counts = await active_orchestrator.memory_store.get_table_row_counts()
+        probe = cached_audio_probe[0]
+        engine = desktop_audio_holder[0]
+        key_snaps = active_orchestrator.key_manager.status_snapshot()
+        healthy_keys = sum(1 for s in key_snaps if s.state.value == "HEALTHY")
+        cooldown_keys = sum(1 for s in key_snaps if s.state.value == "COOLDOWN")
+        exhausted_keys = sum(1 for s in key_snaps if s.state.value == "EXHAUSTED")
+
+        audit_logger = active_orchestrator.policy_engine.audit_logger
+        chain_valid = True
+        chain_error: str | None = None
+        recent_audit: list[dict[str, Any]] = []
+        audit_checked = 0
+        if audit_logger is not None and audit_logger.path.is_file():
+            try:
+                chain_valid = await asyncio.to_thread(
+                    audit_logger.verify_chain, audit_logger.path
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                chain_valid = False
+                chain_error = f"{type(exc).__name__}: {exc}"
+            try:
+                raw_lines = (
+                    await asyncio.to_thread(
+                        audit_logger.path.read_text, encoding="utf-8", errors="replace"
+                    )
+                ).splitlines()
+                audit_checked = len(raw_lines)
+                for ln in raw_lines[-100:]:
+                    if not ln.strip():
+                        continue
+                    with contextlib.suppress(json.JSONDecodeError, ValueError):
+                        parsed_entry = json.loads(ln)
+                        if isinstance(parsed_entry, dict):
+                            recent_audit.append(parsed_entry)
+            except OSError:
+                recent_audit = []
+
+        bundle: dict[str, Any] = {
+            "appVersion": get_app_version(),
+            "generatedUtc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "platform": {
+                "system": platform.system(),
+                "release": platform.release(),
+                "hostPlatform": cfg.host_platform.value,
+                "pythonVersion": sys.version.split()[0],
+            },
+            "sqlite": {
+                "schemaVersion": schema_ver,
+                "journalMode": journal_mode,
+                "tableCounts": table_counts,
+            },
+            "audio": {
+                "profile": active_orchestrator.audio_profile.value,
+                "listeningMode": active_orchestrator.listening_mode.value,
+                "desktopAudioRunning": bool(engine is not None and engine.running),
+                "available": bool(probe.audio_available) if probe is not None else False,
+                "inputCount": len(probe.input_devices) if probe is not None else 0,
+                "outputCount": len(probe.output_devices) if probe is not None else 0,
+                "inputDevice": cfg.input_device,
+                "outputDevice": cfg.output_device,
+            },
+            "spokes": active_orchestrator.mcp_router.spoke_metadata(),
+            "runtime": {
+                "fsmState": active_orchestrator.fsm.state.value,
+                "circuitState": active_orchestrator.circuit_breaker.state.value,
+                "activeModel": active_orchestrator.live_client.active_model,
+                "localOnlyMode": bool(
+                    active_orchestrator.build_ui_snapshot().get(
+                        "localOnlyMode", cfg.local_only_mode
+                    )
+                ),
+                "enableTls": _is_tls_ready(),
+                "enableMdns": bool(cfg.enable_mdns_discovery),
+                "enableHotkeys": bool(cfg.enable_hotkeys),
+                "keyPool": {
+                    "total": len(key_snaps),
+                    "healthy": healthy_keys,
+                    "cooldown": cooldown_keys,
+                    "exhausted": exhausted_keys,
+                    "keys": [
+                        {
+                            "maskedKey": s.masked_key,
+                            "state": s.state.value,
+                            "cooldownRemainingS": s.cooldown_remaining_s,
+                        }
+                        for s in key_snaps
+                    ],
+                },
+            },
+            "features": {
+                "defaultBrowser": cfg.default_browser,
+                "visionStreamFps": cfg.vision_stream_fps,
+                "visionAutoStopSeconds": cfg.vision_auto_stop_seconds,
+                "allowDynamicAppLaunch": cfg.allow_safe_unlisted_app_launch,
+                "enableHinglishTier2Confirm": cfg.enable_hinglish_tier2_voice_confirm,
+                "enableRateLimiting": cfg.enable_rate_limiting,
+            },
+            "audit": {
+                "chainValid": chain_valid,
+                "chainError": chain_error,
+                "entriesChecked": audit_checked,
+                "recentEntries": recent_audit,
+            },
+        }
+        redacted_bundle = _scrub(bundle)
+        return JSONResponse(
+            status_code=200,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="omni-voice-diagnostics.json"',
+            },
+            content=redacted_bundle,
         )
 
     @app.post("/admin/shutdown")
@@ -2693,6 +2914,337 @@ def create_app(
             },
         )
 
+    async def _serialize_reminders_payload() -> dict[str, Any]:
+        rems = await active_orchestrator.refresh_reminders_cache()
+        snap = active_orchestrator.build_ui_snapshot()
+        return {
+            "count": len(rems),
+            "reminders": rems,
+            "ringingReminder": snap.get("ringingReminder"),
+        }
+
+    @app.get("/api/reminders")
+    async def api_list_reminders(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/reminders", require_ui_read=True
+        )
+        if denied is not None:
+            return denied
+        return JSONResponse(status_code=200, content=await _serialize_reminders_payload())
+
+    @app.post("/api/reminders")
+    async def api_create_reminder(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/reminders", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _ReminderCreateRequest.model_validate(await request.json())
+            parsed = parse_reminder_schedule(
+                duration_seconds=body.durationSeconds,
+                when_text=body.whenText,
+                trigger_at_iso=body.triggerAtIso,
+                rrule=body.rrule,
+            )
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+        if body.routineId:
+            attached = await active_orchestrator.memory_store.get_routine(body.routineId)
+            if attached is None:
+                return JSONResponse(
+                    status_code=404,
+                    content={"detail": f"Routine '{body.routineId}' not found"},
+                )
+            try:
+                validate_routine_steps(
+                    [
+                        {
+                            "toolName": st.tool_name,
+                            "arguments": dict(st.arguments),
+                            "delayMs": st.delay_ms,
+                            "onError": st.on_error,
+                            "label": st.label,
+                            "targetPlatform": st.target_platform,
+                        }
+                        for st in attached.steps
+                    ],
+                    platform=cfg.host_platform,
+                    policy_engine=active_orchestrator.policy_engine,
+                    require_tier1_only=True,
+                )
+            except ValueError as exc:
+                return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+        clean_title = body.title.strip() or body.kind.title()
+        created = await active_orchestrator.memory_store.create_reminder(
+            kind=body.kind,
+            title=clean_title,
+            due_epoch_ms=parsed.due_epoch_ms,
+            local_time_hhmm=parsed.local_time_hhmm,
+            tz_name=parsed.tz_name,
+            rrule=parsed.rrule,
+            target_device=body.targetDevice.strip().lower(),
+            routine_id=body.routineId,
+        )
+        payload = await _serialize_reminders_payload()
+        active_orchestrator._emit_ui_event({"type": "reminders_updated"})
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "saved": True,
+                "scheduleSummary": parsed.normalized_summary,
+                "reminder": serialize_reminder_record(created, quarantine_title=False),
+                **payload,
+            },
+        )
+
+    @app.post("/api/reminders/{reminder_id}/snooze")
+    async def api_snooze_reminder(reminder_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/reminders/{id}/snooze", require_json=True
+        )
+        if denied is not None:
+            return denied
+        minutes = 5
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                body = _ReminderSnoozeRequest.model_validate(json.loads(raw_body.decode("utf-8")))
+                minutes = body.minutes
+            except Exception as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        target = await active_orchestrator.memory_store.get_reminder(reminder_id)
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Reminder '{reminder_id}' not found"},
+            )
+        updated = await active_orchestrator.snooze_active_reminder(
+            target.reminder_id, minutes=minutes
+        )
+        payload = await _serialize_reminders_payload()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "snoozed": True,
+                "reminder": updated
+                or serialize_reminder_record(target, quarantine_title=False),
+                **payload,
+            },
+        )
+
+    @app.post("/api/reminders/{reminder_id}/dismiss")
+    async def api_dismiss_reminder(reminder_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/reminders/{id}/dismiss"
+        )
+        if denied is not None:
+            return denied
+        target = await active_orchestrator.memory_store.get_reminder(reminder_id)
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Reminder '{reminder_id}' not found"},
+            )
+        updated = await active_orchestrator.dismiss_active_reminder(target.reminder_id)
+        payload = await _serialize_reminders_payload()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "dismissed": True,
+                "reminder": updated
+                or serialize_reminder_record(target, quarantine_title=False),
+                **payload,
+            },
+        )
+
+    @app.post("/api/reminders/{reminder_id}/toggle")
+    async def api_toggle_reminder(reminder_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/reminders/{id}/toggle"
+        )
+        if denied is not None:
+            return denied
+        target = await active_orchestrator.memory_store.get_reminder(reminder_id)
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Reminder '{reminder_id}' not found"},
+            )
+        if target.status in {"dismissed", "fired"}:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": f"Reminder '{reminder_id}' is already {target.status}."},
+            )
+        new_status = "scheduled" if target.status == "paused" else "paused"
+        updated = await active_orchestrator.memory_store.update_reminder_state(
+            target.reminder_id, status=new_status
+        )
+        payload = await _serialize_reminders_payload()
+        active_orchestrator._emit_ui_event({"type": "reminders_updated"})
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "reminder": serialize_reminder_record(
+                    updated or target, quarantine_title=False
+                ),
+                **payload,
+            },
+        )
+
+    @app.delete("/api/reminders/{reminder_id}")
+    async def api_delete_reminder(reminder_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/reminders/{id}")
+        if denied is not None:
+            return denied
+        target = await active_orchestrator.memory_store.get_reminder(reminder_id)
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Reminder '{reminder_id}' not found"},
+            )
+        if target.status == "ringing":
+            await active_orchestrator.dismiss_active_reminder(target.reminder_id)
+        deleted = await active_orchestrator.memory_store.delete_reminder(target.reminder_id)
+        payload = await _serialize_reminders_payload()
+        active_orchestrator._emit_ui_event({"type": "reminders_updated"})
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={"deleted": deleted, "reminderId": reminder_id, **payload},
+        )
+
+    @app.get("/api/knowledge/status")
+    async def api_knowledge_status(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/knowledge/status", require_ui_read=True
+        )
+        if denied is not None:
+            return denied
+        snap_dict = await active_orchestrator.refresh_knowledge_status_cache()
+        return JSONResponse(status_code=200, content=snap_dict)
+
+    @app.post("/api/knowledge/sources")
+    async def api_knowledge_add_source(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/knowledge/sources", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _KnowledgeSourceRequest.model_validate(await request.json())
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        try:
+            added = await active_orchestrator.knowledge_store.add_source(
+                body.scope, body.relativeSubdir
+            )
+            reidx = await active_orchestrator.knowledge_store.reindex_source(added.source_id)
+        except PathSecurityError as exc:
+            return JSONResponse(status_code=403, content={"detail": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        status_dict = await active_orchestrator.refresh_knowledge_status_cache()
+        active_orchestrator._emit_ui_event({"type": "knowledge_updated"})
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "added": True,
+                "source": {
+                    "sourceId": added.source_id,
+                    "scope": added.scope,
+                    "rootRelPath": added.root_rel_path,
+                },
+                "filesIndexed": reidx.files_indexed,
+                "chunksWritten": reidx.chunks_written,
+                "status": status_dict,
+            },
+        )
+
+    @app.delete("/api/knowledge/sources/{source_id}")
+    async def api_knowledge_remove_source(source_id: str, request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/knowledge/sources/{source_id}"
+        )
+        if denied is not None:
+            return denied
+        removed = await active_orchestrator.knowledge_store.remove_source(source_id)
+        if not removed:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Knowledge source '{source_id}' not found"},
+            )
+        status_dict = await active_orchestrator.refresh_knowledge_status_cache()
+        active_orchestrator._emit_ui_event({"type": "knowledge_updated"})
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={"removed": True, "sourceId": source_id, "status": status_dict},
+        )
+
+    @app.post("/api/knowledge/reindex")
+    async def api_knowledge_reindex(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/knowledge/reindex")
+        if denied is not None:
+            return denied
+        with contextlib.suppress(Exception):
+            await active_orchestrator.knowledge_store.ensure_default_documents_source()
+        reidx = await active_orchestrator.knowledge_store.reindex_all()
+        status_dict = await active_orchestrator.refresh_knowledge_status_cache()
+        active_orchestrator._emit_ui_event({"type": "knowledge_updated"})
+        active_orchestrator.emit_state_snapshot()
+        return JSONResponse(
+            status_code=200,
+            content={
+                "sourcesScanned": reidx.sources_scanned,
+                "filesSeen": reidx.files_seen,
+                "filesIndexed": reidx.files_indexed,
+                "filesSkippedUnchanged": reidx.files_skipped_unchanged,
+                "filesSkippedUnsafeOrError": reidx.files_skipped_unsafe_or_error,
+                "chunksWritten": reidx.chunks_written,
+                "filesPruned": reidx.files_pruned,
+                "status": status_dict,
+            },
+        )
+
+    @app.post("/api/knowledge/query")
+    async def api_knowledge_query(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/knowledge/query", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _KnowledgeQueryRequest.model_validate(await request.json())
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        matches = await active_orchestrator.knowledge_store.query(
+            body.query, scope=body.scope, top_k=body.topK
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "query": sanitize_plain_text(body.query, max_chars=240),
+                "scope": body.scope,
+                "count": len(matches),
+                "matches": [
+                    {
+                        "relPath": m.rel_path,
+                        "scope": m.scope,
+                        "chunkIndex": m.chunk_index,
+                        "score": round(m.score, 4),
+                        "quarantinedSnippet": m.quarantined_snippet,
+                    }
+                    for m in matches
+                ],
+            },
+        )
+
     @app.api_route(
         "/sse",
         methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
@@ -3234,6 +3786,27 @@ def create_app(
         if callable(register_vision_dl):
             register_vision_dl(_enqueue_vision_cmd)
 
+        def _on_ws_audio_ui_event(ev: dict[str, Any]) -> None:
+            if (
+                ev.get("type") == "reminder_fired"
+                and not ev.get("focusSuppressed")
+                and latest_android_audio_id[0] in {None, conn_id}
+            ):
+                _enqueue_vision_cmd(
+                    json.dumps(
+                        {
+                            "type": "alarm_ring",
+                            "reminder": ev.get("reminder"),
+                            "missedCount": int(ev.get("missedCount") or 0),
+                        }
+                    )
+                )
+
+        subscribe_ui = getattr(active_orchestrator, "subscribe_ui_events", None)
+        unsubscribe_ui = getattr(active_orchestrator, "unsubscribe_ui_events", None)
+        if callable(subscribe_ui):
+            subscribe_ui(_on_ws_audio_ui_event)
+
         async def _flush_ws_downlink(max_chunks: int | None = None) -> None:
             while not vision_control_queue.empty():
                 with contextlib.suppress(asyncio.QueueEmpty):
@@ -3419,6 +3992,8 @@ def create_app(
         except Exception as exc:
             _LOGGER.warning("ws_audio.error", error=str(exc))
         finally:
+            if callable(unsubscribe_ui):
+                unsubscribe_ui(_on_ws_audio_ui_event)
             if has_output_waiter and callable(unregister_waiter):
                 unregister_waiter(output_ready_event)
             if callable(unregister_vision_dl):
@@ -3768,6 +4343,29 @@ def create_app(
                         await websocket.send_text(
                             json.dumps({"type": "error", "message": str(exc)})
                         )
+                elif ev_type == "snooze_reminder":
+                    raw_rid = str(event.get("reminderId") or "").strip() or None
+                    try:
+                        mins = max(1, min(60, int(event.get("minutes") or 5)))
+                    except (TypeError, ValueError):
+                        mins = 5
+                    await active_orchestrator.snooze_active_reminder(raw_rid, minutes=mins)
+                elif ev_type == "dismiss_reminder":
+                    raw_rid = str(event.get("reminderId") or "").strip() or None
+                    await active_orchestrator.dismiss_active_reminder(raw_rid)
+                elif ev_type == "reindex_knowledge":
+                    async def _run_kb_reindex() -> None:
+                        kb = active_orchestrator.knowledge_store
+                        with contextlib.suppress(Exception):
+                            await kb.ensure_default_documents_source()
+                        await kb.reindex_all()
+                        await active_orchestrator.refresh_knowledge_status_cache()
+                        active_orchestrator._emit_ui_event({"type": "knowledge_updated"})
+                        active_orchestrator.emit_state_snapshot()
+
+                    kb_task = asyncio.create_task(_run_kb_reindex())
+                    bg_tasks.add(kb_task)
+                    kb_task.add_done_callback(_on_bg_task_done)
                 elif ev_type == "ping":
                     await websocket.send_text(json.dumps({"type": "pong", "ts": time.time()}))
         except WebSocketDisconnect:
