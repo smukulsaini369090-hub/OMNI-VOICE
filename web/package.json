@@ -1,14 +1,15 @@
 {
   "name": "omni-voice-web",
-  "version": "2.8.2",
+  "version": "2.9.0",
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build",
     "start": "next start",
-    "lint": "biome check src tests && tsc --noEmit",
+    "lint": "biome check src tests e2e playwright.config.ts && tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run tests",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "lucide-react": "^0.577.0",
@@ -20,6 +21,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/postcss": "^4.1.18",
     "@types/node": "^22.15.30",
     "@types/react": "^19.2.14",

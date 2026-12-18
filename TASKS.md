@@ -28,3 +28,7 @@
 - [x] **Task 6: Version `2.7.0` Truth Sync, CI Expansion & Pre-Ship Verification Gates**
   - **Targets:** `pyproject.toml`, `.github/workflows/ci.yml`, `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `TASKS.md`, `web/`
   - **Scope:** Synchronized `2.7.0` across Python, Android, docs, and web showcase; removed unused mypy overrides; added Android Gradle & Next.js CI jobs; verified `pytest`, `mypy --strict`, `ruff`, `check_zero_stubs.py`, and web build gates.
+
+- [x] **Task 7: Wave 1 + Wave 2 Institutional Hardening (`v2.9.0`)**
+  - **Targets:** `core-hub/core_hub/{time_parser,vector_index,hub_tools,memory_store,app,console,hud,orchestrator,offline_fallback,session_manager}.py`, `workers/workers/scheduler.py`, `security-policy/security_policy/path_guard.py`, `scripts/{floating_hud,setup_models,tray_app,OmniVoiceLauncher}.*`, `web/e2e/`, `tests/unit/test_wave2_*.py`
+  - **Scope:** Stabilized persistent reminders scheduler + hybrid FTS5/MiniLM knowledge index (8 Hub tools total) + Playwright E2E; hardened PathGuard/vector_index TOCTOU & corrupted-BLOB handling; added forward-only `PRAGMA user_version` migrations (`SCHEMA_VERSION = 2`) + retention pruning, auth-gated redacted `GET /admin/diagnostics/export`, soak/chaos tests, config/doc drift reconciliation, and `v2.9.0` version parity.

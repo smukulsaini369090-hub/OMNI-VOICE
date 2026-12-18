@@ -1,6 +1,6 @@
 [project]
 name = "omni-voice"
-version = "2.8.2"
+version = "2.9.0"
 description = "Sub-800ms cross-platform hands-free voice OS controller powered by Gemini Live, MCP 2025-03-26 spokes, and a 3-tier security sandbox"
 readme = "README.md"
 license = { text = "MIT" }
@@ -33,6 +33,7 @@ dependencies = [
     "openwakeword>=0.6.0",
     "pillow>=11.0.0",
     "piper-tts>=1.4.0",
+    "pypdf>=5.0.0",
     "psutil>=6.1.0",
     "pydantic>=2.9.0,<3.0.0",
     "python-dotenv>=1.0.1",
@@ -52,6 +53,7 @@ dependencies = [
     "winrt-Windows.Devices.Radios>=3.0; sys_platform == 'win32'",
     "winrt-Windows.Networking.Connectivity>=3.0; sys_platform == 'win32'",
     "winrt-Windows.Networking.NetworkOperators>=3.0; sys_platform == 'win32'",
+    "tzdata>=2024.2; sys_platform == 'win32'",
     "pystray>=0.19.5",
     "segno>=1.6.6",
 ]
@@ -156,6 +158,7 @@ module = [
     "AppKit.*",
     "ApplicationServices.*",
     "Quartz.*",
+    "piper.*",
 ]
 ignore_missing_imports = true
 

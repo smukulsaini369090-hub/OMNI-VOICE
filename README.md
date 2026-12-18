@@ -6,7 +6,7 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 <p align="center">
   <a href="https://omni-voice-seven.vercel.app/"><img src="https://img.shields.io/badge/Live%20Portal-omni--voice--seven.vercel.app-0A7EA4?style=for-the-badge&logo=vercel&logoColor=white" alt="Live Portal" /></a>
   <a href="https://github.com/smukulsaini369090-hub/OMNI-VOICE/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smukulsaini369090-hub/OMNI-VOICE/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.8.2-0A7EA4" alt="Version v2.8.2" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v2.9.0-0A7EA4" alt="Version v2.9.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20(3.12)-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0A7EA4" alt="MCP 2025-03-26" />
@@ -27,7 +27,8 @@ Built on an `asyncio` + FastAPI Core Hub and universal **Model Context Protocol 
 - **Zero-Downtime Offline Circuit Breaker & Clean Cloud Recovery:** When `LOCAL_ONLY_MODE=true`, the network drops, or sustained heartbeat RTT exceeds `1500 ms`, `OfflineCircuitBreaker` fails over automatically to a loopback-enforced local stack (**`faster-whisper` INT8** + **`Ollama`** + **`piper-tts` / Windows SAPI**), probing cloud RTT every **20 seconds** (`set_local_only(False)` closes cleanly with `force_recover=True`) while enforcing the exact same `PolicyEngine` and MCP tool bus.
 - **Smart Headphone Hot-Plug Detection & Self-Healing Audio Recovery:** `TopologyMonitor` (`audio_pipeline/device_topology.py`) detects wired/USB headsets and Bluetooth audio endpoints with `1.2 s` debounce, protects Bluetooth A2DP stereo quality without downgrading to low-bitrate HFP, offers a 20-second voice/UI confirmation without hijacking laptop speakers, pins speakers cleanly on decline until unplugged, gates click/pop settling (`400 ms`), and recovers COM WASAPI endpoint changes via stability-gated backoff.
 - **7-state FSM (`< 100 ms` Barge-In Audio Pipeline):** Deterministic `640 B` (`20 ms`) `16 kHz` capture frames pass through AEC/NS/AGC, `openWakeWord` ONNX (`< 2%` idle CPU), and `Silero VAD` ONNX. Playback runs over a lock-free SPSC `RingBufferPCM` (`24 kHz`), flushing in `< 50 ms`, halting audio output in `< 100 ms`, and cancelling in-flight `NON_BLOCKING` tools on `BidiGenerateContentToolCallCancellation`.
-- **Universal 21-Tool MCP (`2025-03-26`) Cross-Device Reverse Mesh & 5 Built-in Hub Tools:** Same-host desktop spokes (`Windows`, `macOS`, `Linux`) run over local `stdio` JSON-RPC 2.0, while paired Android 14+ spokes connect over **TLS 1.3 Streamable HTTP (`/mcp`)** with `ReverseMcpSessionTransport` push (`device.list_spokes`, per-step `targetPlatform` routing, device-bound Tier-2 nonces, and dedicated binary `/ws/audio`). Legacy `/sse` is disabled and returns HTTP `410 Gone`.
+- **Universal 21-Tool MCP (`2025-03-26`) Cross-Device Reverse Mesh & 8 Built-in Hub Tools:** Same-host desktop spokes (`Windows`, `macOS`, `Linux`) run over local `stdio` JSON-RPC 2.0, while paired Android 14+ spokes connect over **TLS 1.3 Streamable HTTP (`/mcp`)** with `ReverseMcpSessionTransport` push (`device.list_spokes`, `reminder.manage`, `knowledge.query`, `knowledge.manage`, per-step `targetPlatform` routing, device-bound Tier-2 nonces, and dedicated binary `/ws/audio`). Legacy `/sse` is disabled and returns HTTP `410 Gone`.
+- **Persistent Alarms/Reminders Scheduler, Hybrid Local Knowledge Index & SRE Diagnostics:** `workers/scheduler.py` (`time_parser.py`) schedules bilingual Hinglish/English reminders, alarms, timers, and Tier-1 routines with Focus Guard deferral and startup overdue digest recovery; `core_hub/vector_index.py` indexes PathGuard-safe docs via SQLite FTS5 + local ONNX MiniLM-L6-v2 INT8 embeddings (`RRF` fusion, `<untrusted_os_data>` quarantine); `memory_store.py` enforces forward-only `PRAGMA user_version` migrations (`SCHEMA_VERSION = 2`) with bounded retention pruning; and `GET /admin/diagnostics/export` exports a strictly redacted, auth-gated diagnostic bundle.
 - **Saved Multi-Step Voice Routines (`routine.run`, `routine.manage`, `routines.py`):** Persists bilingual Hinglish/English voice routines in SQLite WAL (`targetPlatform` per step across Windows & Android) with an Operator Console Visual Routine Builder, save-time Tier-3 policy guard, and mid-routine Tier-2 voice confirmation pause/resume.
 - **Devanagari / Hinglish / English Tier-2 Confirmations & Zero-Lie Anti-Bluff Guard:** Supports multilingual spoken confirmation/cancellation for sensitive actions (`system.power`, radio kill-switches, `input.dictate(pressEnter=true)`) with `ACTION_NOT_EXECUTED_YET` tool receipt guardrails so unexecuted actions are never claimed as complete.
 - **SQLite WAL Memory, Self-Service Settings & Accessibility Mode:** `SessionResumptionConfig` handles, `memory.remember`/`memory.recall`, Operator Console **Settings & Policies** (Weather City/Coordinates, Custom HTTPS RSS Feeds, Tier-1 App Allowlist, Additive Privacy Blocklist, plus **Accessibility & Hotkeys** with High Contrast, `100%`/`115%`/`130%` scaling, Verbose Audio Readback, and live-rebound hotkeys) persist in SQLite WAL (`data/omni_voice.db`) and hot-reload without restarting the Hub.
@@ -66,7 +67,7 @@ OMNI-VOICE/
 ├── audio-pipeline/audio_pipeline/# 16kHz acoustic frontend, Silero VAD, openWakeWord ONNX, 7-state BargeInFsm, SPSC RingBufferPCM & USB/BT topology monitor
 ├── security-policy/security_policy/ # Deterministic 3-tier PolicyEngine, fail-closed PrivacyFilter, PathGuard, Sanitizer, 128-bit NonceManager & SHA-256 AuditLog
 ├── shared-contracts/shared_contracts/ # Canonical Pydantic v2 contracts for all 21 universal OS tools, parity checks & security enums
-├── workers/workers/              # Background daemons: FocusGuard (meeting detection), NotificationTriage & RSS/Weather NewsBriefing
+├── workers/workers/              # Background daemons: FocusGuard, NotificationTriage, RSS/Weather NewsBriefing & ReminderSchedulerWorker
 ├── mcp-adapters/
 │   ├── windows/omni_mcp_windows/ # Win32 stdio MCP spoke (UIA, WinRT OCR OmniWinOcr.cs, PyWinRT radios, PyCaw, UTF-16 dictation)
 │   ├── macos/omni_mcp_macos/     # macOS stdio MCP spoke (AXUIElement Accessibility, Quartz & AppleScript bridges)
@@ -85,9 +86,9 @@ OMNI-VOICE/
 
 ---
 
-## Complete 21-Tool Matrix & 5 Built-in Core Hub Tools
+## Complete 21-Tool Matrix & 8 Built-in Core Hub Tools
 
-All 21 universal OS tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Alongside the 21 universal OS MCP tools, Core Hub registers **5 built-in Tier-1 Hub Tools** in [`core-hub/core_hub/hub_tools.py`](core-hub/core_hub/hub_tools.py): `memory.remember`, `memory.recall`, `routine.run`, `routine.manage`, and `device.list_spokes`.
+All 21 universal OS tools are strictly typed with Pydantic v2 in [`shared-contracts/shared_contracts/tool_schemas.py`](shared-contracts/shared_contracts/tool_schemas.py) and exported to [`SCHEMAS.json`](SCHEMAS.json). Alongside the 21 universal OS MCP tools, Core Hub registers **8 built-in Tier-1 Hub Tools** in [`core-hub/core_hub/hub_tools.py`](core-hub/core_hub/hub_tools.py): `memory.remember`, `memory.recall`, `routine.run`, `routine.manage`, `device.list_spokes`, `reminder.manage`, `knowledge.query`, and `knowledge.manage`.
 
 | # | Tool Name | Default Tier | Scheduling | Purpose & Real Capabilities |
 | :-: | :--- | :---: | :---: | :--- |
@@ -185,15 +186,15 @@ Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchm
 
 No Git clone or manual SDK toolchain setup required for everyday Windows users:
 
-| Platform | Direct Download (`v2.8.2`) | What It Does |
+| Platform | Direct Download (`v2.9.0`) | What It Does |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64) — Recommended** | **[Download `omni-voice-windows-setup-2.8.2.exe`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.8.2/omni-voice-windows-setup-2.8.2.exe)** | Per-user installer (zero admin UAC). Extracts OMNI-VOICE to `%LOCALAPPDATA%\OMNI-VOICE`, installs `uv` + Python `3.12`, runs `uv sync --locked --no-dev`, downloads Silero VAD / openWakeWord / Piper ONNX models, creates Desktop + Start Menu shortcuts, and launches the Operator Console Setup Wizard. |
-| **Windows Portable Bundle** | **[Download `omni-voice-windows-portable-2.8.2.zip`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.8.2/omni-voice-windows-portable-2.8.2.zip)** | Extract to any writable folder and run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1` (or `OMNI-VOICE.exe`). |
-| **Android 14+ Companion Spoke** | **[Download `omni-voice-android-spoke-2.8.2.apk`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.8.2/omni-voice-android-spoke-2.8.2.apk)** | Companion app with LiteRT TFLite wake-word, Quick Tile, Home Widget, CameraX Vision, and 1-tap QR pairing with your PC Hub. |
-| **Release Integrity & Checksums** | **[`v2.8.2` Release Notes](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.8.2)** · **[`SHA256SUMS.txt`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.8.2/SHA256SUMS.txt)** | Verify SHA-256 digests (`Get-FileHash <file> -Algorithm SHA256`) before running. |
+| **Windows 10 / 11 (x64) — Recommended** | **[Download `omni-voice-windows-setup-2.9.0.exe`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.9.0/omni-voice-windows-setup-2.9.0.exe)** | Per-user installer (zero admin UAC). Extracts OMNI-VOICE to `%LOCALAPPDATA%\OMNI-VOICE`, installs `uv` + Python `3.12`, runs `uv sync --locked --no-dev`, downloads Silero VAD / openWakeWord / Piper ONNX models, creates Desktop + Start Menu shortcuts, and launches the Operator Console Setup Wizard. |
+| **Windows Portable Bundle** | **[Download `omni-voice-windows-portable-2.9.0.zip`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.9.0/omni-voice-windows-portable-2.9.0.zip)** | Extract to any writable folder and run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1` (or `OMNI-VOICE.exe`). |
+| **Android 14+ Companion Spoke** | **[Download `omni-voice-android-spoke-2.9.0.apk`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.9.0/omni-voice-android-spoke-2.9.0.apk)** | Companion app with LiteRT TFLite wake-word, Quick Tile, Home Widget, CameraX Vision, and 1-tap QR pairing with your PC Hub. |
+| **Release Integrity & Checksums** | **[`v2.9.0` Release Notes](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.9.0)** · **[`SHA256SUMS.txt`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.9.0/SHA256SUMS.txt)** | Verify SHA-256 digests (`Get-FileHash <file> -Algorithm SHA256`) before running. |
 
 > [!NOTE]
-> **Windows SmartScreen (`₹0` Open-Source Build):** Because OMNI-VOICE ships cleanly at ₹0 without a paid EV Authenticode certificate, Windows SmartScreen may show *"Windows protected your PC"* once on first launch of `omni-voice-windows-setup-2.8.2.exe`. Verify the hash against `SHA256SUMS.txt`, click **More info -> Run anyway**, complete setup, and paste a free Gemini API key (or enable `LOCAL_ONLY_MODE=true` with Ollama) in the Operator Console Setup Wizard.
+> **Windows SmartScreen (`₹0` Open-Source Build):** Because OMNI-VOICE ships cleanly at ₹0 without a paid EV Authenticode certificate, Windows SmartScreen may show *"Windows protected your PC"* once on first launch of `omni-voice-windows-setup-2.9.0.exe`. Verify the hash against `SHA256SUMS.txt`, click **More info -> Run anyway**, complete setup, and paste a free Gemini API key (or enable `LOCAL_ONLY_MODE=true` with Ollama) in the Operator Console Setup Wizard.
 
 ---
 
@@ -203,7 +204,7 @@ No Git clone or manual SDK toolchain setup required for everyday Windows users:
 - **Python `3.11+`** (target runtime **`3.12`**) and [`uv`](https://docs.astral.sh/uv/)
 - **Node.js `22+`** (only if developing the Next.js portal in `web/`)
 - **Android Build (optional, `mcp-adapters/android/`):** **JDK `17`** + **Android SDK `35`** (`minSdk 29` / Android 10+)
-- **Gemini API key** (from [Google AI Studio](https://aistudio.google.com/apikey)) **or** local **Ollama** (`ollama pull qwen2.5:3b`) for `LOCAL_ONLY_MODE=true`
+- **Gemini API key** (from [Google AI Studio](https://aistudio.google.com/apikey)) **or** local **Ollama** (`ollama pull llama3.2` default, or `qwen2.5:3b`) for `LOCAL_ONLY_MODE=true`
 - **OS:** **Windows 11** (primary desktop host), **macOS 14+**, or **Linux** (Wayland/X11)
 
 ### Step-by-Step OS Setup
@@ -319,7 +320,7 @@ uv run pytest -v
 - **PowerShell refuses to run `.ps1` scripts (`running scripts is disabled`):** Invoke with explicit bypass: `powershell -NoProfile -ExecutionPolicy Bypass -File .\start_omni_voice.ps1 -Tray`.
 - **ONNX wake-word or VAD models missing at startup:** Run `uv run python scripts/setup_models.py --check` to inspect expected files under `models/`, or re-download cleanly with SHA-256 verification.
 - **No audio capture or Bluetooth headset stuck in low-bitrate HFP:** Verify input/output devices in the Operator Console or `.env` (`OMNI_INPUT_DEVICE`, `OMNI_OUTPUT_DEVICE`); `TopologyMonitor` automatically protects A2DP stereo output and re-initializes on `1.2 s` USB/BT debounce.
-- **Offline fallback fails (`connection refused`):** Ensure Ollama is running on loopback (`http://127.0.0.1:11434`) and `ollama pull qwen2.5:3b` (matching `OLLAMA_MODEL` in `.env`) has completed. Non-loopback Ollama hosts are blocked by security policy.
+- **Offline fallback fails (`connection refused`):** Ensure Ollama is running on loopback (`http://127.0.0.1:11434`) and `ollama pull llama3.2` (default, or `qwen2.5:3b` matching `OLLAMA_MODEL` in `.env`) has completed. Non-loopback Ollama hosts are blocked by security policy.
 - **Elevated / UAC Windows (`PRIVACY_REDACTED` or clicks ignored):** By design (`UIPI` isolation + fail-closed `PrivacyFilter`), a non-elevated Hub cannot automate Administrator prompts, password managers, or banking windows.
 
 ---
@@ -341,5 +342,5 @@ uv run pytest -v
 - [Security Matrix](SECURITY_MATRIX.md) & [Security Policy](SECURITY.md) — 3-tier sandbox rules, privacy blocklist, and vulnerability disclosure
 - [Canonical Tool Schemas](SCHEMAS.json) — JSON Schema & MCP `2025-03-26` wire contract
 - [Contributing Guide](CONTRIBUTING.md) & [Code of Conduct](CODE_OF_CONDUCT.md) — Setup, TDD workflow, and PR checklist
-- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.8.2`
+- [Changelog](CHANGELOG.md) — Release notes from `v1.0.0` to `v2.9.0`
 - [MIT License](LICENSE) — Copyright (c) 2026 Mukul Saini

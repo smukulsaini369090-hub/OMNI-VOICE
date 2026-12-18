@@ -5,6 +5,26 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] - 2026-12-18
+
+### Added
+- **Wave 1 — Persistent Reminders Scheduler, Hybrid FTS5 + MiniLM Knowledge Index & 3 New Hub Tools (`core_hub/time_parser.py`, `core_hub/vector_index.py`, `workers/scheduler.py`, `core_hub/hub_tools.py`, `web/e2e/`):**
+  - Expanded Core Hub built-in tools from 5 to **8** (`reminder.manage`, `knowledge.query`, `knowledge.manage`) alongside the canonical 21 universal OS MCP tools (`SCHEMAS.json`).
+  - Added bilingual English/Hinglish time/RRULE parsing (`time_parser.py`), async wall-clock `ReminderSchedulerWorker` with Focus Guard deferral, startup overdue digest recovery, and Tier-1-only routine re-validation before firing.
+  - Added local-first `HybridKnowledgeStore` combining SQLite FTS5 + local ONNX `all-MiniLM-L6-v2` INT8 embeddings (`RRF` fusion), `defusedxml` DOCX + `pypdf` PDF extraction, `PathGuard` containment, and `<untrusted_os_data>` prompt-injection quarantine, plus optional bilingual Hindi Piper TTS (`hi_IN-rohan-medium.onnx`) download support (`setup_models.py --include-optional`).
+  - Added Operator Console & Floating HUD (`/hud`) live panels and Playwright E2E coverage (`web/e2e/omni_console_and_hud.spec.ts`).
+- **Wave 2 — Versioned SQLite Migrations, Redacted Diagnostics Export & Soak/Chaos Tests (`core_hub/memory_store.py`, `core_hub/app.py`, `core_hub/console.py`, `tests/unit/test_wave2_*.py`):**
+  - Added forward-only `PRAGMA user_version` migrations (`SCHEMA_VERSION = 2`) with lossless `user_version=0` upgrades, retention pruning (`prune_stale_records()`), and WAL checkpointing.
+  - Added auth-gated (`X-Omni-UI-Token` or Bearer token) `GET /admin/diagnostics/export` returning redacted runtime/SQLite/spoke/audit-chain diagnostics with a zero-`innerHTML` **Export Diagnostics** button in Console Setup & Diagnostics.
+  - Added soak/chaos regression tests covering Reverse MCP SSE disconnect cycles, concurrent SQLite WAL writes/pruning, malformed PDF/DOCX/JPEG/vector-blob inputs, and reminder/FocusGuard races.
+
+### Security & Fixed
+- **Wave 1 Hardening & Drift Alignment (`path_guard.py`, `vector_index.py`, `app.py`, `orchestrator.py`, `.env.example`, docs):**
+  - Rejected Windows ADS (`:`), UNC prefixes, and non-regular files (`stat.S_ISREG`) in `PathGuard.is_safe_index_dir` / `is_safe_index_candidate`.
+  - Validated `decode_vector_blob()` length multiples of 4, skipped corrupted vector rows cleanly during search, bounded indexer reads to `max_file_bytes + 1` (TOCTOU fix), wired ONNX embedder idle unload on shutdown, and sanitized echoed `query` in `POST /api/knowledge/query`.
+  - Aligned canonical defaults across `.env.example` and `core_hub/config.py` (`OLLAMA_MODEL=llama3.2`, `OMNI_AUDIO_PROFILE=headphones_full_duplex`, `OMNI_LISTENING_MODE=wake_word`), updated `5 -> 8` Hub tools docs, and removed dead `GEMINI.md` doc references.
+  - Synchronized version `2.9.0` across Python, Android, Web, Windows Installer/Tray/Launcher, and docs.
+
 ## [2.8.2] - 2026-12-15
 
 ### Fixed
