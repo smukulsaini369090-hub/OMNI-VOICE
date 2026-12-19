@@ -267,7 +267,7 @@ namespace OmniVoiceLauncher
                 }
             }
             catch { }
-            return "v2.9.1";
+            return "v2.10.0";
         }
 
         private static string QuoteArg(string value)
@@ -370,11 +370,10 @@ namespace OmniVoiceLauncher
 
         private const int DWMWA_USE_IMMUTABLE_DARK_MODE = 20;
         private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-        private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
         private const int DWMWCP_ROUND = 2;
-        private const int DWMSBT_TRANSIENTWINDOW = 3;
 
         private bool _fadingOut = false;
+        private bool _dwmRoundedActive = false;
 
         private static GraphicsPath CreateRoundedRectPath(RectangleF bounds, float radius)
         {
@@ -388,7 +387,7 @@ namespace OmniVoiceLauncher
             return path;
         }
 
-        private static void ApplyWindows11DwmChrome(IntPtr hwnd)
+        private static bool ApplyWindows11DwmChrome(IntPtr hwnd)
         {
             try
             {
@@ -399,15 +398,13 @@ namespace OmniVoiceLauncher
             try
             {
                 int corner = DWMWCP_ROUND;
-                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+                int hr = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+                return hr == 0;
             }
-            catch { }
-            try
+            catch
             {
-                int backdrop = DWMSBT_TRANSIENTWINDOW;
-                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+                return false;
             }
-            catch { }
         }
 
         private static bool QueryWindowsAnimationsEnabled()
@@ -453,7 +450,7 @@ namespace OmniVoiceLauncher
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(468, 232);
+            ClientSize = new Size(484, 244);
             BackColor = BgCanvas;
             ForeColor = TextPrimary;
             DoubleBuffered = true;
@@ -523,11 +520,11 @@ namespace OmniVoiceLauncher
                 Size = new Size(416, 32)
             };
 
-            _actionPrimaryBtn = BuildAccessibleButton("Open Logs", new Point(214, 180), new Size(116, 36));
+            _actionPrimaryBtn = BuildAccessibleButton("Open Logs", new Point(222, 186), new Size(116, 36));
             _actionPrimaryBtn.Visible = false;
             _actionPrimaryBtn.Click += new EventHandler(OnOpenLogsClick);
 
-            _actionSecondaryBtn = BuildAccessibleButton("Hide to Tray", new Point(338, 180), new Size(106, 36));
+            _actionSecondaryBtn = BuildAccessibleButton("Hide to Tray", new Point(346, 186), new Size(112, 36));
             _actionSecondaryBtn.Click += new EventHandler(OnCancelOrCloseClick);
             CancelButton = _actionSecondaryBtn;
 
@@ -553,16 +550,19 @@ namespace OmniVoiceLauncher
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            ApplyWindows11DwmChrome(Handle);
-            try
+            _dwmRoundedActive = ApplyWindows11DwmChrome(Handle);
+            if (!_dwmRoundedActive)
             {
-                using (GraphicsPath regionPath = CreateRoundedRectPath(
-                    new RectangleF(0f, 0f, ClientSize.Width, ClientSize.Height), 18f))
+                try
                 {
-                    Region = new Region(regionPath);
+                    using (GraphicsPath regionPath = CreateRoundedRectPath(
+                        new RectangleF(0f, 0f, ClientSize.Width, ClientSize.Height), 16f))
+                    {
+                        Region = new Region(regionPath);
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
 
         private Button BuildAccessibleButton(string text, Point location, Size size)
@@ -587,14 +587,6 @@ namespace OmniVoiceLauncher
             btn.FlatAppearance.MouseDownBackColor = Color.FromArgb(18, 28, 46);
             btn.GotFocus += new EventHandler(delegate { btn.FlatAppearance.BorderColor = AccentCyan; });
             btn.LostFocus += new EventHandler(delegate { btn.FlatAppearance.BorderColor = Color.FromArgb(72, 148, 163, 184); });
-            try
-            {
-                using (GraphicsPath capsule = CreateRoundedRectPath(new RectangleF(0f, 0f, size.Width, size.Height), size.Height / 2f))
-                {
-                    btn.Region = new Region(capsule);
-                }
-            }
-            catch { }
             return btn;
         }
 
@@ -647,7 +639,7 @@ namespace OmniVoiceLauncher
             }
             _animProgress += 0.024f;
             if (_animProgress > 1.0f) _animProgress = 0.0f;
-            Invalidate(new Rectangle(24, 158, 420, 14));
+            Invalidate(new Rectangle(24, 158, ClientSize.Width - 48, 16));
             Invalidate(new Rectangle(22, 22, 56, 56));
         }
 
@@ -688,15 +680,16 @@ namespace OmniVoiceLauncher
             }
 
             // Outer concentric optical glass border + specular top-edge rim
+            float outerRad = _dwmRoundedActive ? 8f : 16f;
             RectangleF borderRect = new RectangleF(0.75f, 0.75f, ClientSize.Width - 1.5f, ClientSize.Height - 1.5f);
-            using (GraphicsPath borderPath = CreateRoundedRectPath(borderRect, 17f))
+            using (GraphicsPath borderPath = CreateRoundedRectPath(borderRect, outerRad))
             using (Pen borderPen = new Pen(BorderHairline, 1.1f))
             {
                 g.DrawPath(borderPen, borderPath);
             }
             using (Pen rimPen = new Pen(SpecularRim, 1.2f))
             {
-                g.DrawLine(rimPen, 22f, 1.8f, ClientSize.Width - 22f, 1.8f);
+                g.DrawLine(rimPen, 16f, 1.8f, ClientSize.Width - 16f, 1.8f);
             }
 
             Color stateColor = _phase == 1 ? StateReady : (_phase == 2 ? StateError : AccentCyan);
@@ -734,7 +727,7 @@ namespace OmniVoiceLauncher
             }
 
             // Liquid shimmer progress pill
-            RectangleF railRect = new RectangleF(26f, 162f, 416f, 7f);
+            RectangleF railRect = new RectangleF(26f, 164f, ClientSize.Width - 52f, 7f);
             using (GraphicsPath railPath = CreateRoundedRectPath(railRect, 3.5f))
             using (SolidBrush railBrush = new SolidBrush(Color.FromArgb(180, SurfaceCard)))
             {
@@ -1078,7 +1071,7 @@ namespace OmniVoiceLauncher
                 }
             }
             catch { }
-            return "v2.9.1";
+            return "v2.10.0";
         }
 
         private void OnOpenLogsClick(object sender, EventArgs e)

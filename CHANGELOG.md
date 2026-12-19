@@ -5,6 +5,27 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.0] - 2026-12-19
+
+### Added
+- **Plug-and-Play Auto Audio Hot-Plug Switching (`audio_pipeline/device_topology.py`, `desktop_audio.py`, `core_hub/orchestrator.py`):**
+  - Added `PeripheralClass` classification for USB headsets (including 2.4GHz USB wireless headsets), standalone USB mics, USB speakers/DACs, wired headsets, Bluetooth headsets, internal built-ins, and virtual/HDMI monitors.
+  - Coalesces multi-endpoint arrival storms into one atomic switch, defaults to `OMNI_AUDIO_AUTO_SWITCH=auto` (persisted in SQLite with `Ask First` toggle), protects Bluetooth A2DP stereo quality by keeping a non-BT mic active, pre-probes streams before closing active audio, engages a `0.45s` mic settling gate, recovers input/output on unplug, and provides 1-click **Revert**.
+- **Zero-Trust 1-Click In-App Auto-Updater (`core_hub/updater.py`, `scripts/apply_portable_update.ps1`, `core_hub/console.py`, `scripts/tray_app.py`, `mcp-adapters/android/`):**
+  - Enforces exact GitHub HTTPS host allowlist, manual hop-by-hop redirect validation, SemVer downgrade blocking, required `SHA256SUMS.txt` constant-time verification (`hmac.compare_digest`), Zip-Slip/symlink rejection, and read-only protection for git dev checkouts while preserving `.env`, `data/`, `certs/`, `models/`, `logs/`, and `.venv`.
+  - Surfaces live update banner, progress bar, release notes, and **Update & Restart** across Operator Console, System Tray, and Android Companion (`UpdateBannerPolicy.kt`).
+- **Dynamic Honest Wake Standby Hint:** Live model-derived `"Say 'Hey Jarvis'"` (energy fallback `"Hey OMNI"`) across Console (`/`), Web HUD (`/hud`), and Native Windows HUD.
+
+### Fixed
+- **Native Windows Floating HUD (`scripts/floating_hud.py`):**
+  - Added automatic Devanagari/Indic script font selection (`C:\Windows\Fonts\Nirmala.ttc`) eliminating tofu boxes (`□□□`) in Hindi captions.
+  - Cached pre-blurred 3-layer Obsidian glass/aurora backdrops (`_BACKDROP_CACHE`), removed double-resampling during morph, included morph dimensions in dirty checks, and tightened timer interval to `24ms` for smooth expand/shrink transitions.
+  - Increased expanded subtitle capsule height from `116px` to `132px` with Indic-aware line pitch so 2-line captions never clip outside the border.
+- **Native Windows Launcher (`scripts/OmniVoiceLauncher.cs`):**
+  - Removed `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW` Acrylic band artifact on borderless splash window, stopped applying conflicting Win10 `Region` clipping when Win11 DWM rounded corners succeed, expanded splash size to `484×244`, and repositioned `"Hide to Tray"` cleanly with zero clipping.
+- **Resilient Windows Bootstrap (`scripts/bootstrap_windows_install.ps1`):**
+  - Added 3-tier CPython fallback (standard -> isolated local NTFS dir with `--no-bin --no-registry --reinstall` & TLS env vars -> system Python `3.11–3.13`), cross-PC stale `.venv` auto-recreation, exFAT/non-NTFS `UV_LINK_MODE=copy`, and core `uv sync` fallback.
+
 ## [2.9.1] - 2026-12-19
 
 ### Added

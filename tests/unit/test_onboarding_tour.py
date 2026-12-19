@@ -94,7 +94,7 @@ def test_guided_tour_spec_steps_selectors_copy_and_csp() -> None:
     assert len(GUIDED_TOUR_STEPS) == 10
     assert tuple(step.step_id for step in GUIDED_TOUR_STEPS) == _EXPECTED_STEP_IDS
 
-    html = render_operator_console_html("2.9.1")
+    html = render_operator_console_html("2.10.0")
     dom = _DomCollector()
     dom.feed(html)
 

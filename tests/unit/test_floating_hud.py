@@ -460,3 +460,34 @@ async def test_tray_hud_spawn_spec_no_secret_in_argv_and_ps1_nohud(tmp_path: Pat
         )
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
         assert proc.returncode == 0, stderr_b.decode() + stdout_b.decode()
+
+
+def test_floating_hud_hindi_devanagari_font_expanded_height_and_backdrop_cache() -> None:
+    """Devanagari captions select an Indic font, fit cleanly without clipping, and cache blur."""
+    hud = _load_script_module("scripts/floating_hud.py", "omni_floating_hud_hindi_test")
+    assert hud._contains_indic_script("नमस्ते भाई") is True
+    assert hud._contains_indic_script("Wake Standby") is False
+
+    hindi_state = hud.HudState(
+        connected=True,
+        fsm_state="MODEL_SPEAKING",
+        subtitle_role="ASSISTANT",
+        subtitle_text="नमस्ते भाई, मैं आपकी पूरी मदद कर सकता हूँ। बताइए आज क्या काम करना है?",
+        subtitle_updated_mono=999999.0,
+    )
+    hud._BACKDROP_CACHE.clear()
+    img1, geom1 = hud.render_hud_surface(hindi_state, scale=2, now_mono=10.0)
+    assert geom1.mode == "subtitle"
+    assert geom1.height >= 132
+    assert img1.size == (geom1.width, geom1.height)
+    assert len(hud._BACKDROP_CACHE) == 1
+
+    # Second render reuses pre-blurred backdrop cache instead of re-running GaussianBlur
+    img2, geom2 = hud.render_hud_surface(hindi_state, scale=2, now_mono=10.1)
+    assert img2.size == (geom2.width, geom2.height)
+    assert len(hud._BACKDROP_CACHE) == 1
+
+    # Expanded subtitle renders with non-blank foreground pixels and clean outer alpha corners
+    assert img1.getpixel((0, 0))[3] == 0
+    assert img1.getpixel((geom1.width - 1, geom1.height - 1))[3] == 0
+

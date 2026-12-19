@@ -68,8 +68,8 @@ _BAR_WEIGHTS: tuple[float, ...] = (0.42, 0.72, 1.0, 0.85, 0.96, 0.65, 0.38)
 _SUBTITLE_TTL_S = 7.5
 _COMPACT_W = 368
 _COMPACT_H = 58
-_SUBTITLE_W = 448
-_SUBTITLE_H = 116
+_SUBTITLE_W = 456
+_SUBTITLE_H = 132
 _APPROVAL_W = 468
 _APPROVAL_H = 156
 
@@ -789,31 +789,142 @@ class HudLayoutStore:
 
 
 FontHandle = ImageFont.FreeTypeFont | ImageFont.ImageFont
-_FONT_CACHE: dict[tuple[int, bool], FontHandle] = {}
+_FONT_CACHE: dict[tuple[int, bool, bool], FontHandle] = {}
+_BACKDROP_CACHE: dict[tuple[int, int, int, tuple[int, int, int], bool, int], Image.Image] = {}
 
 
-def _load_ui_font(px_size: int, *, bold: bool = False) -> FontHandle:
-    key = (px_size, bold)
+def _contains_indic_script(text: str) -> bool:
+    """Return True if text contains Devanagari or other Indic script characters."""
+    return any(0x0900 <= ord(ch) <= 0x0DFF for ch in text)
+
+
+def _load_ui_font(
+    px_size: int,
+    *,
+    bold: bool = False,
+    indic: bool = False,
+) -> FontHandle:
+    key = (px_size, bold, indic)
     cached = _FONT_CACHE.get(key)
     if cached is not None:
         return cached
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    candidates = (
-        ["segoeuib.ttf", "SegUIVar.ttf", "segoeui.ttf"]
-        if bold
-        else ["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"]
-    )
     font: FontHandle | None = None
-    for fname in candidates:
-        fp = win_fonts / fname
-        if fp.is_file():
-            with contextlib.suppress(Exception):
-                font = ImageFont.truetype(str(fp), px_size)
-                break
+    if indic:
+        indic_candidates: list[tuple[str, int]] = (
+            [
+                ("Nirmala.ttc", 1),
+                ("Nirmala.ttc", 0),
+                ("NirmalaB.ttf", 0),
+                ("Nirmala.ttf", 0),
+                ("mangalb.ttf", 0),
+                ("mangal.ttf", 0),
+                ("NotoSansDevanagari-Bold.ttf", 0),
+                ("NotoSansDevanagari-Regular.ttf", 0),
+            ]
+            if bold
+            else [
+                ("Nirmala.ttc", 0),
+                ("Nirmala.ttf", 0),
+                ("mangal.ttf", 0),
+                ("NotoSansDevanagari-Regular.ttf", 0),
+            ]
+        )
+        for fname, face_idx in indic_candidates:
+            fp = win_fonts / fname
+            if fp.is_file():
+                with contextlib.suppress(Exception):
+                    font = ImageFont.truetype(str(fp), px_size, index=face_idx)
+                    break
+    if font is None:
+        candidates = (
+            ["segoeuib.ttf", "SegUIVar.ttf", "segoeui.ttf"]
+            if bold
+            else ["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"]
+        )
+        for fname in candidates:
+            fp = win_fonts / fname
+            if fp.is_file():
+                with contextlib.suppress(Exception):
+                    font = ImageFont.truetype(str(fp), px_size)
+                    break
     if font is None:
         font = ImageFont.load_default()
     _FONT_CACHE[key] = font
     return font
+
+
+def _get_cached_glass_backdrop(
+    w_px: int,
+    h_px: int,
+    rad: int,
+    accent: tuple[int, int, int],
+    high_contrast: bool,
+    s: int,
+) -> Image.Image:
+    """Return cached 3-layer Obsidian Spatial Glass backdrop with pre-blurred Aurora bloom."""
+    key = (w_px, h_px, rad, accent, high_contrast, s)
+    cached = _BACKDROP_CACHE.get(key)
+    if cached is not None:
+        return cached.copy()
+
+    if high_contrast:
+        bg_fill = (8, 10, 14, 252)
+        border_col = (255, 255, 255, 232)
+        rim_col = (255, 255, 255, 0)
+    else:
+        bg_fill = (10, 14, 24, 238)
+        border_col = (accent[0], accent[1], accent[2], 148)
+        rim_col = (255, 255, 255, 58)
+
+    base_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+    base_draw = ImageDraw.Draw(base_img)
+    pad = 1 * s
+    base_draw.rounded_rectangle(
+        [pad, pad, w_px - pad - 1, h_px - pad - 1],
+        radius=rad,
+        fill=bg_fill,
+        outline=border_col,
+        width=max(1, round(1.5 * s)),
+    )
+    if not high_contrast:
+        base_draw.rounded_rectangle(
+            [pad + s, pad + s, w_px - pad - 1 - s, h_px - pad - 1 - s],
+            radius=max(2, rad - s),
+            outline=(255, 255, 255, 20),
+            width=max(1, s),
+        )
+        aurora_layer = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+        aurora_draw = ImageDraw.Draw(aurora_layer)
+        aurora_draw.ellipse(
+            [-14 * s, -22 * s, 98 * s, 68 * s],
+            fill=(accent[0], accent[1], accent[2], 44),
+        )
+        aurora_draw.ellipse(
+            [w_px - 96 * s, h_px - 56 * s, w_px + 18 * s, h_px + 20 * s],
+            fill=(129, 140, 248, 36),
+        )
+        aurora_layer = aurora_layer.filter(ImageFilter.GaussianBlur(radius=16 * s))
+        pill_mask = Image.new("L", (w_px, h_px), 0)
+        ImageDraw.Draw(pill_mask).rounded_rectangle(
+            [pad, pad, w_px - pad - 1, h_px - pad - 1],
+            radius=rad,
+            fill=255,
+        )
+        masked_aurora = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+        masked_aurora.paste(aurora_layer, (0, 0), mask=pill_mask)
+        base_img = Image.alpha_composite(base_img, masked_aurora)
+    if rim_col[3] > 0:
+        ImageDraw.Draw(base_img).line(
+            [(pad + rad, pad + s * 2), (w_px - pad - rad - 1, pad + s * 2)],
+            fill=rim_col,
+            width=max(1, s),
+        )
+
+    if len(_BACKDROP_CACHE) >= 24:
+        _BACKDROP_CACHE.pop(next(iter(_BACKDROP_CACHE)))
+    _BACKDROP_CACHE[key] = base_img
+    return base_img.copy()
 
 
 def _wrap_caption_lines(
@@ -959,71 +1070,26 @@ def render_hud_surface(
     s = max(1, min(4, max(scale, min_super)))
     w_px = geom.width * s
     h_px = geom.height * s
-    base_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
-    base_draw = ImageDraw.Draw(base_img)
-    overlay_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
-    overlay_draw = ImageDraw.Draw(overlay_img)
-    fg_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(fg_img)
 
     tone, headline, subline = classify_hud_tone_and_label(state)
     accent = _TONE_ACCENTS.get(tone, (56, 189, 248))
 
-    # 3-Layer Obsidian Spatial Glass surface + specular top rim
+    # 3-Layer Obsidian Spatial Glass surface + specular top rim (pre-blurred & cached!)
     if state.high_contrast:
-        bg_fill = (8, 10, 14, 252)
-        border_col = (255, 255, 255, 232)
-        rim_col = (255, 255, 255, 0)
         text_primary = (255, 255, 255, 255)
         text_muted = (226, 232, 240, 255)
     else:
-        bg_fill = (10, 14, 24, 236)
-        border_col = (accent[0], accent[1], accent[2], 148)
-        rim_col = (255, 255, 255, 58)
         text_primary = (248, 250, 252, 255)
         text_muted = (165, 177, 198, 255)
 
-    pad = 1 * s
     rad = geom.corner_radius * s
-    base_draw.rounded_rectangle(
-        [pad, pad, w_px - pad - 1, h_px - pad - 1],
-        radius=rad,
-        fill=bg_fill,
-        outline=border_col,
-        width=max(1, round(1.5 * s)),
+    base_img = _get_cached_glass_backdrop(
+        w_px, h_px, rad, accent, state.high_contrast, s
     )
-    if not state.high_contrast:
-        # Subtle inner concentric glass sheen + aurora halo clipped inside the pill mask
-        base_draw.rounded_rectangle(
-            [pad + s, pad + s, w_px - pad - 1 - s, h_px - pad - 1 - s],
-            radius=max(2, rad - s),
-            outline=(255, 255, 255, 20),
-            width=max(1, s),
-        )
-        aurora_layer = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
-        aurora_draw = ImageDraw.Draw(aurora_layer)
-        aurora_draw.ellipse(
-            [-14 * s, -22 * s, 98 * s, 68 * s],
-            fill=(accent[0], accent[1], accent[2], 44),
-        )
-        aurora_draw.ellipse(
-            [w_px - 96 * s, h_px - 56 * s, w_px + 18 * s, h_px + 20 * s],
-            fill=(129, 140, 248, 36),
-        )
-        aurora_layer = aurora_layer.filter(ImageFilter.GaussianBlur(radius=18 * s))
-        pill_mask = Image.new("L", (w_px, h_px), 0)
-        ImageDraw.Draw(pill_mask).rounded_rectangle(
-            [pad, pad, w_px - pad - 1, h_px - pad - 1],
-            radius=rad,
-            fill=255,
-        )
-        overlay_img.paste(aurora_layer, (0, 0), mask=pill_mask)
-    if rim_col[3] > 0:
-        overlay_draw.line(
-            [(pad + rad, pad + s * 2), (w_px - pad - rad - 1, pad + s * 2)],
-            fill=rim_col,
-            width=max(1, s),
-        )
+    overlay_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+    overlay_draw = ImageDraw.Draw(overlay_img)
+    fg_img = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(fg_img)
 
     # Top header row (y: 0 .. 58) — Breathing multi-ring Aurora orb
     orb_cx = 28 * s
@@ -1066,10 +1132,23 @@ def render_hud_surface(
         fill=(255, 255, 255, 195),
     )
 
-    f_title = _load_ui_font(round(13.5 * s), bold=True)
-    f_sub = _load_ui_font(round(10.5 * s), bold=False)
+    f_title = _load_ui_font(
+        round(13.5 * s),
+        bold=True,
+        indic=_contains_indic_script(headline),
+    )
+    f_sub = _load_ui_font(
+        round(10.5 * s),
+        bold=False,
+        indic=_contains_indic_script(subline),
+    )
     f_badge = _load_ui_font(round(10 * s), bold=True)
-    f_caption = _load_ui_font(round(12 * s), bold=False)
+    caption_has_indic = _contains_indic_script(state.subtitle_text)
+    f_caption = _load_ui_font(
+        round(12 * s),
+        bold=False,
+        indic=caption_has_indic,
+    )
 
     text_x = 52 * s
     draw.text((text_x, 12 * s), headline, font=f_title, fill=text_primary)
@@ -1215,9 +1294,10 @@ def render_hud_surface(
             card_x1 - card_x0 - 24 * s,
             max_lines=2,
         )
+        line_pitch = 19 if caption_has_indic else 17
         for i, line in enumerate(lines):
             draw.text(
-                (card_x0 + 10 * s, card_y0 + (26 + i * 16) * s),
+                (card_x0 + 10 * s, card_y0 + (26 + i * line_pitch) * s),
                 line,
                 font=f_caption,
                 fill=text_primary,
@@ -1240,10 +1320,20 @@ def render_hud_surface(
         )
         rem = max(0.0, ap.expires_at_mono - now)
         timer_txt = "Ringing" if is_rem else f"{rem:.1f}s left"
+        ap_title_font = _load_ui_font(
+            round(13.5 * s),
+            bold=True,
+            indic=_contains_indic_script(ap.title),
+        )
+        ap_sum_font = _load_ui_font(
+            round(12 * s),
+            bold=False,
+            indic=_contains_indic_script(ap.summary),
+        )
         draw.text(
             (cx0 + 10 * s, cy0 + 8 * s),
             ap.title[:34],
-            font=f_title,
+            font=ap_title_font,
             fill=(*ap_accent, 255),
         )
         t_w = draw.textlength(timer_txt, font=f_badge)
@@ -1256,7 +1346,7 @@ def render_hud_surface(
         sum_lines = _wrap_caption_lines(
             draw,
             ap.summary,
-            f_caption,
+            ap_sum_font,
             cx1 - cx0 - 22 * s,
             max_lines=1,
         )
@@ -1264,7 +1354,7 @@ def render_hud_surface(
             draw.text(
                 (cx0 + 10 * s, cy0 + 27 * s),
                 sum_lines[0],
-                font=f_caption,
+                font=ap_sum_font,
                 fill=text_primary,
             )
 
@@ -1881,6 +1971,17 @@ def _run_win32_overlay(
             else None
         )
         dpi_scale = dpi_scale_ref[0]
+        target_geom = compute_hud_geometry(cur_st)
+        target_phys_w, target_phys_h = compute_scaled_hud_size(target_geom, dpi_scale)
+        cur_morph_w, cur_morph_h = morph_size_ref[0]
+        morph_pending = (
+            not os_reduced_motion
+            and not dragging_ref[0]
+            and (
+                abs(cur_morph_w - float(target_phys_w)) >= 0.8
+                or abs(cur_morph_h - float(target_phys_h)) >= 0.8
+            )
+        )
         sig: tuple[Any, ...] = (
             cur_st.connected,
             cur_st.fsm_state,
@@ -1898,8 +1999,10 @@ def _run_win32_overlay(
             pressed_ref[0],
             pos_ref[0],
             dpi_scale,
+            round(cur_morph_w),
+            round(cur_morph_h),
         )
-        if not force and last_render_sig_ref[0] == sig:
+        if not force and not morph_pending and last_render_sig_ref[0] == sig:
             return
         last_render_sig_ref[0] = sig
         render_state_ref[0] = cur_st
@@ -1907,7 +2010,7 @@ def _run_win32_overlay(
             cur_st,
             hover_action=hover_ref[0],
             pressed_action=pressed_ref[0],
-            scale=2,
+            scale=1 if morph_pending else 2,
             dpi_scale=dpi_scale,
         )
         target_w, target_h = img.size
@@ -1915,16 +2018,19 @@ def _run_win32_overlay(
             morph_size_ref[0] = (float(target_w), float(target_h))
         else:
             cw, ch = morph_size_ref[0]
-            nw = cw + (float(target_w) - cw) * 0.34
-            nh = ch + (float(target_h) - ch) * 0.34
-            if abs(nw - float(target_w)) < 1.2:
+            nw = cw + (float(target_w) - cw) * 0.42
+            nh = ch + (float(target_h) - ch) * 0.42
+            if abs(nw - float(target_w)) < 1.0:
                 nw = float(target_w)
-            if abs(nh - float(target_h)) < 1.2:
+            if abs(nh - float(target_h)) < 1.0:
                 nh = float(target_h)
             morph_size_ref[0] = (nw, nh)
             rw, rh = max(1, round(nw)), max(1, round(nh))
             if (rw, rh) != img.size:
-                img = img.resize((rw, rh), Image.Resampling.LANCZOS)
+                resample_mode = (
+                    Image.Resampling.BILINEAR if morph_pending else Image.Resampling.LANCZOS
+                )
+                img = img.resize((rw, rh), resample_mode)
         phys_w, phys_h = img.size
         geom_ref[0] = geom
         if not dragging_ref[0]:
@@ -2204,7 +2310,7 @@ def _run_win32_overlay(
     ws_thread.start()
     _redraw()
 
-    user32.SetTimer(hwnd, 1, 45, None)
+    user32.SetTimer(hwnd, 1, 24, None)
     if parent_pid > 0:
         user32.SetTimer(hwnd, 2, 1000, None)
 
