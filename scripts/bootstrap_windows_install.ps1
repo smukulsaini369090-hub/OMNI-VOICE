@@ -233,6 +233,109 @@ function Install-UvSafely {
     }
 }
 
+function Get-DriveFormatSafe {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+    try {
+        $root = [System.IO.Path]::GetPathRoot($PathToCheck)
+        if ([string]::IsNullOrWhiteSpace($root)) { return "" }
+        $drive = New-Object System.IO.DriveInfo($root)
+        return [string]$drive.DriveFormat
+    } catch {
+        return ""
+    }
+}
+
+function Test-VenvPythonHealthy {
+    param([Parameter(Mandatory = $true)][string]$VenvPythonPath)
+    if (-not (Test-Path -LiteralPath $VenvPythonPath -PathType Leaf)) {
+        return $false
+    }
+    $venvRoot = Split-Path -Path (Split-Path -Path $VenvPythonPath -Parent) -Parent
+    $pyvenvCfg = Join-Path $venvRoot "pyvenv.cfg"
+    if (Test-Path -LiteralPath $pyvenvCfg -PathType Leaf) {
+        $homeLine = Get-Content -LiteralPath $pyvenvCfg -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*home\s*=\s*(.+)$' } | Select-Object -First 1
+        if ($homeLine -and $homeLine -match '^\s*home\s*=\s*(.+)$') {
+            $homeDir = $Matches[1].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($homeDir) -and -not (Test-Path -LiteralPath $homeDir -PathType Container)) {
+                return $false
+            }
+        }
+    }
+    $prevErrPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    try {
+        $null = & $VenvPythonPath -c "import sys; assert sys.version_info >= (3, 11)" 2>&1
+        return ($global:LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevErrPref
+    }
+}
+
+function Resolve-ExistingSystemPython {
+    param([Parameter(Mandatory = $true)][string]$UvExePath)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($spec in @("3.12", "3.13", "3.11")) {
+        $prevErrPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 0
+        try {
+            $foundLines = @(& $UvExePath python find $spec --no-managed-python 2>$null)
+            if ($global:LASTEXITCODE -eq 0) {
+                foreach ($fl in $foundLines) {
+                    $clean = ([string]$fl).Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($clean) -and (Test-Path -LiteralPath $clean -PathType Leaf)) {
+                        $candidates.Add($clean)
+                    }
+                }
+            }
+        } catch {
+            # Continue checking other fallbacks
+        } finally {
+            $ErrorActionPreference = $prevErrPref
+        }
+    }
+    $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($null -ne $pyLauncher) {
+        foreach ($verFlag in @("-3.12", "-3.13", "-3.11")) {
+            $prevErrPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $global:LASTEXITCODE = 0
+            try {
+                $pyOut = @(& $pyLauncher.Source $verFlag -c "import sys; print(sys.executable)" 2>$null)
+                if ($global:LASTEXITCODE -eq 0) {
+                    $pyPath = ([string]($pyOut | Select-Object -Last 1)).Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($pyPath) -and (Test-Path -LiteralPath $pyPath -PathType Leaf)) {
+                        $candidates.Add($pyPath)
+                    }
+                }
+            } catch {
+                # Continue checking other fallbacks
+            } finally {
+                $ErrorActionPreference = $prevErrPref
+            }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        $prevErrPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 0
+        try {
+            $null = & $candidate -c "import sys; assert (3, 11) <= sys.version_info[:2] < (3, 14)" 2>$null
+            if ($global:LASTEXITCODE -eq 0) {
+                return [string]$candidate
+            }
+        } catch {
+            # Try next candidate
+        } finally {
+            $ErrorActionPreference = $prevErrPref
+        }
+    }
+    return ""
+}
+
 function Invoke-CheckedNative {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -305,21 +408,84 @@ try {
     }
     Write-BootstrapLog "[1/6] Using uv at: $uvExe"
 
-    if ([string]::IsNullOrWhiteSpace($env:UV_LINK_MODE) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $repoDrive = [System.IO.Path]::GetPathRoot($RepoRoot)
-        $cacheDrive = [System.IO.Path]::GetPathRoot($env:LOCALAPPDATA)
-        if ($repoDrive -and $cacheDrive -and -not [string]::Equals($repoDrive, $cacheDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $env:NO_COLOR = "1"
+    $repoFormat = Get-DriveFormatSafe -PathToCheck $RepoRoot
+    if ([string]::IsNullOrWhiteSpace($env:UV_LINK_MODE)) {
+        if (-not [string]::IsNullOrWhiteSpace($repoFormat) -and -not [string]::Equals($repoFormat, "NTFS", [System.StringComparison]::OrdinalIgnoreCase)) {
             $env:UV_LINK_MODE = "copy"
+            Write-BootstrapLog "[1/6] Non-NTFS drive detected ($repoFormat); using UV_LINK_MODE=copy."
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $repoDrive = [System.IO.Path]::GetPathRoot($RepoRoot)
+            $cacheDrive = [System.IO.Path]::GetPathRoot($env:LOCALAPPDATA)
+            if ($repoDrive -and $cacheDrive -and -not [string]::Equals($repoDrive, $cacheDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $env:UV_LINK_MODE = "copy"
+            }
         }
     }
 
+    $targetPython = "3.12"
     Write-BootstrapLog "[2/6] Ensuring CPython 3.12 toolchain is installed..."
-    Invoke-CheckedNative -FilePath $uvExe -Arguments @("python", "install", "3.12") -FailureMessage "Failed to install CPython 3.12 via uv"
+    try {
+        Invoke-CheckedNative -FilePath $uvExe -Arguments @("python", "install", "3.12") -FailureMessage "Failed to install CPython 3.12 via uv"
+    } catch {
+        Write-BootstrapLog "Standard 'uv python install 3.12' failed ($($_.Exception.Message)). Retrying in an isolated local directory..."
+        $fallbackPyDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            Join-Path $env:LOCALAPPDATA "OMNI-VOICE\uv-python"
+        } else {
+            Join-Path $RepoRoot "tools\uv-python"
+        }
+        $fallbackCacheDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            Join-Path $env:LOCALAPPDATA "OMNI-VOICE\uv-cache"
+        } else {
+            Join-Path $RepoRoot "tools\uv-cache"
+        }
+        if (-not (Test-Path -LiteralPath $fallbackPyDir -PathType Container)) {
+            $null = New-Item -ItemType Directory -Path $fallbackPyDir -Force -ErrorAction Stop
+        }
+        if (-not (Test-Path -LiteralPath $fallbackCacheDir -PathType Container)) {
+            $null = New-Item -ItemType Directory -Path $fallbackCacheDir -Force -ErrorAction Stop
+        }
+        $env:UV_PYTHON_INSTALL_DIR = $fallbackPyDir
+        $env:UV_CACHE_DIR = $fallbackCacheDir
+        $env:UV_SYSTEM_CERTS = "true"
+        $env:UV_NATIVE_TLS = "true"
+        $env:UV_LINK_MODE = "copy"
+        try {
+            Invoke-CheckedNative -FilePath $uvExe -Arguments @("python", "install", "3.12", "--install-dir", $fallbackPyDir, "--no-bin", "--no-registry", "--reinstall") -FailureMessage "Isolated uv CPython 3.12 install failed"
+        } catch {
+            Write-BootstrapLog "Isolated CPython 3.12 install also failed ($($_.Exception.Message)). Checking for an existing system Python 3.12/3.13/3.11..."
+            $sysPy = Resolve-ExistingSystemPython -UvExePath $uvExe
+            if ([string]::IsNullOrWhiteSpace($sysPy)) {
+                throw "Failed to install CPython 3.12 via uv and no compatible system Python 3.11-3.13 was found. Inspect '$bootstrapLog' for native uv diagnostics."
+            }
+            $targetPython = $sysPy
+            Write-BootstrapLog "[2/6] Using existing system Python 3.12+ fallback: $targetPython"
+        }
+    }
+
+    $venvDir = Join-Path $RepoRoot ".venv"
+    $venvPython = Join-Path $venvDir "Scripts\python.exe"
+    if ((Test-Path -LiteralPath $venvDir -PathType Container) -and -not (Test-VenvPythonHealthy -VenvPythonPath $venvPython)) {
+        Write-BootstrapLog "[3/6] Detected stale or cross-PC '.venv'; recreating cleanly (preserving .env, data, and models)..."
+        Remove-Item -LiteralPath $venvDir -Recurse -Force -ErrorAction Stop
+    }
 
     Write-BootstrapLog "[3/6] Installing locked OMNI-VOICE dependencies (.venv)..."
-    Invoke-CheckedNative -FilePath $uvExe -Arguments @("sync", "--locked", "--no-dev", "--extra", "offline-voice", "--python", "3.12") -FailureMessage "'uv sync --locked --no-dev --extra offline-voice --python 3.12' failed"
+    try {
+        Invoke-CheckedNative -FilePath $uvExe -Arguments @("sync", "--locked", "--no-dev", "--extra", "offline-voice", "--python", $targetPython) -FailureMessage "'uv sync --locked --no-dev --extra offline-voice --python $targetPython' failed"
+    } catch {
+        Write-BootstrapLog "Initial 'uv sync --extra offline-voice' failed ($($_.Exception.Message)). Retrying with system TLS certs and copy mode..."
+        $env:UV_SYSTEM_CERTS = "true"
+        $env:UV_NATIVE_TLS = "true"
+        $env:UV_LINK_MODE = "copy"
+        try {
+            Invoke-CheckedNative -FilePath $uvExe -Arguments @("sync", "--locked", "--no-dev", "--extra", "offline-voice", "--python", $targetPython) -FailureMessage "'uv sync --extra offline-voice' retry failed"
+        } catch {
+            Write-BootstrapLog "WARNING: Optional offline-voice wheels could not be installed ($($_.Exception.Message)); falling back to core dependencies so OMNI-VOICE launches cleanly."
+            Invoke-CheckedNative -FilePath $uvExe -Arguments @("sync", "--locked", "--no-dev", "--python", $targetPython) -FailureMessage "'uv sync --locked --no-dev --python $targetPython' failed"
+        }
+    }
 
-    $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
     if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
         throw "Expected virtual environment Python missing at '$venvPython'."
     }

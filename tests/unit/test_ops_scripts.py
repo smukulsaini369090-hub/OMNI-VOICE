@@ -1008,4 +1008,173 @@ def test_restore_classic_ui_ps1_parses_cleanly_and_scopes_to_4_ui_files() -> Non
     _assert_ps1_parse_file_clean(ps1_path)
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows PowerShell bootstrap execution test requires win32",
+)
+def test_bootstrap_python_install_fallback_to_isolated_dir_and_sync_core_fallback(
+    tmp_path: Path,
+) -> None:
+    """Fallback handles uv python install exit 2, broken cross-PC .venv, and offline-voice sync."""
+    ps1_path = REPO_ROOT / "scripts" / "bootstrap_windows_install.ps1"
+    sandbox = tmp_path / "resilient_sandbox"
+    (sandbox / "scripts").mkdir(parents=True)
+    (sandbox / "logs").mkdir(parents=True)
+    (sandbox / ".venv" / "Scripts").mkdir(parents=True)
+    fake_local = tmp_path / "fake_localappdata"
+    fake_local.mkdir()
+
+    shutil.copy2(ps1_path, sandbox / "scripts" / "bootstrap_windows_install.ps1")
+    # Simulate stale cross-PC .venv pointing to missing Python home on PC #2
+    (sandbox / ".venv" / "pyvenv.cfg").write_text(
+        "home = C:\\Users\\OldPC_DoesNotExist\\AppData\\Roaming\\uv\\python\\cpython-3.12\n",
+        encoding="utf-8",
+    )
+    (sandbox / ".venv" / "Scripts" / "python.exe").write_text("stale", encoding="utf-8")
+    (sandbox / ".env").write_text("GEMINI_API_KEY=KEEP_ME\n", encoding="utf-8")
+    (sandbox / "uv.bat").write_text(
+        "@echo off\r\n"
+        "echo UV_CALL %* >> \"%~dp0uv_calls.log\"\r\n"
+        "if /I \"%1\"==\"python\" if /I \"%2\"==\"install\" goto :pyinstall\r\n"
+        "if /I \"%1\"==\"sync\" goto :sync\r\n"
+        "exit /b 0\r\n"
+        ":pyinstall\r\n"
+        "echo %* | find \"--install-dir\" >nul\r\n"
+        "if errorlevel 1 (\r\n"
+        "  echo os error 448: untrusted mount point 1>&2\r\n"
+        "  exit /b 2\r\n"
+        ")\r\n"
+        "exit /b 0\r\n"
+        ":sync\r\n"
+        "echo %* | find \"offline-voice\" >nul\r\n"
+        "if not errorlevel 1 (\r\n"
+        "  echo simulated offline-voice wheel failure 1>&2\r\n"
+        "  exit /b 2\r\n"
+        ")\r\n"
+        "if not exist \"%~dp0.venv\\Scripts\" mkdir \"%~dp0.venv\\Scripts\"\r\n"
+        f'copy /Y "{REPO_ROOT / ".venv" / "Scripts" / "python.exe"}" '
+        "\"%~dp0.venv\\Scripts\\python.exe\" >nul\r\n"
+        f'copy /Y "{REPO_ROOT / ".venv" / "pyvenv.cfg"}" '
+        "\"%~dp0.venv\\pyvenv.cfg\" >nul\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+    )
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    assert ps_exe is not None
+    env = os.environ.copy()
+    env["LOCALAPPDATA"] = str(fake_local)
+    proc = subprocess.run(  # noqa: S603
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(sandbox / "scripts" / "bootstrap_windows_install.ps1"),
+            "-RepoRoot",
+            str(sandbox),
+            "-UvExecutable",
+            str(sandbox / "uv.bat"),
+            "-SkipModels",
+            "-SkipCertTrust",
+            "-NoLaunch",
+            "-NonInteractive",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    uv_calls = (sandbox / "uv_calls.log").read_text(encoding="utf-8")
+    assert "--install-dir" in uv_calls
+    assert "--no-bin" in uv_calls
+    assert "--no-registry" in uv_calls
+    assert "--reinstall" in uv_calls
+    assert "sync --locked --no-dev --python 3.12" in uv_calls
+    assert (sandbox / ".env").read_text(encoding="utf-8") == "GEMINI_API_KEY=KEEP_ME\n"
+    log_text = (sandbox / "logs" / "installer_bootstrap.log").read_text(encoding="utf-8")
+    assert "isolated local directory" in log_text.lower()
+    assert "recreating" in log_text.lower()
+    assert "core dependencies" in log_text.lower()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows PowerShell bootstrap execution test requires win32",
+)
+def test_bootstrap_python_install_falls_back_to_system_python_312(
+    tmp_path: Path,
+) -> None:
+    """When both uv python install attempts fail, reuse an existing system Python 3.12."""
+    ps1_path = REPO_ROOT / "scripts" / "bootstrap_windows_install.ps1"
+    sandbox = tmp_path / "sys_py_sandbox"
+    (sandbox / "scripts").mkdir(parents=True)
+    (sandbox / "logs").mkdir(parents=True)
+    (sandbox / ".venv" / "Scripts").mkdir(parents=True)
+    fake_local = tmp_path / "fake_localappdata"
+    fake_local.mkdir()
+
+    shutil.copy2(ps1_path, sandbox / "scripts" / "bootstrap_windows_install.ps1")
+    shutil.copy2(
+        REPO_ROOT / ".venv" / "Scripts" / "python.exe",
+        sandbox / ".venv" / "Scripts" / "python.exe",
+    )
+    shutil.copy2(REPO_ROOT / ".venv" / "pyvenv.cfg", sandbox / ".venv" / "pyvenv.cfg")
+    system_py = Path(sys.executable).resolve()
+    (sandbox / "uv.bat").write_text(
+        "@echo off\r\n"
+        "echo UV_CALL %* >> \"%~dp0uv_calls.log\"\r\n"
+        "if \"%1\"==\"python\" if \"%2\"==\"install\" (\r\n"
+        "  echo simulated uv python install failure 1>&2\r\n"
+        "  exit /b 2\r\n"
+        ")\r\n"
+        "if \"%1\"==\"python\" if \"%2\"==\"find\" (\r\n"
+        f"  echo {system_py}\r\n"
+        "  exit /b 0\r\n"
+        ")\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+    )
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    assert ps_exe is not None
+    env = os.environ.copy()
+    env["LOCALAPPDATA"] = str(fake_local)
+    proc = subprocess.run(  # noqa: S603
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(sandbox / "scripts" / "bootstrap_windows_install.ps1"),
+            "-RepoRoot",
+            str(sandbox),
+            "-UvExecutable",
+            str(sandbox / "uv.bat"),
+            "-SkipModels",
+            "-SkipCertTrust",
+            "-NoLaunch",
+            "-NonInteractive",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    uv_calls = (sandbox / "uv_calls.log").read_text(encoding="utf-8")
+    assert "python find 3.12 --no-managed-python" in uv_calls
+    assert str(system_py) in uv_calls
+    log_text = (sandbox / "logs" / "installer_bootstrap.log").read_text(encoding="utf-8")
+    assert "system python 3.12" in log_text.lower()
+
+
+
 
