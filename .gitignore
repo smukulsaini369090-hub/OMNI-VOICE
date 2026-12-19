@@ -84,5 +84,6 @@ certs/*.key
 mcp-adapters/android/.kotlin/
 web/playwright-report/
 web/test-results/
+web/test-results-tour/
 .vitest-cache/
 * ([0-9])*

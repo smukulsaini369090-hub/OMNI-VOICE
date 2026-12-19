@@ -119,8 +119,12 @@ test.describe("OMNI-VOICE Live 10-Step Guided Tour E2E", () => {
     const tourStatusPromise = page.waitForResponse(
       (r) => r.url().includes("/api/onboarding/tour") && r.request().method() === "GET",
     );
+    const onboardingStatusPromise = page.waitForResponse(
+      (r) => r.url().includes("/api/onboarding/status") && r.request().method() === "GET",
+    );
     await page.reload();
     const tourStatusResp = await tourStatusPromise;
+    await onboardingStatusPromise;
     expect(tourStatusResp.status()).toBe(200);
     const reloadedJson = (await tourStatusResp.json()) as {
       shouldAutoLaunch: boolean;
@@ -131,10 +135,15 @@ test.describe("OMNI-VOICE Live 10-Step Guided Tour E2E", () => {
     await expect(tourDialog).toBeHidden();
 
     // Dismiss Setup Wizard if it opened now that tour is completed
-    if (await setupWizard.isVisible()) {
-      await setupWizard.getByRole("button", { name: "Close" }).click();
-      await expect(setupWizard).toBeHidden();
-    }
+    await setupWizard
+      .waitFor({ state: "visible", timeout: 1500 })
+      .then(async () => {
+        await setupWizard.getByRole("button", { name: "Close" }).click();
+        await expect(setupWizard).toBeHidden();
+      })
+      .catch(() => {
+        // Wizard stays closed when onboarding is not needed.
+      });
 
     // Relaunch via ? Guide top-bar button
     await page.locator("#console-tour-launch-btn").click();

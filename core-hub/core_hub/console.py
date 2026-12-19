@@ -27,29 +27,33 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     :root {
       color-scheme: dark;
       --font-scale: 1;
-      --bg: #080c14;
-      --bg-well: #0c111b;
-      --surface: #121826;
-      --surface-raised: #192234;
-      --glass-bg: rgba(18, 25, 40, 0.80);
-      --glass-chrome: rgba(11, 16, 27, 0.82);
-      --rim-light: rgba(255, 255, 255, 0.11);
-      --shadow-spatial: 0 18px 40px -24px rgba(0, 0, 0, 0.82);
-      --border: rgba(148, 163, 184, 0.16);
-      --border-strong: rgba(56, 189, 248, 0.36);
+      --bg: #050811;
+      --bg-well: rgba(10, 15, 28, 0.72);
+      --surface: rgba(16, 23, 40, 0.72);
+      --surface-raised: rgba(24, 34, 58, 0.86);
+      --glass-bg: rgba(15, 22, 38, 0.76);
+      --glass-chrome: rgba(8, 12, 23, 0.78);
+      --rim-light: rgba(255, 255, 255, 0.16);
+      --shadow-spatial: 0 22px 52px -24px rgba(0, 0, 0, 0.88), 0 0 0 0.5px rgba(255, 255, 255, 0.04);
+      --border: rgba(148, 163, 184, 0.18);
+      --border-strong: rgba(56, 189, 248, 0.42);
       --text-primary: #f8fafc;
       --text-secondary: #cbd5e1;
-      --text-muted: #9aa3b2;
+      --text-muted: #9aa6ba;
       --accent: #38bdf8;
-      --accent-soft: rgba(56, 189, 248, 0.14);
+      --accent-secondary: #818cf8;
+      --accent-soft: rgba(56, 189, 248, 0.15);
       --ok: #34d399;
       --warn: #fbbf24;
       --err: #f87171;
       --btn-bg: #f8fafc;
-      --btn-text: #080c14;
+      --btn-text: #060a14;
+      --radius-card: 20px;
+      --radius-well: 14px;
+      --radius-pill: 999px;
       --ease-spatial: cubic-bezier(0.22, 1, 0.36, 1);
-      --font-sans: "Segoe UI Variable Text", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --font-sans: "SF Pro Display", "Segoe UI Variable Display", "HarmonyOS Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "SF Mono", "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     html[data-high-contrast="true"] {
       --bg: #000000;
@@ -99,8 +103,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       z-index: 0;
       pointer-events: none;
       background-image:
-        radial-gradient(ellipse 68% 52% at 10% -6%, rgba(56, 189, 248, 0.11), transparent 62%),
-        radial-gradient(ellipse 58% 48% at 96% 106%, rgba(99, 102, 241, 0.09), transparent 60%);
+        radial-gradient(ellipse 72% 54% at 8% -8%, rgba(56, 189, 248, 0.14), transparent 60%),
+        radial-gradient(ellipse 62% 50% at 94% 6%, rgba(129, 140, 248, 0.10), transparent 58%),
+        radial-gradient(ellipse 56% 48% at 86% 108%, rgba(52, 211, 153, 0.08), transparent 60%);
     }
     .sr-only {
       position: absolute;
@@ -162,8 +167,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .sidebar {
       min-width: 0;
       background: var(--glass-chrome);
-      backdrop-filter: blur(14px) saturate(135%);
-      -webkit-backdrop-filter: blur(14px) saturate(135%);
+      backdrop-filter: blur(24px) saturate(165%);
+      -webkit-backdrop-filter: blur(24px) saturate(165%);
       border-right: 1px solid var(--border);
       padding: 24px 16px;
       display: flex;
@@ -271,9 +276,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       gap: 12px 16px;
       padding-bottom: 16px;
       background: var(--glass-chrome);
-      backdrop-filter: blur(14px) saturate(135%);
-      -webkit-backdrop-filter: blur(14px) saturate(135%);
+      backdrop-filter: blur(24px) saturate(165%);
+      -webkit-backdrop-filter: blur(24px) saturate(165%);
       border-bottom: 1px solid var(--border);
+      box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.05);
     }
     .title-block { min-width: 0; }
     .title-block h1 {
@@ -302,9 +308,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       min-height: 36px;
       height: auto;
       padding: 6px 14px;
-      border-radius: 9px;
+      border-radius: var(--radius-pill);
       border: 1px solid var(--border);
-      background: rgba(18, 24, 38, 0.85);
+      background: rgba(20, 29, 48, 0.78);
       box-shadow: inset 0 1px 0 var(--rim-light);
       color: var(--text-primary);
       font-size: 0.93em;
@@ -524,11 +530,11 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .stat-card {
       min-width: 0;
       background: var(--glass-bg);
-      backdrop-filter: blur(12px) saturate(135%);
-      -webkit-backdrop-filter: blur(12px) saturate(135%);
+      backdrop-filter: blur(20px) saturate(155%);
+      -webkit-backdrop-filter: blur(20px) saturate(155%);
       border: 1px solid var(--border);
       box-shadow: inset 0 1px 0 var(--rim-light), var(--shadow-spatial);
-      border-radius: 14px;
+      border-radius: var(--radius-card);
       padding: 16px 20px;
       display: flex;
       flex-direction: column;
@@ -568,11 +574,11 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       min-width: 0;
       scroll-margin-top: 18px;
       background: var(--glass-bg);
-      backdrop-filter: blur(12px) saturate(135%);
-      -webkit-backdrop-filter: blur(12px) saturate(135%);
+      backdrop-filter: blur(22px) saturate(160%);
+      -webkit-backdrop-filter: blur(22px) saturate(160%);
       border: 1px solid var(--border);
       box-shadow: inset 0 1px 0 var(--rim-light), var(--shadow-spatial);
-      border-radius: 16px;
+      border-radius: var(--radius-card);
       padding: 20px;
       display: flex;
       flex-direction: column;
@@ -644,14 +650,17 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       gap: 8px;
     }
     .feed-item {
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      border-radius: 13px;
+      padding: 10px 12px;
+      background: rgba(18, 27, 46, 0.62);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 4px;
       min-width: 0;
     }
-    .feed-item:last-child { border-bottom: none; padding-bottom: 0; }
+    .feed-item:last-child { padding-bottom: 10px; }
     .feed-meta {
       display: flex;
       flex-wrap: wrap;
@@ -753,17 +762,18 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     .tabs-bar {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
-      background: var(--bg-well);
+      gap: 5px;
+      background: rgba(8, 13, 25, 0.80);
       border: 1px solid var(--border);
-      border-radius: 11px;
-      padding: 5px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      border-radius: var(--radius-pill);
+      padding: 4px;
     }
     .tab-btn {
       min-height: 34px;
       height: auto;
-      padding: 6px 12px;
-      border-radius: 8px;
+      padding: 6px 14px;
+      border-radius: var(--radius-pill);
       border: 1px solid transparent;
       background: transparent;
       color: var(--text-secondary);
@@ -1013,15 +1023,15 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       max-height: calc(100vh - 24px);
       overflow-y: auto;
       pointer-events: auto;
-      background: rgba(10, 18, 34, 0.94);
-      backdrop-filter: blur(22px) saturate(140%);
-      -webkit-backdrop-filter: blur(22px) saturate(140%);
-      border: 1px solid rgba(148, 163, 184, 0.28);
-      border-top-color: rgba(226, 232, 240, 0.36);
-      border-radius: 18px;
-      padding: 16px;
+      background: var(--glass-bg);
+      backdrop-filter: blur(26px) saturate(165%);
+      -webkit-backdrop-filter: blur(26px) saturate(165%);
+      border: 1px solid var(--border-strong);
+      border-top-color: var(--rim-light);
+      border-radius: var(--radius-card);
+      padding: 18px;
       color: var(--text-primary);
-      box-shadow: 0 22px 60px rgba(2, 6, 23, 0.72);
+      box-shadow: inset 0 1px 0 var(--rim-light), 0 26px 64px rgba(2, 6, 23, 0.78);
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -1078,7 +1088,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       height: 100%;
       width: 10%;
       border-radius: 999px;
-      background: linear-gradient(90deg, #38bdf8, #818cf8);
+      background: var(--accent);
       transition: width 0.24s cubic-bezier(0.16, 1, 0.3, 1);
     }
     .tour-dots {
@@ -1136,6 +1146,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       display: inline-flex;
       align-items: center;
       text-decoration: none;
+    }
+    .tour-link[hidden] {
+      display: none;
     }
     .tour-actions {
       display: flex;

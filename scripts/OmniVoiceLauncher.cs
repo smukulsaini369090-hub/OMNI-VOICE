@@ -330,12 +330,15 @@ namespace OmniVoiceLauncher
 
     internal sealed class LauncherSplashForm : Form
     {
-        private static readonly Color BgCanvas = Color.FromArgb(13, 15, 18);
-        private static readonly Color SurfaceCard = Color.FromArgb(20, 23, 28);
-        private static readonly Color BorderHairline = Color.FromArgb(46, 53, 66);
-        private static readonly Color TextPrimary = Color.FromArgb(241, 243, 245);
-        private static readonly Color TextSecondary = Color.FromArgb(161, 168, 179);
+        private static readonly Color BgCanvas = Color.FromArgb(6, 9, 16);
+        private static readonly Color BgElevated = Color.FromArgb(14, 21, 36);
+        private static readonly Color SurfaceCard = Color.FromArgb(20, 29, 48);
+        private static readonly Color BorderHairline = Color.FromArgb(68, 148, 163, 184);
+        private static readonly Color SpecularRim = Color.FromArgb(64, 255, 255, 255);
+        private static readonly Color TextPrimary = Color.FromArgb(245, 248, 255);
+        private static readonly Color TextSecondary = Color.FromArgb(166, 178, 198);
         private static readonly Color AccentCyan = Color.FromArgb(56, 189, 248);
+        private static readonly Color AccentIndigo = Color.FromArgb(129, 140, 248);
         private static readonly Color StateReady = Color.FromArgb(52, 211, 153);
         private static readonly Color StateError = Color.FromArgb(248, 113, 113);
 
@@ -361,6 +364,51 @@ namespace OmniVoiceLauncher
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref bool pvParam, uint fWinIni);
+
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        private const int DWMWA_USE_IMMUTABLE_DARK_MODE = 20;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
+        private const int DWMWCP_ROUND = 2;
+        private const int DWMSBT_TRANSIENTWINDOW = 3;
+
+        private bool _fadingOut = false;
+
+        private static GraphicsPath CreateRoundedRectPath(RectangleF bounds, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float d = Math.Min(Math.Min(bounds.Width, bounds.Height), Math.Max(1f, radius * 2f));
+            path.AddArc(bounds.X, bounds.Y, d, d, 180f, 90f);
+            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270f, 90f);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0f, 90f);
+            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
+        private static void ApplyWindows11DwmChrome(IntPtr hwnd)
+        {
+            try
+            {
+                int dark = 1;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMUTABLE_DARK_MODE, ref dark, sizeof(int));
+            }
+            catch { }
+            try
+            {
+                int corner = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+            }
+            catch { }
+            try
+            {
+                int backdrop = DWMSBT_TRANSIENTWINDOW;
+                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+            }
+            catch { }
+        }
 
         private static bool QueryWindowsAnimationsEnabled()
         {
@@ -405,10 +453,12 @@ namespace OmniVoiceLauncher
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(456, 224);
+            ClientSize = new Size(468, 232);
             BackColor = BgCanvas;
             ForeColor = TextPrimary;
             DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+            Opacity = _animationsEnabled ? 0.0 : 1.0;
             ShowInTaskbar = true;
 
             string icoPath = Path.Combine(repoRoot, "assets", "omni_voice.ico");
@@ -420,21 +470,23 @@ namespace OmniVoiceLauncher
             _titleLabel = new Label
             {
                 Text = "OMNI-VOICE",
-                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                Font = new Font("Segoe UI Variable Display", 14.5f, FontStyle.Bold),
                 ForeColor = TextPrimary,
                 BackColor = Color.Transparent,
-                Location = new Point(82, 24),
+                UseMnemonic = false,
+                Location = new Point(88, 26),
                 AutoSize = true
             };
 
             _versionBadge = new Label
             {
                 Text = Program.ResolveLauncherVersionBadge(_repoRoot),
-                Font = new Font("Consolas", 9f, FontStyle.Bold),
+                Font = new Font("Consolas", 8.5f, FontStyle.Bold),
                 ForeColor = AccentCyan,
-                BackColor = SurfaceCard,
-                Location = new Point(214, 29),
-                Size = new Size(54, 20),
+                BackColor = Color.FromArgb(20, 32, 54),
+                UseMnemonic = false,
+                Location = new Point(226, 30),
+                Size = new Size(56, 21),
                 TextAlign = ContentAlignment.MiddleCenter
             };
 
@@ -444,8 +496,9 @@ namespace OmniVoiceLauncher
                 Font = new Font("Segoe UI", 9f, FontStyle.Regular),
                 ForeColor = TextSecondary,
                 BackColor = Color.Transparent,
-                Location = new Point(82, 52),
-                Size = new Size(348, 20)
+                UseMnemonic = false,
+                Location = new Point(88, 56),
+                Size = new Size(356, 20)
             };
 
             _statusLabel = new Label
@@ -454,8 +507,9 @@ namespace OmniVoiceLauncher
                 Font = new Font("Segoe UI Semibold", 10f, FontStyle.Regular),
                 ForeColor = TextPrimary,
                 BackColor = Color.Transparent,
-                Location = new Point(24, 92),
-                Size = new Size(408, 22)
+                UseMnemonic = false,
+                Location = new Point(26, 98),
+                Size = new Size(416, 22)
             };
 
             _detailLabel = new Label
@@ -464,15 +518,16 @@ namespace OmniVoiceLauncher
                 Font = new Font("Consolas", 8.5f, FontStyle.Regular),
                 ForeColor = TextSecondary,
                 BackColor = Color.Transparent,
-                Location = new Point(24, 118),
-                Size = new Size(408, 36)
+                UseMnemonic = false,
+                Location = new Point(26, 124),
+                Size = new Size(416, 32)
             };
 
-            _actionPrimaryBtn = BuildAccessibleButton("Open Logs", new Point(204, 174), new Size(116, 36));
+            _actionPrimaryBtn = BuildAccessibleButton("Open Logs", new Point(214, 180), new Size(116, 36));
             _actionPrimaryBtn.Visible = false;
             _actionPrimaryBtn.Click += new EventHandler(OnOpenLogsClick);
 
-            _actionSecondaryBtn = BuildAccessibleButton("Hide to Tray", new Point(328, 174), new Size(104, 36));
+            _actionSecondaryBtn = BuildAccessibleButton("Hide to Tray", new Point(338, 180), new Size(106, 36));
             _actionSecondaryBtn.Click += new EventHandler(OnCancelOrCloseClick);
             CancelButton = _actionSecondaryBtn;
 
@@ -495,6 +550,21 @@ namespace OmniVoiceLauncher
             Shown += new EventHandler(OnFormShown);
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyWindows11DwmChrome(Handle);
+            try
+            {
+                using (GraphicsPath regionPath = CreateRoundedRectPath(
+                    new RectangleF(0f, 0f, ClientSize.Width, ClientSize.Height), 18f))
+                {
+                    Region = new Region(regionPath);
+                }
+            }
+            catch { }
+        }
+
         private Button BuildAccessibleButton(string text, Point location, Size size)
         {
             Button btn = new Button
@@ -503,18 +573,28 @@ namespace OmniVoiceLauncher
                 Location = location,
                 Size = size,
                 FlatStyle = FlatStyle.Flat,
-                BackColor = SurfaceCard,
+                BackColor = Color.FromArgb(24, 34, 54),
                 ForeColor = TextPrimary,
+                UseMnemonic = false,
                 Font = new Font("Segoe UI Semibold", 9f, FontStyle.Regular),
                 Cursor = Cursors.Hand,
                 AccessibleName = text,
                 TabStop = true
             };
-            btn.FlatAppearance.BorderColor = BorderHairline;
+            btn.FlatAppearance.BorderColor = Color.FromArgb(72, 148, 163, 184);
             btn.FlatAppearance.BorderSize = 1;
-            btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 36, 44);
+            btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 48, 76);
+            btn.FlatAppearance.MouseDownBackColor = Color.FromArgb(18, 28, 46);
             btn.GotFocus += new EventHandler(delegate { btn.FlatAppearance.BorderColor = AccentCyan; });
-            btn.LostFocus += new EventHandler(delegate { btn.FlatAppearance.BorderColor = BorderHairline; });
+            btn.LostFocus += new EventHandler(delegate { btn.FlatAppearance.BorderColor = Color.FromArgb(72, 148, 163, 184); });
+            try
+            {
+                using (GraphicsPath capsule = CreateRoundedRectPath(new RectangleF(0f, 0f, size.Width, size.Height), size.Height / 2f))
+                {
+                    btn.Region = new Region(capsule);
+                }
+            }
+            catch { }
             return btn;
         }
 
@@ -545,14 +625,30 @@ namespace OmniVoiceLauncher
 
         private void OnAnimTick(object sender, EventArgs e)
         {
+            if (_animationsEnabled && !_fadingOut && Opacity < 1.0)
+            {
+                Opacity = Math.Min(1.0, Opacity + 0.14);
+            }
+            else if (_fadingOut)
+            {
+                if (!_animationsEnabled || Opacity <= 0.08)
+                {
+                    _animTimer.Stop();
+                    Opacity = 0.0;
+                    Close();
+                    return;
+                }
+                Opacity = Math.Max(0.0, Opacity - 0.16);
+                return;
+            }
             if (_phase != 0 || !_animationsEnabled)
             {
                 return;
             }
-            _animProgress += 0.025f;
+            _animProgress += 0.024f;
             if (_animProgress > 1.0f) _animProgress = 0.0f;
-            Invalidate(new Rectangle(24, 156, 408, 12));
-            Invalidate(new Rectangle(22, 22, 50, 50));
+            Invalidate(new Rectangle(24, 158, 420, 14));
+            Invalidate(new Rectangle(22, 22, 56, 56));
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -560,33 +656,76 @@ namespace OmniVoiceLauncher
             base.OnPaint(e);
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
-            using (Pen borderPen = new Pen(BorderHairline, 1f))
+            RectangleF fullRect = new RectangleF(0f, 0f, ClientSize.Width, ClientSize.Height);
+            using (LinearGradientBrush bgBrush = new LinearGradientBrush(
+                fullRect, BgElevated, BgCanvas, 128f))
             {
-                g.DrawRectangle(borderPen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+                g.FillRectangle(bgBrush, fullRect);
+            }
+
+            // Subtle dual-corner Aurora atmospheric wash
+            using (GraphicsPath auraPath = new GraphicsPath())
+            {
+                auraPath.AddEllipse(-60f, -70f, 260f, 180f);
+                using (PathGradientBrush aura = new PathGradientBrush(auraPath))
+                {
+                    aura.CenterColor = Color.FromArgb(46, AccentCyan);
+                    aura.SurroundColors = new[] { Color.FromArgb(0, BgCanvas) };
+                    g.FillPath(aura, auraPath);
+                }
+            }
+            using (GraphicsPath auraPath2 = new GraphicsPath())
+            {
+                auraPath2.AddEllipse(ClientSize.Width - 200f, ClientSize.Height - 130f, 260f, 180f);
+                using (PathGradientBrush aura2 = new PathGradientBrush(auraPath2))
+                {
+                    aura2.CenterColor = Color.FromArgb(36, AccentIndigo);
+                    aura2.SurroundColors = new[] { Color.FromArgb(0, BgCanvas) };
+                    g.FillPath(aura2, auraPath2);
+                }
+            }
+
+            // Outer concentric optical glass border + specular top-edge rim
+            RectangleF borderRect = new RectangleF(0.75f, 0.75f, ClientSize.Width - 1.5f, ClientSize.Height - 1.5f);
+            using (GraphicsPath borderPath = CreateRoundedRectPath(borderRect, 17f))
+            using (Pen borderPen = new Pen(BorderHairline, 1.1f))
+            {
+                g.DrawPath(borderPen, borderPath);
+            }
+            using (Pen rimPen = new Pen(SpecularRim, 1.2f))
+            {
+                g.DrawLine(rimPen, 22f, 1.8f, ClientSize.Width - 22f, 1.8f);
             }
 
             Color stateColor = _phase == 1 ? StateReady : (_phase == 2 ? StateError : AccentCyan);
 
-            // Vector waveform tile (zero raster artifacts)
-            Rectangle iconBox = new Rectangle(24, 24, 46, 46);
-            using (SolidBrush tileBg = new SolidBrush(SurfaceCard))
-            using (Pen tileBorder = new Pen(BorderHairline, 1f))
+            // 5-bar waveform squircle tile (optical glass)
+            RectangleF iconBox = new RectangleF(26f, 24f, 50f, 50f);
+            using (GraphicsPath tilePath = CreateRoundedRectPath(iconBox, 14f))
+            using (LinearGradientBrush tileBg = new LinearGradientBrush(
+                iconBox, Color.FromArgb(200, 26, 39, 64), Color.FromArgb(215, 13, 20, 34), 90f))
+            using (Pen tileBorder = new Pen(Color.FromArgb(115, stateColor), 1.2f))
             {
-                g.FillRectangle(tileBg, iconBox);
-                g.DrawRectangle(tileBorder, iconBox);
+                g.FillPath(tileBg, tilePath);
+                g.DrawPath(tileBorder, tilePath);
+            }
+            using (Pen tileRim = new Pen(Color.FromArgb(72, 255, 255, 255), 1f))
+            {
+                g.DrawLine(tileRim, 38f, 25.5f, 64f, 25.5f);
             }
 
-            float[] barHeights = new float[] { 12f, 24f, 18f, 10f };
-            float[] barX = new float[] { 34f, 41f, 48f, 55f };
+            float[] barHeights = new float[] { 12f, 22f, 30f, 20f, 11f };
+            float[] barX = new float[] { 37f, 44f, 51f, 58f, 65f };
             for (int i = 0; i < barHeights.Length; i++)
             {
                 float pulse = (_phase == 0 && _animationsEnabled)
-                    ? (float)(0.82 + 0.25 * Math.Sin((_animProgress * 2.0 * Math.PI) + i * 0.9))
+                    ? (float)(0.78 + 0.28 * Math.Sin((_animProgress * 2.0 * Math.PI) + i * 0.78))
                     : 1.0f;
-                float h = Math.Max(6f, Math.Min(30f, barHeights[i] * pulse));
-                float y = 24f + (46f - h) / 2f;
-                using (Pen barPen = new Pen(stateColor, 3.2f))
+                float h = Math.Max(6f, Math.Min(32f, barHeights[i] * pulse));
+                float y = 24f + (50f - h) / 2f;
+                using (Pen barPen = new Pen(stateColor, 3.0f))
                 {
                     barPen.StartCap = LineCap.Round;
                     barPen.EndCap = LineCap.Round;
@@ -594,34 +733,39 @@ namespace OmniVoiceLauncher
                 }
             }
 
-            // Progress rail
-            Rectangle railRect = new Rectangle(24, 158, 408, 6);
-            using (SolidBrush railBrush = new SolidBrush(SurfaceCard))
+            // Liquid shimmer progress pill
+            RectangleF railRect = new RectangleF(26f, 162f, 416f, 7f);
+            using (GraphicsPath railPath = CreateRoundedRectPath(railRect, 3.5f))
+            using (SolidBrush railBrush = new SolidBrush(Color.FromArgb(180, SurfaceCard)))
             {
-                g.FillRectangle(railBrush, railRect);
-            }
-            if (_phase == 1 || _phase == 2)
-            {
-                using (SolidBrush fillBrush = new SolidBrush(stateColor))
+                g.FillPath(railBrush, railPath);
+                g.SetClip(railPath);
+                if (_phase == 1 || _phase == 2)
                 {
-                    g.FillRectangle(fillBrush, railRect);
-                }
-            }
-            else
-            {
-                int segW = 132;
-                int offset = _animationsEnabled
-                    ? (int)((railRect.Width + segW) * _animProgress) - segW
-                    : 0;
-                int drawX = Math.Max(railRect.X, railRect.X + offset);
-                int drawRight = Math.Min(railRect.Right, railRect.X + offset + segW);
-                if (drawRight > drawX)
-                {
-                    using (SolidBrush fillBrush = new SolidBrush(stateColor))
+                    using (LinearGradientBrush fillBrush = new LinearGradientBrush(
+                        railRect, stateColor, Color.FromArgb(220, AccentIndigo), 0f))
                     {
-                        g.FillRectangle(fillBrush, drawX, railRect.Y, drawRight - drawX, railRect.Height);
+                        g.FillRectangle(fillBrush, railRect);
                     }
                 }
+                else
+                {
+                    float segW = 148f;
+                    float offset = _animationsEnabled
+                        ? ((railRect.Width + segW) * _animProgress) - segW
+                        : 0f;
+                    RectangleF segRect = new RectangleF(railRect.X + offset, railRect.Y, segW, railRect.Height);
+                    using (LinearGradientBrush shimmerBrush = new LinearGradientBrush(
+                        segRect, Color.FromArgb(20, stateColor), stateColor, 0f))
+                    {
+                        ColorBlend blend = new ColorBlend(3);
+                        blend.Positions = new[] { 0f, 0.55f, 1f };
+                        blend.Colors = new[] { Color.FromArgb(0, stateColor), stateColor, Color.FromArgb(20, AccentIndigo) };
+                        shimmerBrush.InterpolationColors = blend;
+                        g.FillRectangle(shimmerBrush, segRect);
+                    }
+                }
+                g.ResetClip();
             }
         }
 
@@ -687,7 +831,14 @@ namespace OmniVoiceLauncher
                     BeginInvoke(new MethodInvoker(delegate
                     {
                         ExitCodeResult = 0;
-                        Close();
+                        if (_animationsEnabled)
+                        {
+                            _fadingOut = true;
+                        }
+                        else
+                        {
+                            Close();
+                        }
                     }));
                 }
                 catch { }

@@ -25,7 +25,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import numpy as np
 import structlog
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from websockets.sync.client import ClientConnection
 from websockets.sync.client import connect as ws_connect
 
@@ -945,19 +945,19 @@ def render_hud_surface(
     tone, headline, subline = classify_hud_tone_and_label(state)
     accent = _TONE_ACCENTS.get(tone, (56, 189, 248))
 
-    # Surface fill + border matching Spatial Dark Glassmorphism & High Contrast tokens
+    # 3-Layer Obsidian Spatial Glass surface + specular top rim
     if state.high_contrast:
-        bg_fill = (10, 12, 16, 250)
-        border_col = (255, 255, 255, 225)
+        bg_fill = (8, 10, 14, 252)
+        border_col = (255, 255, 255, 232)
         rim_col = (255, 255, 255, 0)
         text_primary = (255, 255, 255, 255)
         text_muted = (226, 232, 240, 255)
     else:
-        bg_fill = (12, 17, 27, 232)
-        border_col = (accent[0], accent[1], accent[2], 145)
-        rim_col = (255, 255, 255, 38)
+        bg_fill = (10, 14, 24, 236)
+        border_col = (accent[0], accent[1], accent[2], 148)
+        rim_col = (255, 255, 255, 58)
         text_primary = (248, 250, 252, 255)
-        text_muted = (154, 163, 178, 255)
+        text_muted = (165, 177, 198, 255)
 
     pad = 1 * s
     rad = geom.corner_radius * s
@@ -968,6 +968,32 @@ def render_hud_surface(
         outline=border_col,
         width=max(1, round(1.5 * s)),
     )
+    if not state.high_contrast:
+        # Subtle inner concentric glass sheen + aurora halo clipped inside the pill mask
+        base_draw.rounded_rectangle(
+            [pad + s, pad + s, w_px - pad - 1 - s, h_px - pad - 1 - s],
+            radius=max(2, rad - s),
+            outline=(255, 255, 255, 20),
+            width=max(1, s),
+        )
+        aurora_layer = Image.new("RGBA", (w_px, h_px), (0, 0, 0, 0))
+        aurora_draw = ImageDraw.Draw(aurora_layer)
+        aurora_draw.ellipse(
+            [-14 * s, -22 * s, 98 * s, 68 * s],
+            fill=(accent[0], accent[1], accent[2], 44),
+        )
+        aurora_draw.ellipse(
+            [w_px - 96 * s, h_px - 56 * s, w_px + 18 * s, h_px + 20 * s],
+            fill=(129, 140, 248, 36),
+        )
+        aurora_layer = aurora_layer.filter(ImageFilter.GaussianBlur(radius=18 * s))
+        pill_mask = Image.new("L", (w_px, h_px), 0)
+        ImageDraw.Draw(pill_mask).rounded_rectangle(
+            [pad, pad, w_px - pad - 1, h_px - pad - 1],
+            radius=rad,
+            fill=255,
+        )
+        overlay_img.paste(aurora_layer, (0, 0), mask=pill_mask)
     if rim_col[3] > 0:
         overlay_draw.line(
             [(pad + rad, pad + s * 2), (w_px - pad - rad - 1, pad + s * 2)],
@@ -975,21 +1001,45 @@ def render_hud_surface(
             width=max(1, s),
         )
 
-    # Top header row (y: 0 .. 58)
+    # Top header row (y: 0 .. 58) — Breathing multi-ring Aurora orb
     orb_cx = 28 * s
     orb_cy = 29 * s
-    orb_scale = 1.0 + min(0.18, state.rms / 9000.0) if not state.reduced_motion else 1.0
-    halo_r = round(14 * s * orb_scale)
+    breath = (
+        0.0
+        if state.reduced_motion
+        else 0.08 * (0.5 + 0.5 * math.sin(now * 2.4))
+    )
+    orb_scale = 1.0 + (
+        0.0
+        if state.reduced_motion
+        else min(0.20, state.rms / 9000.0) + breath
+    )
+    outer_r = round(17 * s * orb_scale)
+    halo_r = round(13 * s * orb_scale)
     core_r = round(5.5 * s)
     overlay_draw.ellipse(
+        [orb_cx - outer_r, orb_cy - outer_r, orb_cx + outer_r, orb_cy + outer_r],
+        fill=(129, 140, 248, 26),
+    )
+    overlay_draw.ellipse(
         [orb_cx - halo_r, orb_cy - halo_r, orb_cx + halo_r, orb_cy + halo_r],
-        fill=(accent[0], accent[1], accent[2], 42),
-        outline=(accent[0], accent[1], accent[2], 195),
+        fill=(accent[0], accent[1], accent[2], 52),
+        outline=(accent[0], accent[1], accent[2], 210),
         width=max(1, round(1.5 * s)),
     )
     draw.ellipse(
         [orb_cx - core_r, orb_cy - core_r, orb_cx + core_r, orb_cy + core_r],
         fill=(accent[0], accent[1], accent[2], 255),
+    )
+    spec_r = max(1, round(2.1 * s))
+    draw.ellipse(
+        [
+            orb_cx - spec_r - round(1.4 * s),
+            orb_cy - spec_r - round(1.4 * s),
+            orb_cx + spec_r - round(1.4 * s),
+            orb_cy + spec_r - round(1.4 * s),
+        ],
+        fill=(255, 255, 255, 195),
     )
 
     f_title = _load_ui_font(round(13.5 * s), bold=True)
@@ -1001,25 +1051,42 @@ def render_hud_surface(
     draw.text((text_x, 12 * s), headline, font=f_title, fill=text_primary)
     draw.text((text_x, 31 * s), subline[:26], font=f_sub, fill=text_muted)
 
-    # Live 7-bar acoustic waveform before control buttons
+    # 9 smoothly interpolated rounded equalizer bars derived from 7-tuple state.bars
     header_buttons = [
         btn for btn in geom.buttons if btn.action in {"vision", "mute", "listen", "interrupt"}
     ]
     leftmost_btn_x = min((btn.x0 for btn in header_buttons), default=geom.width - 12)
     wave_right = (leftmost_btn_x - 10) * s
-    bar_w = max(2, round(2.6 * s))
-    bar_gap = max(2, round(2.6 * s))
-    wave_w = len(state.bars) * bar_w + (len(state.bars) - 1) * bar_gap
+    raw_bars = state.bars if state.bars else (0.20,) * 7
+    n_visual = 9
+    interp_bars: list[float] = []
+    if len(raw_bars) == 1:
+        interp_bars = [raw_bars[0]] * n_visual
+    else:
+        max_src = len(raw_bars) - 1
+        for i in range(n_visual):
+            pos = (i / (n_visual - 1)) * max_src
+            lo = int(math.floor(pos))
+            hi = min(max_src, lo + 1)
+            frac = pos - lo
+            val = raw_bars[lo] * (1.0 - frac) + raw_bars[hi] * frac
+            if not state.reduced_motion and not state.muted and state.connected:
+                ripple = 0.04 * math.sin(now * 4.2 + i * 0.65)
+                val = val + ripple
+            interp_bars.append(min(1.0, max(0.18, val)))
+    bar_w = max(2, round(2.2 * s))
+    bar_gap = max(2, round(2.0 * s))
+    wave_w = n_visual * bar_w + (n_visual - 1) * bar_gap
     wave_x0 = wave_right - wave_w
-    max_bar_h = 20 * s
-    for idx, amp in enumerate(state.bars):
+    max_bar_h = 22 * s
+    for idx, amp in enumerate(interp_bars):
         bx0 = wave_x0 + idx * (bar_w + bar_gap)
-        bh = max(4 * s, round(max_bar_h * min(1.0, max(0.18, amp))))
+        bh = max(4 * s, round(max_bar_h * amp))
         by0 = orb_cy - bh // 2
         draw.rounded_rectangle(
             [bx0, by0, bx0 + bar_w, by0 + bh],
             radius=max(1, bar_w // 2),
-            fill=(accent[0], accent[1], accent[2], 235 if not state.muted else 110),
+            fill=(accent[0], accent[1], accent[2], 240 if not state.muted else 112),
         )
 
     # Interactive control buttons in header
@@ -1061,6 +1128,12 @@ def render_hud_surface(
             outline=btn_out,
             width=max(1, round((1.8 if is_hover else 1.2) * s)),
         )
+        # Concentric frosted glass inner specular arc
+        overlay_draw.ellipse(
+            [x0 + s * 2, y0 + s * 2, x1 - s * 2, y1 - s * 2],
+            outline=(255, 255, 255, 34 if is_hover else 18),
+            width=max(1, s),
+        )
         cx = (x0 + x1) / 2.0
         cy = (y0 + y1) / 2.0
         ir = 8.5 * s
@@ -1095,15 +1168,18 @@ def render_hud_surface(
             else ("ACTION" if state.subtitle_role == "ACTION" else "OMNI")
         )
         badge_col = (52, 211, 153) if role_txt == "YOU" else (56, 189, 248)
+        badge_txt_w = draw.textlength(role_txt, font=f_badge)
+        badge_x0 = card_x0 + 10 * s
+        badge_x1 = badge_x0 + badge_txt_w + 16 * s
         draw.rounded_rectangle(
-            [card_x0 + 10 * s, card_y0 + 8 * s, card_x0 + 62 * s, card_y0 + 23 * s],
-            radius=8 * s,
+            [badge_x0, card_y0 + 7 * s, badge_x1, card_y0 + 22 * s],
+            radius=7.5 * s,
             fill=(badge_col[0], badge_col[1], badge_col[2], 38),
-            outline=(badge_col[0], badge_col[1], badge_col[2], 120),
+            outline=(badge_col[0], badge_col[1], badge_col[2], 130),
             width=max(1, s),
         )
         draw.text(
-            (card_x0 + 18 * s, card_y0 + 9 * s),
+            (badge_x0 + 8 * s, card_y0 + 8.5 * s),
             role_txt,
             font=f_badge,
             fill=(*badge_col, 255),
@@ -1754,6 +1830,7 @@ def _run_win32_overlay(
         return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
 
     init_w, init_h = compute_scaled_hud_size(geom_ref[0], dpi_scale_ref[0])
+    morph_size_ref: list[tuple[float, float]] = [(float(init_w), float(init_h))]
     pos_ref[0] = compute_anchor_origin(
         cfg.anchor,
         init_w,
@@ -1809,6 +1886,21 @@ def _run_win32_overlay(
             scale=2,
             dpi_scale=dpi_scale,
         )
+        target_w, target_h = img.size
+        if os_reduced_motion or dragging_ref[0]:
+            morph_size_ref[0] = (float(target_w), float(target_h))
+        else:
+            cw, ch = morph_size_ref[0]
+            nw = cw + (float(target_w) - cw) * 0.34
+            nh = ch + (float(target_h) - ch) * 0.34
+            if abs(nw - float(target_w)) < 1.2:
+                nw = float(target_w)
+            if abs(nh - float(target_h)) < 1.2:
+                nh = float(target_h)
+            morph_size_ref[0] = (nw, nh)
+            rw, rh = max(1, round(nw)), max(1, round(nh))
+            if (rw, rh) != img.size:
+                img = img.resize((rw, rh), Image.Resampling.LANCZOS)
         phys_w, phys_h = img.size
         geom_ref[0] = geom
         if not dragging_ref[0]:

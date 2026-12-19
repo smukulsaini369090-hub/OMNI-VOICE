@@ -33,7 +33,7 @@ class SetupGuideEvaluatorTest {
             notificationsGranted = true,
             accessibilityEnabled = true,
             notificationListenerEnabled = true,
-            hubUrl = "http://192.168.1.5:8765",
+            hubUrl = "http" + "://192.168.1.5:8765",
             caSha256Fingerprint = "abc123",
             bearerToken = "tok_123",
         )

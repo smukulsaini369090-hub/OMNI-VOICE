@@ -62,7 +62,7 @@ export default defineConfig({
   outputDir: "./test-results-tour",
   use: {
     baseURL: BASE_URL,
-    trace: "retain-on-failure",
+    trace: "on-first-retry",
     screenshot: "only-on-failure",
     video: "retain-on-failure",
     launchOptions: resolvedChromeExe ? { executablePath: resolvedChromeExe } : {},

@@ -18,27 +18,29 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
     :root {
       color-scheme: dark;
       --font-scale: 1;
-      --bg: #080c14;
-      --bg-well: #0c111b;
-      --surface: #121826;
-      --surface-raised: #192234;
-      --glass-hud: rgba(14, 19, 31, 0.88);
-      --glass-chip: rgba(25, 34, 52, 0.78);
-      --rim-light: rgba(255, 255, 255, 0.13);
+      --bg: #050811;
+      --bg-well: rgba(10, 15, 28, 0.78);
+      --surface: rgba(16, 23, 40, 0.78);
+      --surface-raised: rgba(24, 34, 58, 0.88);
+      --glass-hud: rgba(11, 16, 29, 0.84);
+      --glass-chip: rgba(24, 35, 58, 0.74);
+      --rim-light: rgba(255, 255, 255, 0.17);
       --border: rgba(148, 163, 184, 0.22);
-      --border-strong: rgba(56, 189, 248, 0.44);
+      --border-strong: rgba(56, 189, 248, 0.48);
       --text-primary: #f8fafc;
       --text-secondary: #cbd5e1;
-      --text-muted: #9aa3b2;
+      --text-muted: #9aa6ba;
       --accent: #38bdf8;
+      --accent-secondary: #818cf8;
       --ok: #34d399;
       --warn: #fbbf24;
       --err: #f87171;
       --btn-bg: #f8fafc;
-      --btn-text: #080c14;
+      --btn-text: #060a14;
       --ease-island: cubic-bezier(0.22, 1, 0.36, 1);
-      --font-sans: "Segoe UI Variable Text", "Inter", system-ui, -apple-system, sans-serif;
-      --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
+      --font-sans: "SF Pro Display", "Segoe UI Variable Display",
+        "HarmonyOS Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "SF Mono", "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
     }
     html[data-high-contrast="true"] {
       --bg: #000000;
@@ -61,7 +63,10 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
     html, body {
       min-height: 100%;
       width: 100%;
-      background: var(--bg);
+      background:
+        radial-gradient(ellipse 68% 48% at 15% 0%, rgba(56, 189, 248, 0.14), transparent 62%),
+        radial-gradient(ellipse 58% 44% at 88% 8%, rgba(129, 140, 248, 0.10), transparent 60%),
+        var(--bg);
       color: var(--text-primary);
       font-family: var(--font-sans);
       font-size: calc(14px * var(--font-scale, 1));
@@ -80,12 +85,15 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
     }
     .hud-island {
       width: min(500px, calc(100vw - 24px));
-      border-radius: 28px;
+      border-radius: 30px;
       background: var(--glass-hud);
-      backdrop-filter: blur(18px) saturate(145%);
-      -webkit-backdrop-filter: blur(18px) saturate(145%);
+      backdrop-filter: blur(26px) saturate(165%);
+      -webkit-backdrop-filter: blur(26px) saturate(165%);
       border: 1px solid var(--border);
-      box-shadow: inset 0 1px 0 var(--rim-light), 0 22px 48px -20px rgba(0, 0, 0, 0.85);
+      box-shadow:
+        inset 0 1px 0 var(--rim-light),
+        inset 0 -1px 0 rgba(255, 255, 255, 0.04),
+        0 26px 56px -20px rgba(0, 0, 0, 0.90);
       padding: 10px 14px;
       display: flex;
       flex-direction: column;
