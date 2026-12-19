@@ -91,6 +91,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateSummaryText: TextView
     private lateinit var installUpdateButton: MaterialButton
     private lateinit var checkUpdatesButton: MaterialButton
+    private lateinit var topUpdateBannerCard: MaterialCardView
+    private lateinit var topUpdateBannerTitle: TextView
+    private lateinit var topUpdateBannerActionBtn: MaterialButton
     private lateinit var visionStatusChip: Chip
     private lateinit var visionStatusText: TextView
     private lateinit var cameraPreviewContainer: FrameLayout
@@ -244,6 +247,42 @@ class MainActivity : AppCompatActivity() {
             setSubtitleTextColor(colorOf(R.color.omni_text_muted))
         }
         container.addView(toolbar)
+
+        topUpdateBannerCard = MaterialCardView(this).apply {
+            visibility = View.GONE
+            radius = dp(14).toFloat()
+            strokeWidth = dp(1)
+            strokeColor = colorOf(R.color.omni_accent_sky)
+            setCardBackgroundColor(colorOf(R.color.omni_surface_glass))
+            cardElevation = 0f
+        }
+        val topBannerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(12), dp(10))
+        }
+        topUpdateBannerTitle = TextView(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(colorOf(R.color.omni_text_primary))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topUpdateBannerActionBtn = MaterialButton(this).apply {
+            text = "Update"
+            minHeight = dp(48)
+            setOnClickListener {
+                val rel = latestReleaseAvailable
+                if (rel != null) {
+                    showUpdateAvailableDialog(rel)
+                }
+            }
+        }
+        stylePrimaryButton(topUpdateBannerActionBtn, destructive = false)
+        topBannerRow.addView(topUpdateBannerTitle)
+        topBannerRow.addView(topUpdateBannerActionBtn)
+        topUpdateBannerCard.addView(topBannerRow)
+        container.addView(topUpdateBannerCard, fullWidthParams(top = 8))
 
         // Collapsible 4-Step Quick Setup Guide Card (auto-collapses when all 4 steps are ready)
         setupGuideReopenChip = createStatusPillChip(
@@ -1497,6 +1536,12 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val outcome = AppUpdateManager.checkForUpdate()
             checkUpdatesButton.isEnabled = true
+            val bannerState = UpdateBannerPolicy.evaluate(outcome)
+            topUpdateBannerCard.visibility = if (bannerState.visible) View.VISIBLE else View.GONE
+            if (bannerState.visible) {
+                topUpdateBannerTitle.text = bannerState.title
+                topUpdateBannerActionBtn.text = bannerState.actionLabel
+            }
             when (outcome) {
                 is UpdateCheckOutcome.UpdateAvailable -> {
                     latestReleaseAvailable = outcome.release

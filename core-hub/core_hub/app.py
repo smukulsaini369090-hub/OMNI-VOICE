@@ -53,7 +53,7 @@ from workers.news_briefing import (
     validate_custom_rss_feed_url,
 )
 
-from core_hub.config import HubSettings
+from core_hub.config import AudioAutoSwitchPolicy, HubSettings
 from core_hub.console import FAVICON_SVG, render_operator_console_html
 from core_hub.desktop_health import probe_interactive_desktop
 from core_hub.hub_tools import serialize_reminder_record
@@ -89,6 +89,11 @@ from core_hub.routines import (
 )
 from core_hub.secret_store import EncryptedSecretVault, default_vault_backend
 from core_hub.time_parser import parse_reminder_schedule
+from core_hub.updater import (
+    AppUpdaterService,
+    UpdateCheckRequest,
+    UpdateInstallRequest,
+)
 from core_hub.version import get_app_version
 
 
@@ -199,6 +204,13 @@ class _OnboardingAudioDefaultsRequest(BaseModel):
 
     inputDevice: str | None = Field(default=None, max_length=160)
     outputDevice: str | None = Field(default=None, max_length=160)
+    autoSwitchPolicy: Literal["auto", "ask"] | None = None
+
+
+class _AudioRoutingPolicyRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    autoSwitchPolicy: Literal["auto", "ask"]
 
 
 def _inspect_local_models_status() -> dict[str, Any]:
@@ -607,6 +619,25 @@ def create_app(
     pairing_manager = PairingWindowManager()
     ui_session_token = secrets.token_urlsafe(32)
     shutdown_fn = shutdown_handler or _default_process_shutdown
+    updater_data_dir = (
+        cfg.sqlite_db_path.parent
+        if str(cfg.sqlite_db_path) != ":memory:"
+        else Path("data")
+    )
+
+    def _schedule_updater_shutdown() -> None:
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop().call_later(0.25, shutdown_fn)
+
+    updater_service = AppUpdaterService(
+        current_version=get_app_version(),
+        app_root=Path(__file__).resolve().parents[2],
+        data_dir=updater_data_dir,
+        local_only_mode=cfg.local_only_mode,
+        ui_broadcaster=active_orchestrator._emit_ui_event,
+        shutdown_fn=_schedule_updater_shutdown,
+    )
+    app_state_updater_ref: list[AppUpdaterService] = [updater_service]
     listener_tls_active = [
         (os.environ.get("OMNI_TLS_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
     ]
@@ -1017,6 +1048,16 @@ def create_app(
                 and initial_op_settings.audio_defaults.output_device is not None
             ):
                 selected_devices["output"] = initial_op_settings.audio_defaults.output_device
+            if initial_op_settings.audio_defaults.auto_switch_policy is not None:
+                active_orchestrator.set_audio_auto_switch_policy(
+                    initial_op_settings.audio_defaults.auto_switch_policy
+                )
+            if not cfg.local_only_mode and "PYTEST_CURRENT_TEST" not in os.environ:
+                probe_task = asyncio.create_task(
+                    updater_service.check_for_updates(force=False)
+                )
+                probe_bg_tasks.add(probe_task)
+                probe_task.add_done_callback(probe_bg_tasks.discard)
             if should_probe_startup or cfg.enable_desktop_audio:
                 cached_audio_probe[0] = await asyncio.to_thread(probe_audio_devices)
             if cfg.enable_background_triage:
@@ -1098,6 +1139,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.ui_session_token = ui_session_token
+    app.state.updater_service = app_state_updater_ref[0]
 
     rate_limiter = SlidingWindowRateLimiter(
         lan_max_requests=cfg.lan_rate_limit_requests,
@@ -2240,12 +2282,23 @@ def create_app(
             return denied
         try:
             body = _OnboardingAudioDefaultsRequest.model_validate(await request.json())
+            existing_ops = await active_orchestrator.memory_store.get_operator_settings()
+            next_policy = (
+                body.autoSwitchPolicy
+                if body.autoSwitchPolicy is not None
+                else existing_ops.audio_defaults.auto_switch_policy
+            )
             saved = await active_orchestrator.memory_store.update_audio_defaults(
                 input_device=body.inputDevice,
                 output_device=body.outputDevice,
+                auto_switch_policy=next_policy,
             )
         except Exception as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc)})
+        if saved.auto_switch_policy is not None:
+            active_orchestrator.set_audio_auto_switch_policy(
+                AudioAutoSwitchPolicy(saved.auto_switch_policy)
+            )
         async with audio_handoff_lock:
             await _apply_selected_desktop_devices_locked(
                 saved.input_device,
@@ -2258,8 +2311,100 @@ def create_app(
                 "saved": True,
                 "inputDevice": saved.input_device,
                 "outputDevice": saved.output_device,
+                "autoSwitchPolicy": active_orchestrator.audio_auto_switch_policy.value,
             },
         )
+
+    @app.put("/api/settings/audio-routing")
+    async def api_settings_audio_routing(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/audio-routing", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = _AudioRoutingPolicyRequest.model_validate(await request.json())
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        existing_ops = await active_orchestrator.memory_store.get_operator_settings()
+        saved = await active_orchestrator.memory_store.update_audio_defaults(
+            input_device=existing_ops.audio_defaults.input_device,
+            output_device=existing_ops.audio_defaults.output_device,
+            auto_switch_policy=body.autoSwitchPolicy,
+        )
+        active_orchestrator.set_audio_auto_switch_policy(
+            AudioAutoSwitchPolicy(body.autoSwitchPolicy)
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "saved": True,
+                "autoSwitchPolicy": saved.auto_switch_policy,
+            },
+        )
+
+    @app.post("/api/settings/audio-routing/revert")
+    async def api_settings_audio_routing_revert(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/settings/audio-routing/revert"
+        )
+        if denied is not None:
+            return denied
+        res = await active_orchestrator.revert_last_audio_switch()
+        status_code = 200 if res.get("ok") else 409
+        return JSONResponse(status_code=status_code, content=res)
+
+    @app.get("/api/updater/status")
+    async def api_updater_status(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/updater/status")
+        if denied is not None:
+            return denied
+        return JSONResponse(
+            status_code=200,
+            content=app_state_updater_ref[0].status_snapshot().model_dump(),
+        )
+
+    @app.post("/api/updater/check")
+    async def api_updater_check(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/updater/check")
+        if denied is not None:
+            return denied
+        force = True
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                parsed = UpdateCheckRequest.model_validate_json(raw_body)
+                force = parsed.force
+            except Exception as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        status_snap = await app_state_updater_ref[0].check_for_updates(force=force)
+        return JSONResponse(status_code=200, content=status_snap.model_dump())
+
+    @app.post("/api/updater/install")
+    async def api_updater_install(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/updater/install")
+        if denied is not None:
+            return denied
+        raw_body = await request.body()
+        target_ver: str | None = None
+        if raw_body.strip():
+            try:
+                parsed_inst = UpdateInstallRequest.model_validate_json(raw_body)
+                target_ver = parsed_inst.targetVersion
+            except Exception as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        svc = app_state_updater_ref[0]
+        cur_snap = svc.status_snapshot()
+        if cur_snap.installMode in {"git_dev", "unix_source"}:
+            res_snap = await svc.run_install_pipeline(target_version=target_ver)
+            return JSONResponse(status_code=409, content=res_snap.model_dump())
+        if target_ver and cur_snap.latestVersion and (
+            target_ver.strip().lstrip("vV") != cur_snap.latestVersion
+        ):
+            res_snap = await svc.run_install_pipeline(target_version=target_ver)
+            return JSONResponse(status_code=422, content=res_snap.model_dump())
+        snap_out = svc.schedule_install()
+        return JSONResponse(status_code=202, content=snap_out.model_dump())
 
     @app.get("/pairing/ca.crt")
     async def pairing_ca_cert() -> Response:
@@ -4258,6 +4403,23 @@ def create_app(
                                     }
                                 )
                             )
+                elif ev_type == "set_audio_auto_switch":
+                    raw_pol = str(event.get("policy") or "").strip().lower()
+                    if raw_pol in {"auto", "ask"}:
+                        pol_lit: Literal["auto", "ask"] = "auto" if raw_pol == "auto" else "ask"
+                        existing_ops = (
+                            await active_orchestrator.memory_store.get_operator_settings()
+                        )
+                        await active_orchestrator.memory_store.update_audio_defaults(
+                            input_device=existing_ops.audio_defaults.input_device,
+                            output_device=existing_ops.audio_defaults.output_device,
+                            auto_switch_policy=pol_lit,
+                        )
+                        active_orchestrator.set_audio_auto_switch_policy(
+                            AudioAutoSwitchPolicy(pol_lit)
+                        )
+                elif ev_type == "revert_audio_switch":
+                    await active_orchestrator.revert_last_audio_switch()
                 elif ev_type == "reload_keys":
                     await active_orchestrator.reload_keys(dotenv_path=dotenv_path)
                     _enqueue_event({"type": "state_snapshot"})

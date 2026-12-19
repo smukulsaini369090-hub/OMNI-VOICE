@@ -1265,6 +1265,114 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         flex: 1 1 auto;
       }
     }
+    .update-banner {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(12, 22, 38, 0.88);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+    .update-banner.visible { display: flex; }
+    .update-banner-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .update-banner-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .update-banner-sub {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+    .update-progress-track {
+      display: none;
+      height: 6px;
+      width: 100%;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(148, 163, 184, 0.18);
+    }
+    .update-progress-track.visible { display: block; }
+    .update-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 180ms ease;
+    }
+    .update-notes-box {
+      display: none;
+      white-space: pre-wrap;
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: rgba(6, 10, 18, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 10px;
+      padding: 10px 12px;
+      max-height: 160px;
+      overflow-y: auto;
+    }
+    .update-notes-box.visible { display: block; }
+    .audio-switch-toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      z-index: 62;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      width: min(360px, calc(100vw - 24px));
+      padding: 12px 14px;
+      border-radius: 14px;
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      background: rgba(10, 18, 30, 0.92);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    }
+    .audio-switch-toast.visible { display: flex; }
+    .audio-switch-toast-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .audio-switch-toast-body {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+    .audio-switch-toast-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    @media (max-width: 640px) {
+      .update-banner .btn,
+      .audio-switch-toast .btn {
+        min-height: 44px;
+        flex: 1 1 auto;
+      }
+      .audio-switch-toast {
+        left: 12px;
+        right: 12px;
+        bottom: 14px;
+        width: auto;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .update-progress-fill { transition: none; }
+    }
   </style>
 </head>
 <body>
@@ -1357,6 +1465,24 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
       </header>
 
+      <section class="update-banner" id="update-banner" role="region" aria-live="polite" aria-label="Application update">
+        <div class="update-banner-head">
+          <div>
+            <div class="update-banner-title" id="update-banner-title">Update Ready</div>
+            <div class="update-banner-sub" id="update-banner-sub">A newer verified OMNI-VOICE release is available.</div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" id="update-install-btn" type="button">Update &amp; Restart</button>
+            <button class="btn btn-sm" id="update-notes-btn" type="button">Release Notes</button>
+            <button class="btn btn-sm" id="update-later-btn" type="button">Later</button>
+          </div>
+        </div>
+        <div class="update-progress-track" id="update-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="update-progress-fill" id="update-progress-fill"></div>
+        </div>
+        <pre class="update-notes-box" id="update-notes-box"></pre>
+      </section>
+
       <section class="panel" id="voice-controls-panel">
         <div class="panel-head">
           <span class="panel-title">
@@ -1399,6 +1525,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
               <select class="select" id="audio-profile-select">
                 <option value="laptop_echo_safe">Laptop Speakers (Echo Reduction)</option>
                 <option value="headphones_full_duplex">Headphones (Two-Way Audio)</option>
+              </select>
+            </span>
+            <span class="field-pair">
+              <label class="field-label" for="audio-auto-switch-select">Hot-Plug Audio</label>
+              <select class="select" id="audio-auto-switch-select">
+                <option value="auto">Auto-Switch on Plug-In</option>
+                <option value="ask">Ask First</option>
               </select>
             </span>
           </div>
@@ -1932,7 +2065,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       <div class="tab-panel" id="ob-step-4" role="tabpanel" aria-labelledby="ob-step-btn-4">
         <div class="log-box" id="ob-ready-summary">Checking readiness...</div>
+        <div class="log-box" id="ob-updater-status">Checking app version...</div>
         <div class="form-row">
+          <button class="btn" id="ob-check-updates-btn" type="button">Check for Updates</button>
           <button class="btn btn-primary" id="ob-finish-btn" type="button">Finish Setup</button>
         </div>
       </div>
@@ -1966,6 +2101,15 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       </div>
     </div>
   </div>
+
+  <aside class="audio-switch-toast" id="audio-switch-toast" role="status" aria-live="polite" aria-label="Audio device switched">
+    <div class="audio-switch-toast-title" id="audio-switch-toast-title">Audio Device Updated</div>
+    <div class="audio-switch-toast-body" id="audio-switch-toast-body">Switched audio device.</div>
+    <div class="audio-switch-toast-actions">
+      <button class="btn btn-primary btn-sm" id="audio-switch-revert-btn" type="button">Revert</button>
+      <button class="btn btn-sm" id="audio-switch-dismiss-btn" type="button" aria-label="Dismiss audio switch notice">Dismiss</button>
+    </div>
+  </aside>
 
   <aside class="wake-hint" id="wake-standby-hint" role="status" aria-live="polite" aria-label="Wake standby activation hint">
     <div class="wake-hint-head">
@@ -2769,6 +2913,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (data.audioProfile) {
           document.getElementById("audio-profile-select").value = data.audioProfile;
         }
+        if (data.audioAutoSwitchPolicy) {
+          const autoSwSel = document.getElementById("audio-auto-switch-select");
+          if (autoSwSel) autoSwSel.value = data.audioAutoSwitchPolicy;
+        }
+        if (data.lastAudioSwitch && data.lastAudioSwitch.canRevert) {
+          showAudioSwitchToast(data.lastAudioSwitch);
+        }
 
         populateDeviceSelect("input-device-select", data.inputDevices || audio.inputDevices || [], data.activeInputDevice);
         populateDeviceSelect("output-device-select", data.outputDevices || audio.outputDevices || [], data.activeOutputDevice);
@@ -2921,6 +3072,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           wsConnected = true;
           setActionLog("Connected to Core Hub. Ready for voice and text commands.");
           updateWakeStandbyHint();
+          loadUpdaterStatus();
         };
         ws.onerror = () => {
           if (uiSocket !== ws) return;
@@ -3070,6 +3222,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             updateHeadphoneBanner(msg);
           } else if (msg.type === "headphone_switch_resolved") {
             updateHeadphoneBanner(null);
+          } else if (msg.type === "audio_device_switched") {
+            if (msg.reverted) {
+              hideAudioSwitchToast();
+            } else {
+              showAudioSwitchToast(msg);
+            }
+          } else if (msg.type === "updater_status") {
+            renderUpdaterStatus(msg);
           } else if (msg.type === "memories_list") {
             renderMemories(msg.memories || []);
           } else if (msg.type === "memories_updated") {
@@ -3200,6 +3360,147 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("audio-profile-select").addEventListener("change", (e) => {
         sendUiCmd({ type: "set_audio_profile", profile: e.target.value }, "change the speaker setup");
       });
+      let updaterDismissedVersion = "";
+      function showAudioSwitchToast(info) {
+        const toast = document.getElementById("audio-switch-toast");
+        const titleEl = document.getElementById("audio-switch-toast-title");
+        const bodyEl = document.getElementById("audio-switch-toast-body");
+        const revBtn = document.getElementById("audio-switch-revert-btn");
+        if (!toast || !titleEl || !bodyEl) return;
+        titleEl.textContent = info.btMicProtected ? "Bluetooth A2DP Active (Mic Protected)" : "Audio Device Switched";
+        bodyEl.textContent = String(info.summary || ("Switched to " + String(info.deviceName || "audio device")));
+        if (revBtn) revBtn.hidden = !info.canRevert;
+        toast.classList.add("visible");
+      }
+      function hideAudioSwitchToast() {
+        const toast = document.getElementById("audio-switch-toast");
+        if (toast) toast.classList.remove("visible");
+      }
+      function renderUpdaterStatus(st) {
+        if (!st || typeof st !== "object") return;
+        const banner = document.getElementById("update-banner");
+        const titleEl = document.getElementById("update-banner-title");
+        const subEl = document.getElementById("update-banner-sub");
+        const instBtn = document.getElementById("update-install-btn");
+        const track = document.getElementById("update-progress-track");
+        const fill = document.getElementById("update-progress-fill");
+        const notesBox = document.getElementById("update-notes-box");
+        const obBox = document.getElementById("ob-updater-status");
+        const curVer = String(st.currentVersion || "");
+        const latestVer = String(st.latestVersion || curVer);
+        const state = String(st.state || "idle");
+        if (obBox) {
+          obBox.textContent = "Installed: v" + curVer + " · Mode: " + String(st.installMode || "unknown") +
+            (latestVer ? (" · Latest: v" + latestVer) : "") +
+            (st.stage ? (" · " + String(st.stage)) : "") +
+            (st.error ? (" · " + String(st.error)) : "");
+        }
+        if (!banner || !titleEl || !subEl || !instBtn || !track || !fill || !notesBox) return;
+        const busy = state === "downloading" || state === "verifying" || state === "ready_to_restart" || state === "applying";
+        const show = (st.updateAvailable && updaterDismissedVersion !== latestVer) || busy;
+        banner.classList.toggle("visible", Boolean(show));
+        if (show) {
+          if (busy) {
+            titleEl.textContent = "Updating to OMNI-VOICE v" + latestVer;
+            subEl.textContent = String(st.stage || "Downloading and verifying SHA-256...");
+            instBtn.disabled = true;
+            instBtn.textContent = "Updating...";
+            const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
+            track.classList.add("visible");
+            track.setAttribute("aria-valuenow", String(pct));
+            fill.style.width = pct + "%";
+          } else {
+            titleEl.textContent = "Update Ready: OMNI-VOICE v" + latestVer;
+            subEl.textContent = st.installMode === "git_dev"
+              ? String(st.guidance || "Git checkout detected. Run git pull to update safely.")
+              : "SHA-256 verified update available. User settings and data stay intact.";
+            instBtn.disabled = st.installMode === "git_dev" || st.installMode === "unix_source";
+            instBtn.textContent = "Update & Restart";
+            track.classList.remove("visible");
+            fill.style.width = "0%";
+          }
+          notesBox.textContent = String(st.releaseNotes || "");
+        }
+      }
+      async function loadUpdaterStatus() {
+        try {
+          const data = await settingsFetch("/api/updater/status");
+          renderUpdaterStatus(data);
+        } catch (_) {}
+      }
+      const autoSwitchSel = document.getElementById("audio-auto-switch-select");
+      if (autoSwitchSel) {
+        autoSwitchSel.addEventListener("change", async (e) => {
+          const val = String(e.target.value || "auto");
+          try {
+            await settingsFetch("/api/settings/audio-routing", {
+              method: "PUT",
+              body: JSON.stringify({ autoSwitchPolicy: val })
+            });
+          } catch (_) {
+            sendUiCmd({ type: "set_audio_auto_switch", policy: val }, "save hot-plug audio preference");
+          }
+        });
+      }
+      const revAudioBtn = document.getElementById("audio-switch-revert-btn");
+      if (revAudioBtn) {
+        revAudioBtn.addEventListener("click", async () => {
+          try {
+            await settingsFetch("/api/settings/audio-routing/revert", { method: "POST" });
+            hideAudioSwitchToast();
+          } catch (_) {
+            sendUiCmd({ type: "revert_audio_switch" }, "revert audio device switch");
+          }
+        });
+      }
+      const disAudioBtn = document.getElementById("audio-switch-dismiss-btn");
+      if (disAudioBtn) {
+        disAudioBtn.addEventListener("click", hideAudioSwitchToast);
+      }
+      const updInstallBtn = document.getElementById("update-install-btn");
+      if (updInstallBtn) {
+        updInstallBtn.addEventListener("click", async () => {
+          try {
+            const data = await settingsFetch("/api/updater/install", { method: "POST" });
+            renderUpdaterStatus(data);
+          } catch (err) {
+            setActionLog("Could not start update: " + (err.message || String(err)));
+          }
+        });
+      }
+      const updNotesBtn = document.getElementById("update-notes-btn");
+      if (updNotesBtn) {
+        updNotesBtn.addEventListener("click", () => {
+          const notesBox = document.getElementById("update-notes-box");
+          if (notesBox) notesBox.classList.toggle("visible");
+        });
+      }
+      const updLaterBtn = document.getElementById("update-later-btn");
+      if (updLaterBtn) {
+        updLaterBtn.addEventListener("click", () => {
+          const banner = document.getElementById("update-banner");
+          const titleEl = document.getElementById("update-banner-title");
+          if (titleEl && titleEl.textContent) {
+            const m = titleEl.textContent.match(/v(\\d+\\.\\d+\\.\\d+)/);
+            if (m) updaterDismissedVersion = m[1];
+          }
+          if (banner) banner.classList.remove("visible");
+        });
+      }
+      const obCheckUpdBtn = document.getElementById("ob-check-updates-btn");
+      if (obCheckUpdBtn) {
+        obCheckUpdBtn.addEventListener("click", async () => {
+          try {
+            const data = await settingsFetch("/api/updater/check", {
+              method: "POST",
+              body: JSON.stringify({ force: true })
+            });
+            renderUpdaterStatus(data);
+          } catch (err) {
+            setOnboardingFeedback("Could not check updates: " + (err.message || String(err)), "err");
+          }
+        });
+      }
       document.getElementById("apply-devices-btn").addEventListener("click", () => {
         sendUiCmd(
           {
@@ -4310,6 +4611,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         obOpenBtn.addEventListener("click", () => {
           openOnboardingDrawer();
           loadOnboardingStatus(false);
+          loadUpdaterStatus();
         });
       }
       const obCloseBtn = document.getElementById("onboarding-close-btn");

@@ -610,6 +610,29 @@ class TrayHubClient:
             _LOGGER.debug("tray.pairing_enable_failed", error=str(exc))
             return False
 
+    def get_updater_status(self) -> dict[str, Any] | None:
+        """Fetch GET /api/updater/status from loopback Hub when running."""
+        headers = {"Authorization": f"Bearer {self._bearer_token}"}
+        try:
+            resp = self._client.get(f"{self._hub_url}/api/updater/status", headers=headers)
+            if resp.status_code == 200:
+                payload = resp.json()
+                return payload if isinstance(payload, dict) else None
+            return None
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("tray.updater_status_failed", error=str(exc))
+            return None
+
+    def trigger_updater_install(self) -> bool:
+        """Start verified in-app update via POST /api/updater/install."""
+        headers = {"Authorization": f"Bearer {self._bearer_token}"}
+        try:
+            resp = self._client.post(f"{self._hub_url}/api/updater/install", headers=headers)
+            return resp.status_code in {200, 202}
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("tray.updater_install_failed", error=str(exc))
+            return False
+
     def close(self) -> None:
         """Close underlying HTTP connection pool."""
         with contextlib.suppress(Exception):
@@ -634,6 +657,7 @@ class OmniTrayApplication:
         hud_launcher: Callable[[], subprocess.Popen[bytes]] | None = None,
         installed_version: str | None = None,
         update_checker: Callable[[str], HubUpdateCheckResult] | None = None,
+        update_installer: Callable[[], bool] | None = None,
     ) -> None:
         self._hub_url = hub_url.rstrip("/")
         self._client = client
@@ -653,6 +677,7 @@ class OmniTrayApplication:
         self._update_checker: Callable[[str], HubUpdateCheckResult] = (
             update_checker or (lambda ver: check_for_hub_updates(ver))
         )
+        self._update_installer: Callable[[], bool] | None = update_installer
         self._update_result: HubUpdateCheckResult | None = None
         self._update_checking: bool = False
         self._update_lock = threading.Lock()
@@ -778,6 +803,16 @@ class OmniTrayApplication:
             existing = self._update_result
             already_checking = self._update_checking
         if existing is not None and existing.status == "update_available":
+            if self._update_installer is not None and self._update_installer():
+                if self._icon is not None:
+                    notify_fn = getattr(self._icon, "notify", None)
+                    if callable(notify_fn):
+                        with contextlib.suppress(Exception):
+                            notify_fn(
+                                f"Installing {existing.tag_name} with SHA-256 verification...",
+                                "OMNI-VOICE Updating",
+                            )
+                return
             target_url = (
                 existing.release_url
                 if is_allowed_github_update_url(existing.release_url)
@@ -1429,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
         child_process=child,
         watchdog_enabled=watchdog_on,
         hub_launcher=_spawn_managed_hub if args.launch_hub else None,
+        update_installer=client.trigger_updater_install,
         ca_cert_path=ca_path,
         hud_enabled=hud_enabled,
         hud_launcher=_spawn_floating_hud if can_run_hud else None,
