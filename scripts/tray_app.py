@@ -673,6 +673,10 @@ class OmniTrayApplication:
         """Open the Operator Console in the default desktop web browser."""
         webbrowser.open(f"{self._hub_url}/")
 
+    def open_setup_guide(self) -> None:
+        """Open the Operator Console with the live Guided Tour deep-linked."""
+        webbrowser.open(f"{self._hub_url}/?tour=1")
+
     def open_web_hud(self) -> None:
         """Open the browser Dynamic-Island HUD view cleanly."""
         webbrowser.open(f"{self._hub_url}/hud")
@@ -876,6 +880,7 @@ class OmniTrayApplication:
         """Construct dynamic right-click pystray Menu."""
         return pystray.Menu(
             pystray.MenuItem("Open Operator Console", lambda _icon, _item: self.open_console()),
+            pystray.MenuItem("Open Setup Guide", lambda _icon, _item: self.open_setup_guide()),
             pystray.MenuItem("Open Web Floating HUD", lambda _icon, _item: self.open_web_hud()),
             pystray.MenuItem(
                 lambda _item: (

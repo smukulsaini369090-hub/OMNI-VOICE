@@ -67,6 +67,12 @@ from core_hub.memory_store import (
     SettingsResetSection,
 )
 from core_hub.model_router import default_fetch_ollama_tags
+from core_hub.onboarding_tour import (
+    TourStateUpdateRequest,
+    apply_tour_state_update,
+    load_tour_state_from_raw,
+    serialize_tour_payload,
+)
 from core_hub.orchestrator import OmniOrchestrator
 from core_hub.pairing import (
     PairingWindowManager,
@@ -2072,6 +2078,34 @@ def create_app(
             return denied
         payload = await _serialize_onboarding_status()
         return JSONResponse(status_code=200, content=payload)
+
+    @app.get("/api/onboarding/tour")
+    async def api_onboarding_tour_get(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(request, "/api/onboarding/tour")
+        if denied is not None:
+            return denied
+        raw_state = await active_orchestrator.memory_store.get_onboarding_tour_state()
+        record = load_tour_state_from_raw(raw_state)
+        return JSONResponse(status_code=200, content=serialize_tour_payload(record))
+
+    @app.put("/api/onboarding/tour")
+    async def api_onboarding_tour_put(request: Request) -> JSONResponse:
+        denied = await _require_same_origin_loopback(
+            request, "/api/onboarding/tour", require_json=True
+        )
+        if denied is not None:
+            return denied
+        try:
+            body = TourStateUpdateRequest.model_validate(await request.json())
+        except Exception as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+        raw_current = await active_orchestrator.memory_store.get_onboarding_tour_state()
+        current = load_tour_state_from_raw(raw_current)
+        updated = apply_tour_state_update(current, body)
+        await active_orchestrator.memory_store.save_onboarding_tour_state(
+            updated.model_dump(by_alias=True)
+        )
+        return JSONResponse(status_code=200, content=serialize_tour_payload(updated))
 
     @app.post("/api/onboarding/keys/validate-and-save")
     async def api_onboarding_save_key(request: Request) -> JSONResponse:

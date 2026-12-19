@@ -980,6 +980,206 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         height: auto;
       }
     }
+
+    /* Live Interactive Guided Tour (4-quadrant spotlight + Spatial Glass popover) */
+    .tour-root {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      pointer-events: none;
+      display: none;
+    }
+    .tour-root.open {
+      display: block;
+    }
+    .tour-scrim {
+      position: fixed;
+      background: rgba(2, 6, 23, 0.72);
+      pointer-events: auto;
+      transition: opacity 0.2s ease;
+    }
+    .tour-ring {
+      position: fixed;
+      border-radius: 14px;
+      border: 2px solid rgba(56, 189, 248, 0.92);
+      box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.22), 0 0 28px rgba(56, 189, 248, 0.28);
+      pointer-events: none;
+      transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
+    }
+    .tour-popover {
+      position: fixed;
+      width: min(380px, calc(100vw - 24px));
+      max-width: 380px;
+      max-height: calc(100vh - 24px);
+      overflow-y: auto;
+      pointer-events: auto;
+      background: rgba(10, 18, 34, 0.94);
+      backdrop-filter: blur(22px) saturate(140%);
+      -webkit-backdrop-filter: blur(22px) saturate(140%);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-top-color: rgba(226, 232, 240, 0.36);
+      border-radius: 18px;
+      padding: 16px;
+      color: var(--text-primary);
+      box-shadow: 0 22px 60px rgba(2, 6, 23, 0.72);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .tour-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .tour-step-badge {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: #7dd3fc;
+      text-transform: uppercase;
+    }
+    .tour-lang-group {
+      display: inline-flex;
+      border-radius: 999px;
+      padding: 2px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      gap: 2px;
+    }
+    .tour-lang-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      min-height: 28px;
+    }
+    .tour-lang-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      color: #e0f2fe;
+    }
+    .tour-lang-btn:focus-visible,
+    .tour-dot:focus-visible {
+      outline: 2px solid #38bdf8;
+      outline-offset: 2px;
+    }
+    .tour-progress-track {
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.2);
+      overflow: hidden;
+    }
+    .tour-progress-fill {
+      height: 100%;
+      width: 10%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #818cf8);
+      transition: width 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .tour-dots {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tour-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      border: 0;
+      padding: 0;
+      background: rgba(148, 163, 184, 0.35);
+      cursor: pointer;
+    }
+    .tour-dot.done {
+      background: rgba(52, 211, 153, 0.72);
+    }
+    .tour-dot.active {
+      width: 20px;
+      background: #38bdf8;
+    }
+    .tour-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      line-height: 1.3;
+      color: var(--text-primary);
+    }
+    .tour-copy {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-primary);
+    }
+    .tour-meta {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text-muted);
+    }
+    .tour-tip {
+      font-size: 12px;
+      line-height: 1.4;
+      color: #bae6fd;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.24);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+    .tour-link {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
+    }
+    .tour-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+    .tour-actions-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    @media (max-width: 640px) {
+      .tour-popover {
+        left: 12px !important;
+        right: 12px !important;
+        bottom: 12px !important;
+        top: auto !important;
+        width: auto;
+        max-width: none;
+        max-height: 68vh;
+        border-radius: 20px;
+      }
+      .tour-popover .btn,
+      .tour-popover .tour-lang-btn {
+        min-height: 44px;
+      }
+      .tour-dot {
+        width: 12px;
+        height: 12px;
+      }
+      .tour-dot.active {
+        width: 24px;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .tour-scrim,
+      .tour-ring,
+      .tour-progress-fill {
+        transition: none !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -1063,6 +1263,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="actions">
           <span class="ws-pill"><span class="dot" id="ws-dot"></span><span id="ws-label">Connecting</span></span>
+          <button class="btn" id="console-tour-launch-btn" type="button" aria-label="Open Guided Tour">? Guide</button>
           <button class="btn" id="onboarding-open-btn" type="button">Setup &amp; Diagnostics</button>
           <button class="btn" id="pair-android-btn" type="button">Pair Android</button>
           <a class="btn" id="open-hud-btn" href="/hud" target="_blank" rel="noopener">Floating HUD</a>
@@ -1677,6 +1878,39 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="form-row">
         <button class="btn" id="copy-pairing-btn" type="button">Copy Setup Code</button>
         <a class="btn" id="download-ca-link" href="/pairing/ca.crt" aria-disabled="true" tabindex="-1" target="_blank" rel="noopener">Download Certificate</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="tour-root" id="tour-root" aria-hidden="true">
+    <div class="tour-scrim" id="tour-scrim-top"></div>
+    <div class="tour-scrim" id="tour-scrim-right"></div>
+    <div class="tour-scrim" id="tour-scrim-bottom"></div>
+    <div class="tour-scrim" id="tour-scrim-left"></div>
+    <div class="tour-ring" id="tour-ring"></div>
+    <div class="tour-popover" id="tour-popover" role="dialog" aria-modal="true" aria-labelledby="tour-title" aria-describedby="tour-what">
+      <div class="tour-head">
+        <span class="tour-step-badge" id="tour-step-badge">Step 1 of 10</span>
+        <div class="tour-lang-group" role="group" aria-label="Guide language">
+          <button class="tour-lang-btn active" id="tour-lang-en" type="button" aria-pressed="true">EN</button>
+          <button class="tour-lang-btn" id="tour-lang-hi" type="button" aria-pressed="false">Hinglish</button>
+        </div>
+      </div>
+      <div class="tour-progress-track" aria-hidden="true">
+        <div class="tour-progress-fill" id="tour-progress-fill"></div>
+      </div>
+      <div class="tour-dots" id="tour-dots" role="group" aria-label="Tour step navigation"></div>
+      <h2 class="tour-title" id="tour-title">Welcome to OMNI-VOICE</h2>
+      <p class="tour-copy" id="tour-what"></p>
+      <p class="tour-meta" id="tour-why"></p>
+      <div class="tour-tip" id="tour-tip"></div>
+      <a class="btn btn-sm tour-link" id="tour-ext-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" hidden>Get Free Gemini API Key</a>
+      <div class="tour-actions">
+        <button class="btn btn-sm" id="tour-skip-btn" type="button">Skip</button>
+        <div class="tour-actions-right">
+          <button class="btn btn-sm" id="tour-back-btn" type="button">Back</button>
+          <button class="btn btn-primary btn-sm" id="tour-next-btn" type="button">Next</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3012,6 +3246,25 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (e.target === pairingModal) closePairingModal();
       });
       document.addEventListener("keydown", (e) => {
+        if (tourOpen) {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            closeGuidedTour(true);
+            return;
+          }
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            stepGuidedTour(1);
+            return;
+          }
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            stepGuidedTour(-1);
+            return;
+          }
+          trapModalTab(e, tourPopover);
+          return;
+        }
         if (pairingModal.classList.contains("open")) {
           if (e.key === "Escape") {
             e.preventDefault();
@@ -3028,6 +3281,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             return;
           }
           trapModalTab(e, onboardingDrawer);
+          return;
+        }
+        const activeTag = document.activeElement ? (document.activeElement.tagName || "").toUpperCase() : "";
+        const editing = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT" ||
+          Boolean(document.activeElement && document.activeElement.isContentEditable);
+        if (!editing && e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          openGuidedTour(0);
         }
       });
       document.getElementById("pairing-toggle-btn").addEventListener("click", async () => {
@@ -5067,12 +5328,441 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
       });
 
+      const tourRoot = document.getElementById("tour-root");
+      const tourScrimTop = document.getElementById("tour-scrim-top");
+      const tourScrimRight = document.getElementById("tour-scrim-right");
+      const tourScrimBottom = document.getElementById("tour-scrim-bottom");
+      const tourScrimLeft = document.getElementById("tour-scrim-left");
+      const tourRing = document.getElementById("tour-ring");
+      const tourPopover = document.getElementById("tour-popover");
+      const tourLaunchBtn = document.getElementById("console-tour-launch-btn");
+      let tourOpen = false;
+      let tourSteps = [];
+      let tourState = {
+        completed: false,
+        dismissed: false,
+        currentStepIndex: 0,
+        language: "en",
+        completedStepIds: []
+      };
+      let tourCurrentTarget = null;
+      let tourPrevFocus = null;
+      let tourResizeObserver = null;
+      let tourRafId = 0;
+
+      function isReducedMotionPreferred() {
+        return Boolean(
+          window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        );
+      }
+
+      async function persistTourState(patch) {
+        try {
+          const resp = await settingsFetch("/api/onboarding/tour", {
+            method: "PUT",
+            body: JSON.stringify(patch)
+          });
+          if (resp && resp.state) {
+            tourState = Object.assign({}, tourState, resp.state);
+          }
+        } catch (err) {
+          setActionLog("Could not save guide progress: " + (err.message || String(err)));
+        }
+      }
+
+      function scheduleTourPosition() {
+        if (!tourOpen) return;
+        if (tourRafId && window.cancelAnimationFrame) {
+          window.cancelAnimationFrame(tourRafId);
+        }
+        const run = () => {
+          tourRafId = 0;
+          positionTourOverlay();
+        };
+        if (window.requestAnimationFrame) {
+          tourRafId = window.requestAnimationFrame(run);
+        } else {
+          run();
+        }
+      }
+
+      function positionTourOverlay() {
+        if (!tourOpen || !tourRoot || !tourPopover) return;
+        const vw = Math.max(320, window.innerWidth || document.documentElement.clientWidth || 1280);
+        const vh = Math.max(320, window.innerHeight || document.documentElement.clientHeight || 720);
+        const pad = 8;
+
+        let rect = null;
+        if (tourCurrentTarget && typeof tourCurrentTarget.getBoundingClientRect === "function") {
+          const raw = tourCurrentTarget.getBoundingClientRect();
+          if (raw.width > 0 && raw.height > 0) {
+            rect = raw;
+          }
+        }
+
+        if (!rect) {
+          if (tourScrimTop) {
+            tourScrimTop.style.left = "0px";
+            tourScrimTop.style.top = "0px";
+            tourScrimTop.style.width = vw + "px";
+            tourScrimTop.style.height = vh + "px";
+          }
+          if (tourScrimRight) tourScrimRight.style.width = "0px";
+          if (tourScrimBottom) tourScrimBottom.style.height = "0px";
+          if (tourScrimLeft) tourScrimLeft.style.width = "0px";
+          if (tourRing) tourRing.style.opacity = "0";
+          if (vw > 640) {
+            const pRect = tourPopover.getBoundingClientRect();
+            const pw = pRect.width || 360;
+            const ph = pRect.height || 260;
+            tourPopover.style.left = Math.max(12, Math.round((vw - pw) / 2)) + "px";
+            tourPopover.style.top = Math.max(12, Math.round((vh - ph) / 2)) + "px";
+            tourPopover.style.bottom = "auto";
+            tourPopover.style.right = "auto";
+          }
+          return;
+        }
+
+        const leftX = Math.max(0, Math.round(rect.left - pad));
+        const topY = Math.max(0, Math.round(rect.top - pad));
+        const rightX = Math.min(vw, Math.round(rect.right + pad));
+        const botY = Math.min(vh, Math.round(rect.bottom + pad));
+        const boxW = Math.max(0, rightX - leftX);
+        const boxH = Math.max(0, botY - topY);
+
+        if (tourScrimTop) {
+          tourScrimTop.style.left = "0px";
+          tourScrimTop.style.top = "0px";
+          tourScrimTop.style.width = vw + "px";
+          tourScrimTop.style.height = topY + "px";
+        }
+        if (tourScrimBottom) {
+          tourScrimBottom.style.left = "0px";
+          tourScrimBottom.style.top = botY + "px";
+          tourScrimBottom.style.width = vw + "px";
+          tourScrimBottom.style.height = Math.max(0, vh - botY) + "px";
+        }
+        if (tourScrimLeft) {
+          tourScrimLeft.style.left = "0px";
+          tourScrimLeft.style.top = topY + "px";
+          tourScrimLeft.style.width = leftX + "px";
+          tourScrimLeft.style.height = boxH + "px";
+        }
+        if (tourScrimRight) {
+          tourScrimRight.style.left = rightX + "px";
+          tourScrimRight.style.top = topY + "px";
+          tourScrimRight.style.width = Math.max(0, vw - rightX) + "px";
+          tourScrimRight.style.height = boxH + "px";
+        }
+        if (tourRing) {
+          tourRing.style.opacity = "1";
+          tourRing.style.left = leftX + "px";
+          tourRing.style.top = topY + "px";
+          tourRing.style.width = boxW + "px";
+          tourRing.style.height = boxH + "px";
+        }
+
+        if (vw > 640) {
+          tourPopover.style.bottom = "auto";
+          tourPopover.style.right = "auto";
+          const pRect = tourPopover.getBoundingClientRect();
+          const pw = Math.min(380, pRect.width || 380);
+          const ph = pRect.height || 260;
+          const margin = 12;
+          let px = Math.min(Math.max(margin, leftX), Math.max(margin, vw - pw - margin));
+          let py = botY + margin;
+          if (py + ph > vh - margin) {
+            if (topY - ph - margin >= margin) {
+              py = topY - ph - margin;
+            } else if (rightX + pw + margin <= vw - margin) {
+              px = rightX + margin;
+              py = Math.min(Math.max(margin, topY), Math.max(margin, vh - ph - margin));
+            } else if (leftX - pw - margin >= margin) {
+              px = leftX - pw - margin;
+              py = Math.min(Math.max(margin, topY), Math.max(margin, vh - ph - margin));
+            } else {
+              py = Math.max(margin, vh - ph - margin);
+            }
+          }
+          tourPopover.style.left = Math.round(px) + "px";
+          tourPopover.style.top = Math.round(Math.min(Math.max(margin, py), Math.max(margin, vh - ph - margin))) + "px";
+        } else {
+          tourPopover.style.left = "12px";
+          tourPopover.style.right = "12px";
+          tourPopover.style.bottom = "12px";
+          tourPopover.style.top = "auto";
+        }
+      }
+
+      function observeTourTarget(el) {
+        if (tourResizeObserver) {
+          tourResizeObserver.disconnect();
+          tourResizeObserver = null;
+        }
+        tourCurrentTarget = el;
+        if (el && window.ResizeObserver) {
+          tourResizeObserver = new window.ResizeObserver(() => scheduleTourPosition());
+          tourResizeObserver.observe(el);
+        }
+      }
+
+      function renderTourDots() {
+        const dotsHost = document.getElementById("tour-dots");
+        if (!dotsHost) return;
+        dotsHost.replaceChildren();
+        const doneSet = new Set(Array.isArray(tourState.completedStepIds) ? tourState.completedStepIds : []);
+        tourSteps.forEach((step, idx) => {
+          const dot = document.createElement("button");
+          dot.type = "button";
+          dot.className = "tour-dot";
+          if (idx === tourState.currentStepIndex) dot.classList.add("active");
+          else if (doneSet.has(step.stepId)) dot.classList.add("done");
+          dot.setAttribute("aria-label", "Go to step " + (idx + 1) + ": " + String((step.en && step.en.title) || step.stepId));
+          dot.setAttribute("aria-current", idx === tourState.currentStepIndex ? "step" : "false");
+          dot.addEventListener("click", () => {
+            showTourStep(idx, true);
+          });
+          dotsHost.appendChild(dot);
+        });
+      }
+
+      function renderTourStepCopy() {
+        const step = tourSteps[tourState.currentStepIndex];
+        if (!step) return;
+        const lang = tourState.language === "hi" ? "hi" : "en";
+        const copy = step[lang] || step.en;
+        const badge = document.getElementById("tour-step-badge");
+        const titleEl = document.getElementById("tour-title");
+        const whatEl = document.getElementById("tour-what");
+        const whyEl = document.getElementById("tour-why");
+        const tipEl = document.getElementById("tour-tip");
+        const extLink = document.getElementById("tour-ext-link");
+        const fill = document.getElementById("tour-progress-fill");
+        const backBtn = document.getElementById("tour-back-btn");
+        const nextBtn = document.getElementById("tour-next-btn");
+        const skipBtn = document.getElementById("tour-skip-btn");
+        const enBtn = document.getElementById("tour-lang-en");
+        const hiBtn = document.getElementById("tour-lang-hi");
+
+        if (badge) {
+          badge.textContent = lang === "hi"
+            ? ("Step " + (tourState.currentStepIndex + 1) + " / " + tourSteps.length)
+            : ("Step " + (tourState.currentStepIndex + 1) + " of " + tourSteps.length);
+        }
+        if (titleEl) titleEl.textContent = String(copy.title || "");
+        if (whatEl) whatEl.textContent = String(copy.whatToClick || "");
+        if (whyEl) whyEl.textContent = String(copy.whyItMatters || "");
+        if (tipEl) tipEl.textContent = (lang === "hi" ? "Tip: " : "Tip: ") + String(copy.proTip || "");
+        if (extLink) {
+          if (copy.externalLinkUrl && copy.externalLinkLabel) {
+            extLink.href = String(copy.externalLinkUrl);
+            extLink.textContent = String(copy.externalLinkLabel);
+            extLink.hidden = false;
+          } else {
+            extLink.hidden = true;
+          }
+        }
+        if (fill) {
+          const pct = Math.round(((tourState.currentStepIndex + 1) / Math.max(1, tourSteps.length)) * 100);
+          fill.style.width = pct + "%";
+        }
+        if (backBtn) {
+          backBtn.disabled = tourState.currentStepIndex <= 0;
+          backBtn.textContent = lang === "hi" ? "Piche" : "Back";
+        }
+        if (skipBtn) skipBtn.textContent = lang === "hi" ? "Skip" : "Skip";
+        if (nextBtn) {
+          const isLast = tourState.currentStepIndex >= tourSteps.length - 1;
+          nextBtn.textContent = isLast
+            ? (lang === "hi" ? "Finish Guide" : "Finish Guide")
+            : (lang === "hi" ? "Next" : "Next");
+        }
+        if (enBtn) {
+          enBtn.classList.toggle("active", lang === "en");
+          enBtn.setAttribute("aria-pressed", lang === "en" ? "true" : "false");
+        }
+        if (hiBtn) {
+          hiBtn.classList.toggle("active", lang === "hi");
+          hiBtn.setAttribute("aria-pressed", lang === "hi" ? "true" : "false");
+        }
+        renderTourDots();
+      }
+
+      function showTourStep(idx, persist) {
+        if (!tourSteps.length) return;
+        const clamped = Math.max(0, Math.min(tourSteps.length - 1, Number(idx) || 0));
+        tourState.currentStepIndex = clamped;
+        const step = tourSteps[clamped];
+        if (step && step.revealAction === "tab-privacy") {
+          activateSettingsTab("privacy");
+        }
+        renderTourStepCopy();
+        const target = step && step.targetSelector ? document.querySelector(step.targetSelector) : null;
+        observeTourTarget(target);
+        if (target && typeof target.scrollIntoView === "function") {
+          target.scrollIntoView({
+            behavior: isReducedMotionPreferred() ? "auto" : "smooth",
+            block: "center",
+            inline: "nearest"
+          });
+        }
+        positionTourOverlay();
+        window.setTimeout(scheduleTourPosition, isReducedMotionPreferred() ? 20 : 280);
+        if (persist) {
+          persistTourState({ currentStepIndex: clamped });
+        }
+      }
+
+      function openGuidedTour(startIdx) {
+        if (!tourRoot || !tourSteps.length) return;
+        if (onboardingDrawer && onboardingDrawer.classList && onboardingDrawer.classList.contains("open")) {
+          onboardingDrawer.classList.remove("open");
+        }
+        tourPrevFocus = document.activeElement;
+        tourOpen = true;
+        tourRoot.classList.add("open");
+        tourRoot.setAttribute("aria-hidden", "false");
+        const initial = typeof startIdx === "number" ? startIdx : (tourState.currentStepIndex || 0);
+        showTourStep(initial, false);
+        const nextBtn = document.getElementById("tour-next-btn");
+        if (nextBtn && typeof nextBtn.focus === "function") {
+          nextBtn.focus({ preventScroll: true });
+        }
+      }
+
+      function closeGuidedTour(markDismissed) {
+        if (!tourRoot) return;
+        tourOpen = false;
+        tourRoot.classList.remove("open");
+        tourRoot.setAttribute("aria-hidden", "true");
+        observeTourTarget(null);
+        if (markDismissed) {
+          tourState.dismissed = true;
+          persistTourState({ dismissed: true, currentStepIndex: tourState.currentStepIndex });
+        }
+        const restoreEl = tourPrevFocus || tourLaunchBtn;
+        if (restoreEl && typeof restoreEl.focus === "function") {
+          restoreEl.focus({ preventScroll: true });
+        }
+        tourPrevFocus = null;
+      }
+
+      function stepGuidedTour(delta) {
+        if (!tourSteps.length) return;
+        const currIdx = tourState.currentStepIndex;
+        const currStep = tourSteps[currIdx];
+        if (delta > 0 && currStep) {
+          const doneList = Array.isArray(tourState.completedStepIds) ? tourState.completedStepIds.slice() : [];
+          if (!doneList.includes(currStep.stepId)) {
+            doneList.push(currStep.stepId);
+          }
+          tourState.completedStepIds = doneList;
+          if (currIdx >= tourSteps.length - 1) {
+            tourState.completed = true;
+            tourState.dismissed = false;
+            persistTourState({
+              completed: true,
+              dismissed: false,
+              currentStepIndex: currIdx,
+              completedStepIds: doneList
+            });
+            closeGuidedTour(false);
+            setActionLog("Guided tour complete. Select ? Guide anytime to reopen.");
+            return;
+          }
+          persistTourState({
+            currentStepIndex: currIdx + 1,
+            completedStepIds: doneList
+          });
+          showTourStep(currIdx + 1, false);
+          return;
+        }
+        if (delta < 0 && currIdx > 0) {
+          showTourStep(currIdx - 1, true);
+        }
+      }
+
+      async function initGuidedTour(forceOpen) {
+        try {
+          const data = await settingsFetch("/api/onboarding/tour");
+          if (data && Array.isArray(data.steps)) {
+            tourSteps = data.steps;
+          }
+          if (data && data.state) {
+            tourState = Object.assign({}, tourState, data.state);
+          }
+          if (forceOpen) {
+            openGuidedTour(0);
+            return true;
+          }
+          if (data && data.shouldAutoLaunch) {
+            openGuidedTour(tourState.currentStepIndex || 0);
+            return true;
+          }
+        } catch (_) {
+          // Tour API unavailable; keep normal console boot responsive
+        }
+        return false;
+      }
+
+      if (tourLaunchBtn) {
+        tourLaunchBtn.addEventListener("click", () => {
+          if (tourSteps.length > 0) {
+            openGuidedTour(0);
+          } else {
+            initGuidedTour(true);
+          }
+        });
+      }
+      const tourBackBtn = document.getElementById("tour-back-btn");
+      if (tourBackBtn) tourBackBtn.addEventListener("click", () => stepGuidedTour(-1));
+      const tourNextBtn = document.getElementById("tour-next-btn");
+      if (tourNextBtn) tourNextBtn.addEventListener("click", () => stepGuidedTour(1));
+      const tourSkipBtn = document.getElementById("tour-skip-btn");
+      if (tourSkipBtn) tourSkipBtn.addEventListener("click", () => closeGuidedTour(true));
+      const tourLangEnBtn = document.getElementById("tour-lang-en");
+      if (tourLangEnBtn) {
+        tourLangEnBtn.addEventListener("click", () => {
+          tourState.language = "en";
+          renderTourStepCopy();
+          scheduleTourPosition();
+          persistTourState({ language: "en" });
+        });
+      }
+      const tourLangHiBtn = document.getElementById("tour-lang-hi");
+      if (tourLangHiBtn) {
+        tourLangHiBtn.addEventListener("click", () => {
+          tourState.language = "hi";
+          renderTourStepCopy();
+          scheduleTourPosition();
+          persistTourState({ language: "hi" });
+        });
+      }
+      window.addEventListener("resize", scheduleTourPosition);
+      window.addEventListener("scroll", scheduleTourPosition, true);
+
+      async function initConsoleBoot() {
+        let forceTour = false;
+        try {
+          const urlParams = new URLSearchParams(window.location.search || "");
+          forceTour = urlParams.get("tour") === "1";
+          if (forceTour && window.history && typeof window.history.replaceState === "function") {
+            urlParams.delete("tour");
+            const qs = urlParams.toString();
+            const cleanUrl = window.location.pathname + (qs ? ("?" + qs) : "") + (window.location.hash || "");
+            window.history.replaceState({}, "", cleanUrl);
+          }
+        } catch (_) {}
+        const tourLaunched = await initGuidedTour(forceTour);
+        await loadOnboardingStatus(!tourLaunched);
+      }
+
       refreshHealth();
       loadOperatorSettings();
       loadRoutines();
       loadReminders();
       loadKnowledgeStatus();
-      loadOnboardingStatus(true);
+      initConsoleBoot();
       connectUiSocket();
     })();
   </script>

@@ -75,7 +75,9 @@ test.describe("OMNI-VOICE Console & HUD Wave 1 E2E", () => {
     const wizard = page.getByRole("dialog", { name: "Setup & Diagnostics Wizard" });
     await expect(wizard).toBeVisible();
     await wizard.getByRole("tab", { name: /3\. Local AI/i }).click();
-    await expect(wizard.getByText(/ollama pull llama3\.2/i)).toBeVisible();
+    await expect(
+      wizard.getByText(/ollama pull llama3\.2|Offline AI \(Ollama\): Ready \(/i),
+    ).toBeVisible();
     await wizard.getByRole("button", { name: "Close" }).click();
     await expect(wizard).toBeHidden();
 

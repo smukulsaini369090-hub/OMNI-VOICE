@@ -51,6 +51,7 @@ const pythonExe = resolvePythonExecutable();
 export default defineConfig({
   testDir: "./e2e",
   testMatch: /.*\.spec\.ts/,
+  testIgnore: /omni_guided_tour\.spec\.ts/,
   fullyParallel: false,
   workers: 1,
   timeout: 30_000,
@@ -86,7 +87,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `"${pythonExe}" "${path.resolve(__dirname, "e2e", "hub_test_server.py")}" --port ${HUB_E2E_PORT}`,
+    command: `"${pythonExe}" "${path.resolve(__dirname, "e2e", "hub_test_server.py")}" --port ${HUB_E2E_PORT} --seed-tour-done`,
     url: `${BASE_URL}/health`,
     reuseExistingServer: false,
     timeout: 30_000,

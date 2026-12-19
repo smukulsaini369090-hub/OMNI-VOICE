@@ -102,6 +102,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wakeStatusText: TextView
     private lateinit var directTalkSwitch: MaterialSwitch
     private lateinit var resetWakeModelButton: MaterialButton
+    private lateinit var setupGuideCard: MaterialCardView
+    private lateinit var setupGuideReopenChip: Chip
+    private lateinit var setupGuideProgressChip: Chip
+    private lateinit var setupGuideStepsContainer: LinearLayout
+    private var setupGuideManuallyExpanded: Boolean = false
+    private var setupGuideManuallyCollapsed: Boolean = false
     private var suppressDirectTalkCallback: Boolean = false
 
     @Volatile
@@ -135,6 +141,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         refreshPermissionLabels(granted)
+        refreshReadinessChips()
     }
 
     private val cameraVisionPermissionLauncher = registerForActivityResult(
@@ -237,6 +244,51 @@ class MainActivity : AppCompatActivity() {
             setSubtitleTextColor(colorOf(R.color.omni_text_muted))
         }
         container.addView(toolbar)
+
+        // Collapsible 4-Step Quick Setup Guide Card (auto-collapses when all 4 steps are ready)
+        setupGuideReopenChip = createStatusPillChip(
+            SetupGuideEvaluator.COLLAPSED_COMPLETE_CHIP_LABEL,
+            "ok",
+        ).apply {
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                setupGuideManuallyExpanded = true
+                setupGuideManuallyCollapsed = false
+                refreshSetupGuide()
+            }
+        }
+        container.addView(setupGuideReopenChip, fullWidthParams(top = 6))
+
+        val guideSection = createSectionCard(
+            title = SetupGuideEvaluator.HEADER_LABEL,
+            subtitle = "Complete these 4 steps once to connect voice, screen, and alerts",
+        )
+        setupGuideCard = guideSection.card
+        val guideTopRow = ChipGroup(this).apply {
+            chipSpacingHorizontal = dp(8)
+            chipSpacingVertical = dp(6)
+        }
+        setupGuideProgressChip = createStatusPillChip("0 / 4 Ready", "warn")
+        val hideGuideBtn = createStatusPillChip("Hide Guide", "neutral").apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                setupGuideManuallyCollapsed = true
+                setupGuideManuallyExpanded = false
+                refreshSetupGuide()
+            }
+        }
+        guideTopRow.addView(setupGuideProgressChip)
+        guideTopRow.addView(hideGuideBtn)
+        guideSection.content.addView(guideTopRow, fullWidthParams(top = 8))
+
+        setupGuideStepsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        guideSection.content.addView(setupGuideStepsContainer, fullWidthParams(top = 8))
+        container.addView(setupGuideCard, fullWidthParams(top = 8))
 
         // Hero Spatial Control Card
         val statusCard = createSectionCard(
@@ -967,6 +1019,7 @@ class MainActivity : AppCompatActivity() {
                 .putString(KEY_CA_SHA256, parsed.caSha256Fingerprint)
                 .apply()
             pairingStatusText.text = "Imported pairing config. Fetching & pinning CA cert..."
+            refreshSetupGuide()
             if (parsed.caSha256Fingerprint.isNotBlank()) {
                 fetchAndPinDevCa()
             }
@@ -1075,6 +1128,9 @@ class MainActivity : AppCompatActivity() {
             .putString(KEY_HUB_URL, url)
             .putString(KEY_BEARER_TOKEN, token)
             .apply()
+        if (::setupGuideCard.isInitialized) {
+            refreshSetupGuide()
+        }
         return url to token
     }
 
@@ -1147,6 +1203,96 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun refreshSetupGuide() {
+        if (!::setupGuideCard.isInitialized || !::setupGuideStepsContainer.isInitialized) return
+        val snap = SetupGuideEvaluator.evaluate(
+            micGranted = hasMicPermission(),
+            notificationsGranted = hasNotificationPermission(),
+            accessibilityEnabled = isAccessibilityEnabled(),
+            notificationListenerEnabled = isNotificationListenerEnabled(),
+            hubUrl = prefs.getString(KEY_HUB_URL, "").orEmpty(),
+            caSha256Fingerprint = prefs.getString(KEY_CA_SHA256, "").orEmpty(),
+            bearerToken = prefs.getString(KEY_BEARER_TOKEN, "").orEmpty(),
+        )
+        applyStatusChipStyle(
+            setupGuideProgressChip,
+            "${snap.completedCount} / ${snap.totalCount} Ready",
+            if (snap.allComplete) "ok" else "warn",
+        )
+        setupGuideReopenChip.text = snap.collapsedChipLabel
+        val showCollapsedChip = (snap.shouldAutoCollapse && !setupGuideManuallyExpanded) ||
+            setupGuideManuallyCollapsed
+        setupGuideReopenChip.visibility = if (showCollapsedChip) View.VISIBLE else View.GONE
+        setupGuideCard.visibility = if (showCollapsedChip) View.GONE else View.VISIBLE
+        if (showCollapsedChip) return
+
+        setupGuideStepsContainer.removeAllViews()
+        snap.steps.forEach { step ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                val p = dp(10)
+                setPadding(p, p, p, p)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(12).toFloat()
+                    setColor(if (step.done) 0x2210B981 else 0x1F38BDF8)
+                    setStroke(dp(1), if (step.done) 0x6634D399 else 0x4064748B)
+                }
+            }
+            val header = TextView(this).apply {
+                text = (if (step.done) "\u2713 " else "\u25CB ") + step.title
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(colorOf(if (step.done) R.color.omni_ok else R.color.omni_text_primary))
+            }
+            val detail = TextView(this).apply {
+                text = step.detail
+                textSize = 12f
+                setTextColor(colorOf(R.color.omni_text_secondary))
+            }
+            row.addView(header)
+            row.addView(detail, fullWidthParams(top = 2))
+            if (!step.done) {
+                val actionBtn = MaterialButton(this).apply {
+                    text = step.actionLabel
+                    setOnClickListener { handleSetupGuideAction(step.id) }
+                }
+                styleSecondaryButton(actionBtn)
+                row.addView(actionBtn, fullWidthParams(top = 6))
+            }
+            setupGuideStepsContainer.addView(row, fullWidthParams(top = 8))
+        }
+    }
+
+    private fun handleSetupGuideAction(stepId: SetupGuideStepId) {
+        when (stepId) {
+            SetupGuideStepId.MIC_AND_NOTIFICATIONS -> {
+                if (!hasMicPermission()) {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            SetupGuideStepId.ACCESSIBILITY -> {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            SetupGuideStepId.NOTIFICATION_LISTENER -> {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+            SetupGuideStepId.HUB_QR_PAIRING -> {
+                launchQrScanner()
+            }
+        }
+    }
+
     private fun refreshReadinessChips() {
         val micOk = hasMicPermission()
         val a11yOk = isAccessibilityEnabled()
@@ -1168,6 +1314,7 @@ class MainActivity : AppCompatActivity() {
             if (battOk) "Battery Unrestricted" else "Battery Opt",
             if (battOk) "ok" else "neutral",
         )
+        refreshSetupGuide()
     }
 
     private fun createEncryptedPrefs(): SharedPreferences {

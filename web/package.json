@@ -6,10 +6,10 @@
     "dev": "next dev --turbopack",
     "build": "next build",
     "start": "next start",
-    "lint": "biome check src tests e2e playwright.config.ts && tsc --noEmit",
+    "lint": "biome check src tests e2e playwright.config.ts playwright.tour.config.ts && tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "vitest run tests",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test && playwright test -c playwright.tour.config.ts"
   },
   "dependencies": {
     "lucide-react": "^0.577.0",

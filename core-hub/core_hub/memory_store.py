@@ -1865,6 +1865,47 @@ class AsyncSQLiteMemoryStore:
             await conn.commit()
             return (cur.rowcount or 0) > 0
 
+    async def get_onboarding_tour_state(self) -> dict[str, Any] | None:
+        """Return persisted Guided Tour state JSON from operator_settings, if present."""
+        conn = self._require_conn()
+        async with (
+            self._lock,
+            conn.execute(
+                "SELECT value_json FROM operator_settings WHERE setting_key = ?;",
+                ("onboarding_tour_state",),
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return None
+        try:
+            decoded = json.loads(str(row[0]))
+        except json.JSONDecodeError:
+            return None
+        return decoded if isinstance(decoded, dict) else None
+
+    async def save_onboarding_tour_state(
+        self,
+        state_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist validated Guided Tour state JSON inside operator_settings."""
+        conn = self._require_conn()
+        clean_payload = dict(state_payload)
+        now_utc = _utc_iso_now()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO operator_settings (setting_key, value_json, updated_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_utc = excluded.updated_utc;
+                """,
+                ("onboarding_tour_state", json.dumps(clean_payload), now_utc),
+            )
+            await conn.commit()
+        return clean_payload
+
     async def seed_default_routines_if_unseeded(
         self,
         starters: tuple[dict[str, Any], ...] | list[dict[str, Any]],

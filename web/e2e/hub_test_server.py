@@ -32,6 +32,8 @@ async def _seed_e2e_state(
     store: Any,
     kb: Any,
     orch: Any,
+    *,
+    seed_tour_done: bool = False,
 ) -> None:
     await store.initialize()
     await kb.ensure_default_documents_source()
@@ -42,6 +44,29 @@ async def _seed_e2e_state(
         due_epoch_ms=int(time.time() * 1000) + 420_000,
         tz_name="UTC",
     )
+    if seed_tour_done:
+        await store.save_onboarding_tour_state(
+            {
+                "tourVersion": "1.0",
+                "completed": True,
+                "dismissed": False,
+                "currentStepIndex": 9,
+                "language": "en",
+                "completedStepIds": [
+                    "welcome_overview",
+                    "connect_ai_brain",
+                    "audio_and_mic_setup",
+                    "voice_controls_and_bargein",
+                    "first_live_command",
+                    "security_and_tier2_gate",
+                    "reminders_and_routines",
+                    "local_knowledge_rag",
+                    "pair_android_phone",
+                    "hud_tray_and_diagnostics",
+                ],
+                "updatedUtc": "2026-12-19T00:00:00+00:00",
+            }
+        )
     await orch.refresh_reminders_cache()
     await orch.refresh_knowledge_status_cache()
     await store.close()
@@ -51,6 +76,11 @@ def main() -> None:
     """Parse CLI port and serve an isolated Core Hub on 127.0.0.1."""
     parser = argparse.ArgumentParser(description="Run isolated OMNI-VOICE Core Hub for E2E.")
     parser.add_argument("--port", type=int, default=18765)
+    parser.add_argument(
+        "--seed-tour-done",
+        action="store_true",
+        help="Seed Guided Tour as completed so legacy console E2E avoids auto-launching the tour.",
+    )
     args = parser.parse_args()
 
     _ensure_repo_sys_path()
@@ -94,7 +124,7 @@ def main() -> None:
             path_guard=guard,
             knowledge_store=kb,
         )
-        asyncio.run(_seed_e2e_state(store, kb, orch))
+        asyncio.run(_seed_e2e_state(store, kb, orch, seed_tour_done=bool(args.seed_tour_done)))
 
         app = create_app(
             settings=settings,
