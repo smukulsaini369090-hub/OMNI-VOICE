@@ -53,6 +53,7 @@ from audio_pipeline.wake_word import (
     WakeWordConfig,
     WakeWordDetection,
     WakeWordEngine,
+    format_wake_phrase_label,
 )
 from audio_pipeline.wire_spec import (
     INPUT_CHANNELS,
@@ -136,6 +137,7 @@ __all__ = [
     "com_thread_scope",
     "enumerate_active_endpoints",
     "float32_to_pcm16",
+    "format_wake_phrase_label",
     "pcm16_rms",
     "pcm16_to_float32",
     "probe_audio_devices",

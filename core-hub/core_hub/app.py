@@ -1336,6 +1336,7 @@ def create_app(
             "activeAudioRoute": _active_audio_route_label(),
             "desktopSession": await asyncio.to_thread(probe_interactive_desktop),
             "listeningMode": active_orchestrator.listening_mode.value,
+            "wakePhrase": active_orchestrator.wake_phrase,
             "audioProfile": active_orchestrator.audio_profile.value,
             "muted": active_orchestrator.muted,
             "paused": active_orchestrator.paused,

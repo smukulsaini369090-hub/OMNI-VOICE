@@ -718,15 +718,6 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
         const baseModelTxt = localOnly
           ? ("Offline: " + String(latestState.ollamaModel || "Ollama"))
           : String(latestState.activeModel || latestState.primaryModel || "Gemini Live");
-        if (visionMode === "screen") {
-          modelEl.textContent = visionPrivPaused
-            ? "Privacy Protected · Screen Paused"
-            : (visionActive ? "Vision Live · Screen 1 FPS" : baseModelTxt);
-        } else if (visionMode === "camera") {
-          modelEl.textContent = "Vision Live · Phone Camera";
-        } else {
-          modelEl.textContent = baseModelTxt;
-        }
 
         muteLabelEl.textContent = muted ? "Unmute" : "Mute";
         muteBtn.className = "hud-btn" + (muted ? " danger" : "");
@@ -773,6 +764,31 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
         if (Object.prototype.hasOwnProperty.call(data, "activeReminders")) {
           activeSoonTimerDueMs = computeSoonestTimerDue(data.activeReminders);
         }
+
+        const listeningMode = String(latestState.listeningMode || "wake_word");
+        const wakePhrase = String(latestState.wakePhrase || "Hey OMNI").trim() || "Hey OMNI";
+        const hasBlockingPrompt =
+          tier2DeadlineMs > performance.now() ||
+          headphoneDeadlineMs > performance.now() ||
+          Boolean(activeRingingReminder);
+        if (visionMode === "screen") {
+          modelEl.textContent = visionPrivPaused
+            ? "Privacy Protected · Screen Paused"
+            : (visionActive ? "Vision Live · Screen 1 FPS" : baseModelTxt);
+        } else if (visionMode === "camera") {
+          modelEl.textContent = "Vision Live · Phone Camera";
+        } else if (
+          fsm === "IDLE_WAKEWORD" &&
+          listeningMode === "wake_word" &&
+          !muted &&
+          !paused &&
+          !hasBlockingPrompt
+        ) {
+          modelEl.textContent = 'Say "' + wakePhrase + '" to activate';
+        } else {
+          modelEl.textContent = baseModelTxt;
+        }
+
         updateTimerPill();
         if (Array.isArray(data.recentTranscripts) && data.recentTranscripts.length > 0) {
           const last = data.recentTranscripts[data.recentTranscripts.length - 1];

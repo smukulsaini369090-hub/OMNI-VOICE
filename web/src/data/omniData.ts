@@ -17,7 +17,8 @@ export const VOICE_MODES: VoiceModeSpec[] = [
     label: "Wake Standby",
     fsmState: "IDLE_WAKEWORD",
     badgeText: "< 2% CPU ONNX",
-    description: "openWakeWord ONNX awaits 'Hey OMNI' while keeping cloud audio sockets idle.",
+    description:
+      "openWakeWord ONNX awaits 'Hey Jarvis' (energy fallback: 'Hey OMNI') while keeping cloud audio sockets idle.",
     accentHex: "#38BDF8",
     energy: 0.28,
     ringSpeed: 0.25,

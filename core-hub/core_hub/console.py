@@ -1189,8 +1189,80 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     @media (prefers-reduced-motion: reduce) {
       .tour-scrim,
       .tour-ring,
-      .tour-progress-fill {
+      .tour-progress-fill,
+      .wake-hint {
         transition: none !important;
+      }
+    }
+
+    /* Dynamic Wake Standby Popup / Hint (Obsidian Spatial Glass) */
+    .wake-hint {
+      position: fixed;
+      top: 96px;
+      right: 24px;
+      z-index: 42;
+      width: min(352px, calc(100vw - 24px));
+      padding: 14px 16px;
+      border-radius: var(--radius-card);
+      background: var(--glass-bg);
+      backdrop-filter: blur(22px) saturate(165%);
+      -webkit-backdrop-filter: blur(22px) saturate(165%);
+      border: 1px solid var(--border-strong);
+      border-top-color: var(--rim-light);
+      box-shadow: inset 0 1px 0 var(--rim-light), 0 20px 52px rgba(2, 6, 23, 0.72);
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      color: var(--text-primary);
+      opacity: 0;
+      transform: translateY(-6px);
+      transition: opacity 200ms var(--ease-spatial), transform 200ms var(--ease-spatial);
+    }
+    .wake-hint.visible {
+      display: flex;
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .wake-hint-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .wake-hint-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #7dd3fc;
+      letter-spacing: 0.01em;
+    }
+    .wake-hint-body {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+      line-height: 1.35;
+    }
+    .wake-hint-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+    .wake-hint-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+    @media (max-width: 640px) {
+      .wake-hint {
+        top: auto;
+        right: 12px;
+        left: 12px;
+        bottom: 14px;
+        width: auto;
+      }
+      .wake-hint .btn {
+        min-height: 44px;
+        flex: 1 1 auto;
       }
     }
   </style>
@@ -1895,6 +1967,19 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+  <aside class="wake-hint" id="wake-standby-hint" role="status" aria-live="polite" aria-label="Wake standby activation hint">
+    <div class="wake-hint-head">
+      <span class="dot ok" aria-hidden="true"></span>
+      <span class="wake-hint-title" id="wake-hint-title">Wake Standby Active</span>
+    </div>
+    <div class="wake-hint-body" id="wake-hint-body">Say &quot;Hey OMNI&quot; to activate</div>
+    <div class="wake-hint-sub" id="wake-hint-sub">or press Ctrl+Shift+Space / switch to Direct Talk</div>
+    <div class="wake-hint-actions">
+      <button class="btn btn-primary btn-sm" id="wake-hint-direct-btn" type="button">Switch to Direct Talk</button>
+      <button class="btn btn-sm" id="wake-hint-dismiss-btn" type="button" aria-label="Dismiss wake standby hint">Dismiss</button>
+    </div>
+  </aside>
+
   <div class="tour-root" id="tour-root" aria-hidden="true">
     <div class="tour-scrim" id="tour-scrim-top"></div>
     <div class="tour-scrim" id="tour-scrim-right"></div>
@@ -2106,7 +2191,67 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         FOLLOWUP_WINDOW: "Follow-Up"
       };
 
+      let wakeHintDismissed = false;
+      try {
+        wakeHintDismissed = Boolean(
+          window.sessionStorage && window.sessionStorage.getItem("omni_wake_hint_dismissed") === "1"
+        );
+      } catch (_) {}
+      let wsConnected = false;
+      let currentFsmState = "IDLE_WAKEWORD";
+
+      function updateWakeStandbyHint() {
+        const el = document.getElementById("wake-standby-hint");
+        if (!el) return;
+        const st = latestState || {};
+        const listeningMode = String(st.listeningMode || "wake_word");
+        const wakePhrase = String(st.wakePhrase || "Hey OMNI").trim() || "Hey OMNI";
+        const muted = Boolean(st.muted);
+        const paused = Boolean(st.paused);
+        const tier2Open = tier2DeadlinePerfMs > performance.now();
+        const hpOpen = headphoneDeadlinePerfMs > performance.now();
+        const remOpen = Boolean(activeRingingBannerId);
+        const obOpen = Boolean(
+          onboardingDrawer && onboardingDrawer.classList && onboardingDrawer.classList.contains("open")
+        );
+        const pairOpen = Boolean(
+          pairingModal && pairingModal.classList && pairingModal.classList.contains("open")
+        );
+        const shouldShow =
+          wsConnected &&
+          listeningMode === "wake_word" &&
+          currentFsmState === "IDLE_WAKEWORD" &&
+          !muted &&
+          !paused &&
+          !wakeHintDismissed &&
+          !tier2Open &&
+          !hpOpen &&
+          !remOpen &&
+          !tourOpen &&
+          !obOpen &&
+          !pairOpen;
+        if (!shouldShow) {
+          el.classList.remove("visible");
+          return;
+        }
+        const isHi = Boolean(tourState && tourState.language === "hi");
+        const bodyEl = document.getElementById("wake-hint-body");
+        const subEl = document.getElementById("wake-hint-sub");
+        if (bodyEl) {
+          bodyEl.textContent = isHi
+            ? ('"' + wakePhrase + '" bolkar activate karein')
+            : ('Say "' + wakePhrase + '" to activate');
+        }
+        if (subEl) {
+          subEl.textContent = isHi
+            ? "ya Ctrl+Shift+Space dabayein / Direct Talk chunein"
+            : "or press Ctrl+Shift+Space / switch to Direct Talk";
+        }
+        el.classList.add("visible");
+      }
+
       function renderFsm(activeState) {
+        currentFsmState = String(activeState || "IDLE_WAKEWORD");
         const rail = document.getElementById("fsm-rail");
         document.getElementById("fsm-current").textContent = FSM_LABELS[activeState] || activeState || "Unknown";
         rail.replaceChildren();
@@ -2138,6 +2283,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           if (latestState && latestState.muted) cls += " is-muted";
           orb.className = cls;
         }
+        updateWakeStandbyHint();
       }
 
       function renderFeedItems() {
@@ -2440,6 +2586,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           tier2DeadlinePerfMs = 0;
           banner.classList.remove("visible");
           if (countdownEl) countdownEl.textContent = "0.0s remaining";
+          updateWakeStandbyHint();
           return;
         }
         let remainingMs = Number(challenge.ttlSeconds);
@@ -2459,6 +2606,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
         }
         banner.classList.add("visible");
+        updateWakeStandbyHint();
       }
 
       function updateHeadphoneBanner(req) {
@@ -2470,6 +2618,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           activeHeadphoneRequestId = null;
           banner.classList.remove("visible");
           if (countdownEl) countdownEl.textContent = "0.0s remaining";
+          updateWakeStandbyHint();
           return;
         }
         let remainingMs = 20000;
@@ -2492,6 +2641,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         if (sumEl) sumEl.textContent = String(req.prompt || ("Switch audio to " + devName + "?"));
         if (countdownEl) countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
         banner.classList.add("visible");
+        updateWakeStandbyHint();
       }
 
       function updateRmsMeter(rmsVal) {
@@ -2768,7 +2918,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           reconnectAttempt = 0;
           setDot("ws-dot", "ok");
           document.getElementById("ws-label").textContent = "Connected";
+          wsConnected = true;
           setActionLog("Connected to Core Hub. Ready for voice and text commands.");
+          updateWakeStandbyHint();
         };
         ws.onerror = () => {
           if (uiSocket !== ws) return;
@@ -2777,6 +2929,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         ws.onclose = (ev) => {
           if (uiSocket !== ws) return;
           uiSocket = null;
+          wsConnected = false;
+          updateWakeStandbyHint();
           if (manualPageUnload) return;
           if (ev && ev.code === 1008) {
             setDot("ws-dot", "err");
@@ -3011,8 +3165,38 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         sendUiCmd({ type: "set_local_only", localOnly: !curLocal }, "switch between cloud and offline mode");
       });
       document.getElementById("listening-mode-select").addEventListener("change", (e) => {
+        if (e.target.value === "wake_word") {
+          wakeHintDismissed = false;
+          try {
+            if (window.sessionStorage) window.sessionStorage.removeItem("omni_wake_hint_dismissed");
+          } catch (_) {}
+        }
+        if (latestState) {
+          latestState.listeningMode = e.target.value;
+        }
         sendUiCmd({ type: "set_listening_mode", mode: e.target.value }, "change the wake mode");
+        updateWakeStandbyHint();
       });
+      const wakeDirectBtn = document.getElementById("wake-hint-direct-btn");
+      if (wakeDirectBtn) {
+        wakeDirectBtn.addEventListener("click", () => {
+          const sel = document.getElementById("listening-mode-select");
+          if (sel) sel.value = "direct_talk";
+          if (latestState) latestState.listeningMode = "direct_talk";
+          sendUiCmd({ type: "set_listening_mode", mode: "direct_talk" }, "switch to Direct Talk mode");
+          updateWakeStandbyHint();
+        });
+      }
+      const wakeDismissBtn = document.getElementById("wake-hint-dismiss-btn");
+      if (wakeDismissBtn) {
+        wakeDismissBtn.addEventListener("click", () => {
+          wakeHintDismissed = true;
+          try {
+            if (window.sessionStorage) window.sessionStorage.setItem("omni_wake_hint_dismissed", "1");
+          } catch (_) {}
+          updateWakeStandbyHint();
+        });
+      }
       document.getElementById("audio-profile-select").addEventListener("change", (e) => {
         sendUiCmd({ type: "set_audio_profile", profile: e.target.value }, "change the speaker setup");
       });
@@ -3226,6 +3410,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           previousModalFocus.focus();
         }
         previousModalFocus = null;
+        updateWakeStandbyHint();
       }
       async function ensurePairingTlsAndRefresh(selectedIp) {
         try {
@@ -3247,6 +3432,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("pair-android-btn").addEventListener("click", async () => {
         previousModalFocus = document.activeElement;
         pairingModal.classList.add("open");
+        updateWakeStandbyHint();
         const sel = document.getElementById("pairing-ip-select");
         const focusTarget = document.getElementById("pairing-close-btn");
         if (focusTarget) focusTarget.focus();
@@ -4108,12 +4294,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           previousModalFocus.focus();
         }
         previousModalFocus = null;
+        updateWakeStandbyHint();
       }
       function openOnboardingDrawer() {
         if (!previousModalFocus) {
           previousModalFocus = document.activeElement;
         }
         if (onboardingDrawer && onboardingDrawer.classList) onboardingDrawer.classList.add("open");
+        updateWakeStandbyHint();
         const obClose = document.getElementById("onboarding-close-btn");
         if (obClose && typeof obClose.focus === "function") obClose.focus();
       }
@@ -4961,6 +5149,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             activeRingingBannerId = "";
             bannerEl.className = "settings-feedback";
           }
+          updateWakeStandbyHint();
         }
         if (!listEl) return;
         listEl.replaceChildren();
@@ -5635,6 +5824,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         tourOpen = true;
         tourRoot.classList.add("open");
         tourRoot.setAttribute("aria-hidden", "false");
+        updateWakeStandbyHint();
         const initial = typeof startIdx === "number" ? startIdx : (tourState.currentStepIndex || 0);
         showTourStep(initial, false);
         const nextBtn = document.getElementById("tour-next-btn");
@@ -5658,6 +5848,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           restoreEl.focus({ preventScroll: true });
         }
         tourPrevFocus = null;
+        updateWakeStandbyHint();
       }
 
       function stepGuidedTour(delta) {
@@ -5739,6 +5930,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           tourState.language = "en";
           renderTourStepCopy();
           scheduleTourPosition();
+          updateWakeStandbyHint();
           persistTourState({ language: "en" });
         });
       }
@@ -5748,6 +5940,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           tourState.language = "hi";
           renderTourStepCopy();
           scheduleTourPosition();
+          updateWakeStandbyHint();
           persistTourState({ language: "hi" });
         });
       }

@@ -28,6 +28,44 @@ from audio_pipeline.wire_spec import (
 logger = structlog.get_logger(__name__)
 
 
+_DEFAULT_FALLBACK_WAKE_LABEL = "Hey OMNI"
+_MODEL_VERSION_SUFFIX_RE = re.compile(r"(?:[_\-\s]*v\d+(?:\.\d+)*)$", re.IGNORECASE)
+_MODEL_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
+
+
+def format_wake_phrase_label(
+    model_paths: Sequence[Path | str],
+    *,
+    energy_fallback: bool = False,
+) -> str:
+    """Resolve an honest human-readable wake phrase from loaded ONNX filenames."""
+    if energy_fallback:
+        return _DEFAULT_FALLBACK_WAKE_LABEL
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for raw_item in model_paths:
+        raw_str = str(raw_item).strip()
+        if not raw_str:
+            continue
+        basename = raw_str.replace("\\", "/").rsplit("/", 1)[-1]
+        if basename.lower().endswith(".onnx"):
+            basename = basename[:-5]
+        basename = _MODEL_VERSION_SUFFIX_RE.sub("", basename)
+        cleaned = _MODEL_NON_ALNUM_RE.sub(" ", basename).strip()
+        if not cleaned:
+            continue
+        display = " ".join(part.title() for part in cleaned.split())
+        key = display.lower()
+        if key not in seen:
+            seen.add(key)
+            phrases.append(display)
+        if len(phrases) >= 2:
+            break
+    if not phrases:
+        return _DEFAULT_FALLBACK_WAKE_LABEL
+    return ", ".join(phrases)
+
+
 def _normalize_phrases(phrases: Sequence[str]) -> tuple[str, ...]:
     cleaned = tuple(p.strip().lower() for p in phrases if p.strip())
     if not cleaned:
@@ -83,6 +121,11 @@ class EnergyFeatureWakeBackend:
         self._wake_phrases: tuple[str, ...] = _normalize_phrases(wake_phrases)
         self._activation_rms: float = max(100.0, activation_rms)
 
+    @property
+    def active_wake_phrase(self) -> str:
+        """Honest fallback phrase label when running without a loaded ONNX model."""
+        return format_wake_phrase_label((), energy_fallback=True)
+
     def score(self, pcm_window: bytes) -> dict[str, float]:
         """Score local acoustic energy and voice-band zero-crossing density in [0.0, 1.0]."""
         validate_pcm_bytes(pcm_window, allow_empty=False)
@@ -121,6 +164,7 @@ class OpenWakeWordOnnxBackend:
             wake_phrases=self._wake_phrases
         )
         self._model: Any | None = None
+        self._loaded_model_paths: tuple[Path, ...] = ()
         self._last_error: str | None = None
         self._pcm_chunk_buffer = bytearray()
         self._last_scores: dict[str, float] = {p: 0.0 for p in self._wake_phrases}
@@ -173,9 +217,11 @@ class OpenWakeWordOnnxBackend:
                 inference_framework="onnx",
                 **model_kwargs,
             )
+            self._loaded_model_paths = tuple(resolved_paths)
             self._last_error = None
         except Exception as exc:
             self._model = None
+            self._loaded_model_paths = ()
             self._last_error = f"Failed to initialize openWakeWord local ONNX model: {exc}"
             logger.warning("wake_word.openwakeword_init_failed", error=str(exc))
 
@@ -183,6 +229,14 @@ class OpenWakeWordOnnxBackend:
     def available(self) -> bool:
         """Return True only when openWakeWord ONNX is loaded locally."""
         return self._model is not None and not self._degraded
+
+    @property
+    def active_wake_phrase(self) -> str:
+        """Return human-readable phrase for loaded ONNX model(s), or honest fallback label."""
+        return format_wake_phrase_label(
+            self._loaded_model_paths,
+            energy_fallback=not self.available,
+        )
 
     @property
     def last_error(self) -> str | None:
@@ -269,6 +323,14 @@ class WakeWordEngine:
     def config(self) -> WakeWordConfig:
         """Active wake-word configuration."""
         return self._config
+
+    @property
+    def active_wake_phrase(self) -> str:
+        """Return honest human-readable phrase matching the active backend."""
+        raw_label = getattr(self._backend, "active_wake_phrase", None)
+        if isinstance(raw_label, str) and raw_label.strip():
+            return raw_label.strip()
+        return format_wake_phrase_label((), energy_fallback=True)
 
     def reset(self) -> None:
         """Clear buffered sliding frames and cooldown timestamp."""

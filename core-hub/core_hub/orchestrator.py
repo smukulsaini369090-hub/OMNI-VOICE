@@ -714,6 +714,11 @@ class OmniOrchestrator:
         return self._listening_mode
 
     @property
+    def wake_phrase(self) -> str:
+        """Return honest human-readable phrase matching the active wake-word backend."""
+        return self._wake_word.active_wake_phrase
+
+    @property
     def muted(self) -> bool:
         """Return True if software mic mute gate is active."""
         return self._acoustic_frontend.muted
@@ -1233,6 +1238,7 @@ class OmniOrchestrator:
             "healthyKeys": sum(1 for k in key_statuses if k.state.value == "HEALTHY"),
             "totalKeys": len(key_statuses),
             "listeningMode": self._listening_mode.value,
+            "wakePhrase": self.wake_phrase,
             "audioProfile": self._audio_profile.value,
             "muted": self._acoustic_frontend.muted,
             "paused": self._paused,

@@ -92,6 +92,8 @@ class HudState:
 
     connected: bool = False
     fsm_state: str = "IDLE_WAKEWORD"
+    listening_mode: str = "wake_word"
+    wake_phrase: str = "Hey Jarvis"
     muted: bool = False
     paused: bool = False
     local_only: bool = False
@@ -253,7 +255,16 @@ def classify_hud_tone_and_label(state: HudState) -> tuple[HudTone, str, str]:
         return HudTone.IDLE, "Paused", engine
     label = _FSM_LABELS.get(fsm, fsm)
     if state.local_only:
-        sub = f"Offline ({state.ollama_model or 'Ollama'})"
+        sub = (
+            f'Say "{state.wake_phrase.strip()}"'
+            if (
+                fsm == "IDLE_WAKEWORD"
+                and state.listening_mode == "wake_word"
+                and state.wake_phrase.strip()
+                and not vision_sub
+            )
+            else f"Offline ({state.ollama_model or 'Ollama'})"
+        )
         tone = HudTone.LISTENING if fsm in {"LISTENING", "STREAMING_AUDIO"} else HudTone.OFFLINE
         return tone, label, sub
     if fsm == "MODEL_SPEAKING":
@@ -264,6 +275,13 @@ def classify_hud_tone_and_label(state: HudState) -> tuple[HudTone, str, str]:
         return HudTone.WARN, label, vision_sub or (state.active_model or "Gemini Live")
     if fsm == "ASYNC_TOOL_RUNNING":
         return HudTone.IDLE, label, vision_sub or (state.active_model or "Gemini Live")
+    if (
+        fsm == "IDLE_WAKEWORD"
+        and state.listening_mode == "wake_word"
+        and state.wake_phrase.strip()
+        and not vision_sub
+    ):
+        return HudTone.IDLE, label, f'Say "{state.wake_phrase.strip()}"'
     return HudTone.IDLE, label, vision_sub or (state.active_model or "Gemini Live")
 
 
@@ -393,10 +411,16 @@ def reduce_hud_event(
     norm_vm: Literal["off", "screen", "camera"] = (
         "screen" if raw_vm == "screen" else ("camera" if raw_vm == "camera" else "off")
     )
+    raw_lm = str(payload.get("listeningMode") or "").strip().lower()
+    raw_wp = str(payload.get("wakePhrase") or "").strip()
     next_state = replace(
         state,
         connected=True,
         fsm_state=str(payload.get("fsmState") or state.fsm_state),
+        listening_mode=(
+            raw_lm if raw_lm in {"wake_word", "direct_talk"} else state.listening_mode
+        ),
+        wake_phrase=raw_wp[:48] if raw_wp else state.wake_phrase,
         muted=bool(payload.get("muted", state.muted)),
         paused=bool(payload.get("paused", state.paused)),
         local_only=bool(
