@@ -419,7 +419,16 @@ async def ensure_omni_win_ocr_exe() -> Path:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.wait()
+            raise WindowsToolError(
+                ToolErrorCode.TIMEOUT,
+                "Windows WinRT OCR compiler timed out",
+                retryable=True,
+            ) from exc
         err_detail = (stderr_b or stdout_b).decode("utf-8", errors="replace").strip()
         return await asyncio.to_thread(
             _finalize_ocr_compiled_binary,

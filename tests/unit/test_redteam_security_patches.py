@@ -368,3 +368,70 @@ def test_vuln07_screen_capture_avoids_bare_named_tempfile_delete_false(
     img = lin_sc._capture_x11_scrot_or_mss((0, 0, 8, 8))
     assert img.size == (8, 8)
     _ = mac_sc
+
+
+async def test_win_ocr_compile_timeout_kills_waits_and_cleans_tmp_exe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omni_mcp_windows.win_ocr as win_ocr
+    from omni_mcp_windows.uia_control import WindowsToolError
+    from shared_contracts.mcp_types import ToolErrorCode
+
+    fake_src = tmp_path / "OmniWinOcr.cs"
+    fake_src.write_text("public class OmniWinOcr {}", encoding="utf-8")
+    fake_fx = tmp_path / "fx"
+    fake_fx.mkdir()
+    (fake_fx / "csc.exe").write_bytes(b"stub")
+    fake_winmd = tmp_path / "winmd"
+    fake_winmd.mkdir()
+    monkeypatch.setattr(win_ocr.sys, "platform", "win32")
+    monkeypatch.setattr(win_ocr, "_CS_SOURCE_PATH", fake_src)
+    monkeypatch.setattr(win_ocr, "_FX_DIR", fake_fx)
+    monkeypatch.setattr(win_ocr, "_WINMD_DIR", fake_winmd)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    events: list[str] = []
+    observed_timeout: float | None = None
+    created_tmp: list[Path] = []
+
+    class _HangingProc:
+        returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(5.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        async def wait(self) -> int:
+            events.append("wait")
+            self.returncode = -9
+            return -9
+
+    async def _fake_exec(*args: Any, **kwargs: Any) -> _HangingProc:
+        out_arg = next(str(a) for a in args if str(a).startswith("/out:"))
+        created_tmp.append(Path(out_arg[len("/out:") :]))
+        return _HangingProc()
+
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_timeout_wait_for(aw: Any, **kwargs: Any) -> Any:
+        nonlocal observed_timeout
+        raw_t = kwargs.get("timeout")
+        observed_timeout = float(raw_t) if isinstance(raw_t, (int, float)) else None
+        return await real_wait_for(aw, timeout=0.01)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(win_ocr.asyncio, "wait_for", _fast_timeout_wait_for)
+
+    with pytest.raises(WindowsToolError) as exc_info:
+        await win_ocr.ensure_omni_win_ocr_exe()
+
+    assert exc_info.value.code == ToolErrorCode.TIMEOUT
+    assert exc_info.value.retryable is True
+    assert observed_timeout == 45.0
+    assert events == ["kill", "wait"]
+    assert len(created_tmp) == 1
+    assert not created_tmp[0].exists()

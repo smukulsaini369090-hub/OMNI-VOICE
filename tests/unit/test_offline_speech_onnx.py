@@ -432,3 +432,103 @@ def test_ollama_compact_tool_selection_and_wave1_speech_formatters() -> None:
     assert "<untrusted_os_data" not in kb_spoken
     assert "FastAPI Hub runs locally" in kb_spoken
 
+
+async def test_ollama_404_auto_detects_chat_model_skips_embedders() -> None:
+    import httpx
+    from core_hub.offline_fallback import OllamaLlmBackend
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat":
+            import json as _json
+
+            payload = _json.loads(request.content.decode("utf-8"))
+            model = str(payload.get("model"))
+            calls.append((request.method, request.url.path, model))
+            if model == "llama3.2":
+                return httpx.Response(404, json={"error": "model 'llama3.2' not found"})
+            return httpx.Response(
+                200,
+                json={"message": {"role": "assistant", "content": "Hello from fallback."}},
+            )
+        if request.url.path == "/api/tags":
+            calls.append((request.method, request.url.path, None))
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "nomic-embed-text:latest"},
+                        {"name": "all-minilm:l6-v2"},
+                        {"name": "bge-small:latest"},
+                        {"name": "mxbai-embed-large:latest"},
+                        {"name": "qwen2.5:3b"},
+                    ]
+                },
+            )
+        return httpx.Response(500)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        backend = OllamaLlmBackend(base_url="http://127.0.0.1:11434", http_client=client)
+        assert backend.model_name == "llama3.2"
+        decision = await backend.propose_tool_or_reply("hello")
+        assert decision.spoken_reply == "Hello from fallback."
+        assert backend.model_name == "qwen2.5:3b"
+        assert calls == [
+            ("POST", "/api/chat", "llama3.2"),
+            ("GET", "/api/tags", None),
+            ("POST", "/api/chat", "qwen2.5:3b"),
+        ]
+    finally:
+        await client.aclose()
+
+
+async def test_ollama_404_empty_tags_or_tags_failure_returns_friendly_hint() -> None:
+    import httpx
+    from core_hub.offline_fallback import OllamaLlmBackend
+
+    def _empty_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat":
+            return httpx.Response(404, json={"error": "model not found"})
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={"models": [{"name": "nomic-embed-text:latest"}, {"name": "bge-m3"}]},
+            )
+        return httpx.Response(500)
+
+    def _error_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat":
+            return httpx.Response(404, json={"error": "model not found"})
+        return httpx.Response(500, text="boom")
+
+    client_empty = httpx.AsyncClient(transport=httpx.MockTransport(_empty_handler))
+    client_err = httpx.AsyncClient(transport=httpx.MockTransport(_error_handler))
+    try:
+        b1 = OllamaLlmBackend(base_url="http://127.0.0.1:11434", http_client=client_empty)
+        d1 = await b1.propose_tool_or_reply("hi")
+        assert d1.spoken_reply == (
+            "Ollama is running, but llama3.2 is not installed. Run: ollama pull llama3.2"
+        )
+        assert "http://" not in d1.spoken_reply
+        assert "127.0.0.1" not in d1.spoken_reply
+
+        b2 = OllamaLlmBackend(base_url="http://127.0.0.1:11434", http_client=client_err)
+        d2 = await b2.propose_tool_or_reply("hi")
+        assert d2.spoken_reply == (
+            "Ollama is running, but llama3.2 is not installed. Run: ollama pull llama3.2"
+        )
+        assert "http://" not in d2.spoken_reply
+    finally:
+        await client_empty.aclose()
+        await client_err.aclose()
+
+
+def test_ollama_rejects_non_loopback_base_url() -> None:
+    from core_hub.offline_fallback import OllamaLlmBackend
+
+    for bad_url in ("https://example.com:11434", "http://10.0.0.5:11434", "ftp://127.0.0.1:11434"):
+        with pytest.raises(ValueError):
+            OllamaLlmBackend(base_url=bad_url)
+

@@ -66,6 +66,7 @@ if TYPE_CHECKING:
 _LOGGER = structlog.get_logger(__name__)
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_EMBEDDING_MODEL_MARKERS: tuple[str, ...] = ("embed", "minilm", "bge-", "mxbai-")
 _TAG_WRAPPER_RE = re.compile(r"</?untrusted_os_data[^>]*>", re.IGNORECASE)
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s,;\"'()<>]+")
@@ -1142,6 +1143,50 @@ class OllamaLlmBackend:
             )
         return compacted
 
+    @staticmethod
+    def _pick_fallback_chat_model(
+        models: Sequence[Any],
+        *,
+        exclude_model: str,
+    ) -> str | None:
+        excluded_low = exclude_model.strip().lower()
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name.strip()
+            if not name:
+                continue
+            name_low = name.lower()
+            if name_low == excluded_low:
+                continue
+            if any(marker in name_low for marker in _EMBEDDING_MODEL_MARKERS):
+                continue
+            return name
+        return None
+
+    async def _discover_fallback_chat_model(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        missing_model: str,
+    ) -> str | None:
+        safe_base = _validate_loopback_ollama_url(self._base_url)
+        try:
+            tags_resp = await client.get(f"{safe_base}/api/tags")
+            if tags_resp.status_code != 200:
+                return None
+            tags_body = tags_resp.json()
+        except Exception as exc:
+            _LOGGER.warning("ollama.tags_discovery_failed", error=type(exc).__name__)
+            return None
+        models = tags_body.get("models") if isinstance(tags_body, dict) else None
+        if not isinstance(models, list):
+            return None
+        return self._pick_fallback_chat_model(models, exclude_model=missing_model)
+
     async def propose_tool_or_reply(
         self,
         user_text: str,
@@ -1180,8 +1225,9 @@ class OllamaLlmBackend:
             )
         messages.append({"role": "user", "content": user_text})
 
+        active_model = self._model
         payload: dict[str, Any] = {
-            "model": self._model,
+            "model": active_model,
             "stream": False,
             "keep_alive": "15m",
             "options": {"num_ctx": 4096},
@@ -1189,10 +1235,38 @@ class OllamaLlmBackend:
             "tools": self._select_tools_for_utterance(user_text),
         }
 
+        safe_base = _validate_loopback_ollama_url(self._base_url)
         client = self._external_client or httpx.AsyncClient(timeout=self._timeout_s)
         owns_client = self._external_client is None
         try:
-            response = await client.post(f"{self._base_url}/api/chat", json=payload)
+            response = await client.post(f"{safe_base}/api/chat", json=payload)
+            if response.status_code == 404:
+                fallback_model = await self._discover_fallback_chat_model(
+                    client,
+                    missing_model=active_model,
+                )
+                if fallback_model is None:
+                    hint = (
+                        f"Ollama is running, but {active_model} is not installed. "
+                        f"Run: ollama pull {active_model}"
+                    )
+                    _LOGGER.warning("ollama.model_missing", model=active_model)
+                    return OfflineLlmDecision(spoken_reply=hint, raw_response="")
+                _LOGGER.warning(
+                    "ollama.model_404_fallback",
+                    missing_model=active_model,
+                    fallback_model=fallback_model,
+                )
+                self.update_model(fallback_model)
+                active_model = fallback_model
+                payload["model"] = active_model
+                response = await client.post(f"{safe_base}/api/chat", json=payload)
+                if response.status_code == 404:
+                    hint = (
+                        f"Ollama is running, but {active_model} is not installed. "
+                        f"Run: ollama pull {active_model}"
+                    )
+                    return OfflineLlmDecision(spoken_reply=hint, raw_response="")
             response.raise_for_status()
             body: dict[str, Any] = response.json()
         finally:

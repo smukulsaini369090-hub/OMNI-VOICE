@@ -13,7 +13,17 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from core_hub.tls_certs import GeneratedCertBundle
 
-_CORE_HUB_DIR = Path(__file__).resolve().parents[1] / "core-hub"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_WORKSPACE_SRC_DIRS: tuple[Path, ...] = (
+    _REPO_ROOT / "shared-contracts",
+    _REPO_ROOT / "security-policy",
+    _REPO_ROOT / "audio-pipeline",
+    _REPO_ROOT / "core-hub",
+    _REPO_ROOT / "workers",
+    _REPO_ROOT / "mcp-adapters" / "windows",
+    _REPO_ROOT / "mcp-adapters" / "macos",
+    _REPO_ROOT / "mcp-adapters" / "linux",
+)
 _DEFAULT_OUT_DIR = Path("certs")
 _DEFAULT_VALID_DAYS = 365
 
@@ -21,9 +31,10 @@ __all__ = ["GeneratedCertBundle", "generate_dev_certs", "main"]
 
 
 def _tls_certs_module() -> Any:
-    hub_str = str(_CORE_HUB_DIR)
-    if hub_str not in sys.path:
-        sys.path.insert(0, hub_str)
+    for src_dir in reversed(_WORKSPACE_SRC_DIRS):
+        src_str = str(src_dir)
+        if src_str not in sys.path:
+            sys.path.insert(0, src_str)
     return importlib.import_module("core_hub.tls_certs")
 
 

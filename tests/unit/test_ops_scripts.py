@@ -463,6 +463,10 @@ async def test_build_windows_launcher_ps1_and_exe_self_check() -> None:
     script_text = ps1_path.read_text(encoding="utf-8")
     assert "Invoke-Expression" not in script_text
     assert "-EncodedCommand" not in script_text
+    assert "Start-Process" in script_text
+    assert "-PassThru" in script_text
+    assert ".ExitCode" in script_text
+    assert "& $OutputExe --check" not in script_text
     for pattern in _SECRET_PATTERNS:
         assert not pattern.search(script_text)
 
@@ -496,6 +500,7 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
     iss_text = iss_path.read_text(encoding="utf-8")
     for required_directive in (
         "PrivilegesRequired=lowest",
+        "RedirectionGuard=no",
         "x64compatible",
         "OutputBaseFilename=omni-voice-windows-setup-",
         "bootstrap_windows_install.ps1",
@@ -521,6 +526,9 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
     assert "--loopback-only" in boot_text
     assert "--no-tls" in boot_text
     assert "SkipCertTrust" in boot_text
+    assert "$global:LASTEXITCODE = 0" in boot_text
+    assert "Start-Process -FilePath $launcherExe" in boot_text
+    assert ".ExitCode" in boot_text
     for pattern in _SECRET_PATTERNS:
         assert not pattern.search(boot_text)
 
@@ -874,6 +882,107 @@ $found = Resolve-UvExecutable
     )
     assert data["path_has_expanded"] is True
     assert Path(str(data["found"])).resolve() == link_uv.resolve()
+
+
+def test_generate_dev_certs_runs_with_pythonpath_stripped(tmp_path: Path) -> None:
+    """Subprocess invocation without PYTHONPATH resolves all 8 workspace packages cleanly."""
+    script_path = REPO_ROOT / "scripts" / "generate_dev_certs.py"
+    out_dir = tmp_path / "clean_certs"
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}
+    }
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, str(script_path), "--out-dir", str(out_dir)],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert Path(payload["caCert"]).is_file()
+    assert Path(payload["serverCert"]).is_file()
+    assert Path(payload["serverKey"]).is_file()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows PowerShell bootstrap execution test requires win32",
+)
+def test_bootstrap_invoke_checked_native_resets_lastexitcode_and_logs_output(
+    tmp_path: Path,
+) -> None:
+    """Invoke-CheckedNative clears stale $LASTEXITCODE and captures failing stdout/stderr."""
+    ps1_path = REPO_ROOT / "scripts" / "bootstrap_windows_install.ps1"
+    log_path = tmp_path / "installer_bootstrap.log"
+    fail_cmd = tmp_path / "fail_native.cmd"
+    fail_cmd.write_text(
+        "@echo off\r\n"
+        "echo NATIVE_STDOUT_DIAGNOSTIC\r\n"
+        "echo NATIVE_STDERR_DIAGNOSTIC 1>&2\r\n"
+        "exit /b 42\r\n",
+        encoding="ascii",
+    )
+    ok_cmd = tmp_path / "ok_native.cmd"
+    ok_cmd.write_text("@echo off\r\necho NATIVE_OK\r\nexit /b 0\r\n", encoding="ascii")
+
+    harness_body = f"""
+$ErrorActionPreference = 'Stop'
+$bootstrapLog = '{log_path}'
+function Write-BootstrapLog {{
+    param([Parameter(Mandatory = $true)][string]$Message)
+    Add-Content -LiteralPath $bootstrapLog -Value $Message -Encoding UTF8
+}}
+
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '{ps1_path}', [ref]$tokens, [ref]$errors
+)
+if ($errors.Count -gt 0) {{ throw 'Parse error in bootstrap_windows_install.ps1' }}
+$funcs = $ast.FindAll({{
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Invoke-CheckedNative'
+}}, $true)
+foreach ($fn in $funcs) {{ . ([scriptblock]::Create($fn.Extent.Text)) }}
+
+$global:LASTEXITCODE = 99
+$okPassed = $true
+try {{
+    Invoke-CheckedNative -FilePath '{ok_cmd}' -FailureMessage 'ok_cmd should pass' -Quiet
+}} catch {{
+    $okPassed = $false
+}}
+
+$global:LASTEXITCODE = 0
+$failThrew = $false
+$failMsg = ''
+try {{
+    Invoke-CheckedNative -FilePath '{fail_cmd}' -FailureMessage 'fail_cmd failed' -Quiet
+}} catch {{
+    $failThrew = $true
+    $failMsg = $_.Exception.Message
+}}
+
+@{{
+    ok_passed = $okPassed
+    fail_threw = $failThrew
+    fail_msg = $failMsg
+}} | ConvertTo-Json -Compress
+"""
+    data = _run_bootstrap_ps_harness(tmp_path, "checked_native_harness.ps1", harness_body)
+    assert data["ok_passed"] is True, f"Stale LASTEXITCODE leaked: {data}"
+    assert data["fail_threw"] is True, f"Failing native command did not throw: {data}"
+    assert "42" in str(data["fail_msg"])
+    assert log_path.is_file(), "Failing native command must log to installer_bootstrap.log"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "NATIVE_STDOUT_DIAGNOSTIC" in log_text
+    assert "NATIVE_STDERR_DIAGNOSTIC" in log_text
 
 
 

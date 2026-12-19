@@ -238,21 +238,47 @@ function Invoke-CheckedNative {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$Arguments = @(),
         [Parameter(Mandatory = $true)][string]$FailureMessage,
-        [switch]$Quiet
+        [switch]$Quiet,
+        [switch]$NoCapture
     )
     $prevErrPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    $capturedLines = New-Object System.Collections.Generic.List[string]
     try {
-        if ($Quiet) {
-            & $FilePath @Arguments | Out-Null
+        if ($NoCapture) {
+            if ($Quiet) {
+                & $FilePath @Arguments | Out-Null
+            } else {
+                & $FilePath @Arguments
+            }
         } else {
-            & $FilePath @Arguments
+            $rawOutput = @(& $FilePath @Arguments 2>&1)
+            foreach ($entry in $rawOutput) {
+                $line = if ($entry -is [System.Management.Automation.ErrorRecord]) {
+                    $entry.ToString()
+                } else {
+                    [string]$entry
+                }
+                if (-not [string]::IsNullOrWhiteSpace($line)) {
+                    $capturedLines.Add($line.TrimEnd())
+                    if (-not $Quiet) {
+                        Write-Host $line
+                    }
+                }
+            }
         }
-        $rc = $LASTEXITCODE
+        $rc = $global:LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevErrPref
     }
     if ($rc -ne 0) {
+        if ($capturedLines.Count -gt 0) {
+            Write-BootstrapLog "Native output from '$FilePath' (exit code $rc):"
+            foreach ($capLine in $capturedLines) {
+                Write-BootstrapLog ("  " + $capLine)
+            }
+        }
         throw "$FailureMessage (exit code $rc)."
     }
 }
@@ -348,7 +374,7 @@ try {
         if ($null -ne $certutilCmd) {
             Write-BootstrapLog "Trusting OMNI-VOICE local CA certificate for browser padlock (click Yes if Windows prompts)..."
             try {
-                Invoke-CheckedNative -FilePath $certutilCmd.Source -Arguments @("-user", "-addstore", "Root", $caCertPath) -FailureMessage "Local CA trust declined"
+                Invoke-CheckedNative -FilePath $certutilCmd.Source -Arguments @("-user", "-addstore", "Root", $caCertPath) -FailureMessage "Local CA trust declined" -NoCapture
             } catch {
                 Write-BootstrapLog "Skipped local CA trust prompt; switching default launch to browser-friendly HTTP (--loopback-only --no-tls)."
                 $launchExtraArgs = @("--loopback-only", "--no-tls")
@@ -359,7 +385,10 @@ try {
     $launcherExe = Join-Path $RepoRoot "OMNI-VOICE.exe"
     if (Test-Path -LiteralPath $launcherExe -PathType Leaf) {
         Write-BootstrapLog "[6/6] Verifying OMNI-VOICE.exe launcher..."
-        Invoke-CheckedNative -FilePath $launcherExe -Arguments @("--check") -FailureMessage "OMNI-VOICE.exe --check failed"
+        $checkProc = Start-Process -FilePath $launcherExe -ArgumentList "--check" -WorkingDirectory $RepoRoot -Wait -PassThru -ErrorAction Stop
+        if ($checkProc.ExitCode -ne 0) {
+            throw "OMNI-VOICE.exe --check failed (exit code $($checkProc.ExitCode))."
+        }
         if (-not $NoLaunch) {
             Write-BootstrapLog "Launching OMNI-VOICE System Tray & Setup Wizard..."
             if ($launchExtraArgs.Count -gt 0) {

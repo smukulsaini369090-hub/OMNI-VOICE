@@ -79,9 +79,9 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutputExe -PathType Le
     throw "csc.exe compilation failed with exit code $LASTEXITCODE."
 }
 
-& $OutputExe --check
-if ($LASTEXITCODE -ne 0) {
-    throw "Compiled launcher '$OutputExe' failed self-check (--check)."
+$checkProc = Start-Process -FilePath $OutputExe -ArgumentList "--check" -WorkingDirectory $RepoRoot -Wait -PassThru -ErrorAction Stop
+if ($checkProc.ExitCode -ne 0) {
+    throw "Compiled launcher '$OutputExe' failed self-check (--check, exit code $($checkProc.ExitCode))."
 }
 
 Write-Output "Built native Windows GUI launcher cleanly: $OutputExe"
