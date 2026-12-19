@@ -1374,8 +1374,42 @@ class DesktopAudioEngine:
         *,
         input_device: str | int | None = None,
         output_device: str | int | None = None,
+        probe_before_close: bool = True,
     ) -> None:
         """Restart desktop audio streams cleanly targeting updated input/output devices."""
+        if probe_before_close and (
+            self._uses_real_portaudio
+            or self._rate_checker_in is not None
+            or self._rate_checker_out is not None
+        ):
+            target_in = input_device if input_device is not None else self._config.input_device
+            target_out = output_device if output_device is not None else self._config.output_device
+            if self._uses_real_portaudio or self._rate_checker_in is not None:
+                in_idx, in_default_sr = (
+                    resolve_device_index(target_in, kind="input")
+                    if self._uses_real_portaudio
+                    else (target_in, INPUT_SAMPLE_RATE)
+                )
+                probe_openable_stream_settings(
+                    device=in_idx,
+                    kind="input",
+                    preferred_rate=INPUT_SAMPLE_RATE,
+                    device_default_rate=in_default_sr,
+                    check_input_fn=self._rate_checker_in,
+                )
+            if self._uses_real_portaudio or self._rate_checker_out is not None:
+                out_idx, out_default_sr = (
+                    resolve_device_index(target_out, kind="output")
+                    if self._uses_real_portaudio
+                    else (target_out, OUTPUT_SAMPLE_RATE)
+                )
+                probe_openable_stream_settings(
+                    device=out_idx,
+                    kind="output",
+                    preferred_rate=OUTPUT_SAMPLE_RATE,
+                    device_default_rate=out_default_sr,
+                    check_output_fn=self._rate_checker_out,
+                )
         self._want_running = False
         self._cancel_stability_task()
         if self._recovery_task is not None:

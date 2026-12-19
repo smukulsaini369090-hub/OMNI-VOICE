@@ -223,10 +223,11 @@ class AccessibilitySettingsRecord:
 
 @dataclass(frozen=True, slots=True)
 class AudioDefaultsRecord:
-    """Persisted preferred desktop microphone and speaker device names."""
+    """Persisted preferred desktop microphone, speaker, and auto-switch policy."""
 
     input_device: str | None = None
     output_device: str | None = None
+    auto_switch_policy: Literal["auto", "ask"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1280,9 +1281,16 @@ class AsyncSQLiteMemoryStore:
                         if isinstance(raw_out, str) and raw_out.strip()
                         else None
                     )
+                    raw_pol = parsed_aud.get("autoSwitchPolicy")
+                    pol_val: Literal["auto", "ask"] | None = None
+                    if raw_pol == "auto":
+                        pol_val = "auto"
+                    elif raw_pol == "ask":
+                        pol_val = "ask"
                     audio_def_rec = AudioDefaultsRecord(
                         input_device=in_val,
                         output_device=out_val,
+                        auto_switch_policy=pol_val,
                     )
             except ValueError:
                 audio_def_rec = AudioDefaultsRecord()
@@ -1466,8 +1474,9 @@ class AsyncSQLiteMemoryStore:
         *,
         input_device: str | None = None,
         output_device: str | None = None,
+        auto_switch_policy: Literal["auto", "ask"] | None = None,
     ) -> AudioDefaultsRecord:
-        """Persist preferred input microphone and output speaker device names."""
+        """Persist preferred input microphone, output speaker, and hot-plug policy."""
         clean_in = (
             sanitize_plain_text(input_device, max_chars=160).strip()
             if input_device is not None and input_device.strip()
@@ -1478,11 +1487,24 @@ class AsyncSQLiteMemoryStore:
             if output_device is not None and output_device.strip()
             else None
         )
+        clean_pol: Literal["auto", "ask"] | None = None
+        if auto_switch_policy is not None:
+            if auto_switch_policy not in {"auto", "ask"}:
+                raise ValueError("auto_switch_policy must be 'auto' or 'ask'")
+            clean_pol = auto_switch_policy
         await self._upsert_setting_json(
             "audio_defaults",
-            {"inputDevice": clean_in, "outputDevice": clean_out},
+            {
+                "inputDevice": clean_in,
+                "outputDevice": clean_out,
+                "autoSwitchPolicy": clean_pol,
+            },
         )
-        return AudioDefaultsRecord(input_device=clean_in, output_device=clean_out)
+        return AudioDefaultsRecord(
+            input_device=clean_in,
+            output_device=clean_out,
+            auto_switch_policy=clean_pol,
+        )
 
     async def reset_operator_settings(
         self,

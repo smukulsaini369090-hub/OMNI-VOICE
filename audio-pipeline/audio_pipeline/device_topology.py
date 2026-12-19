@@ -102,6 +102,50 @@ _EXTERNAL_TOKENS: Final[tuple[str, ...]] = (
 )
 
 
+_VIRTUAL_OR_MONITOR_TOKENS: Final[tuple[str, ...]] = (
+    "hdmi",
+    "displayport",
+    "dp audio",
+    "nvidia high definition",
+    "vb-cable",
+    "vb-audio",
+    "voicemeeter",
+    "virtual audio",
+    "virtual cable",
+    "cable input",
+    "cable output",
+    "null sink",
+    "obs virtual",
+    "stereo mix",
+)
+_USB_AUDIO_TOKENS: Final[tuple[str, ...]] = (
+    "usb",
+    "yeti",
+    "fifine",
+    "hyperx",
+    "maono",
+    "rode",
+    "blue snowball",
+    "shure mv",
+    "elgato wave",
+    "webcam",
+    "scarlett",
+    "focusrite",
+    "behringer",
+    "umc",
+    "usb-c dac",
+    "usb dac",
+    "dac audio",
+)
+_HEADPHONE_WORD_TOKENS: Final[tuple[str, ...]] = (
+    "headphone",
+    "headset",
+    "earphone",
+    "earbud",
+    "earbuds",
+)
+
+
 class EndpointKind(StrEnum):
     """Normalized physical/transport audio endpoint classification."""
 
@@ -113,6 +157,75 @@ class EndpointKind(StrEnum):
     HEADPHONE_BT_A2DP = "bluetooth_a2dp"
     BLUETOOTH_HFP = "bluetooth_hfp"
     HEADPHONE_BT_HFP = "bluetooth_hfp"
+
+
+class PeripheralClass(StrEnum):
+    """High-level plug-and-play peripheral category for auto-routing policy."""
+
+    USB_HEADSET = "usb_headset"
+    USB_MICROPHONE = "usb_microphone"
+    USB_SPEAKER_OR_DAC = "usb_speaker_or_dac"
+    WIRED_HEADSET_OR_HEADPHONES = "wired_headset_or_headphones"
+    BLUETOOTH_HEADSET = "bluetooth_headset"
+    INTERNAL_BUILTIN = "internal_builtin"
+    VIRTUAL_OR_MONITOR = "virtual_or_monitor"
+
+
+def classify_peripheral(
+    name: str,
+    *,
+    direction: Literal["output", "input"] = "output",
+    form_factor: int | None = None,
+    enumerator: str | None = None,
+    instance_id: str | None = None,
+    has_matching_peer: bool = False,
+) -> PeripheralClass:
+    """Classify an audio endpoint into a plug-and-play peripheral category."""
+    low = name.strip().lower()
+    enum_low = (enumerator or "").strip().lower()
+    inst_low = (instance_id or "").strip().lower()
+
+    if any(tok in low for tok in _VIRTUAL_OR_MONITOR_TOKENS):
+        return PeripheralClass.VIRTUAL_OR_MONITOR
+
+    is_explicit_usb = (
+        "usbaudio" in enum_low
+        or "usb" in enum_low
+        or "usb" in inst_low
+        or "usb" in low
+    )
+    is_usb = is_explicit_usb or any(tok in low for tok in _USB_AUDIO_TOKENS)
+    is_bluetooth = (
+        "bthenum" in enum_low
+        or "bthhfenum" in enum_low
+        or "bthenum" in inst_low
+        or "bthhfenum" in inst_low
+        or "bthhfpaudio" in inst_low
+        or "0000110b" in inst_low
+        or any(tok in low for tok in _HFP_TOKENS)
+        or (not is_explicit_usb and any(tok in low for tok in _BT_TOKENS))
+    )
+    if is_bluetooth:
+        return PeripheralClass.BLUETOOTH_HEADSET
+
+    has_headphone_word = any(tok in low for tok in _HEADPHONE_WORD_TOKENS) or form_factor in {3, 5}
+    if is_usb:
+        if has_matching_peer or has_headphone_word:
+            return PeripheralClass.USB_HEADSET
+        if direction == "input":
+            return PeripheralClass.USB_MICROPHONE
+        return PeripheralClass.USB_SPEAKER_OR_DAC
+
+    if has_headphone_word:
+        return PeripheralClass.WIRED_HEADSET_OR_HEADPHONES
+
+    if _is_built_in_name(name, enumerator=enumerator, instance_id=instance_id):
+        return PeripheralClass.INTERNAL_BUILTIN
+
+    if direction == "input" and any(tok in low for tok in ("mic", "microphone")):
+        return PeripheralClass.INTERNAL_BUILTIN
+
+    return PeripheralClass.INTERNAL_BUILTIN
 
 
 def _compute_container_key(name: str) -> str:
@@ -163,6 +276,7 @@ class AudioEndpointInfo:
     enumerator: str | None = None
     container_key: str = ""
     portaudio_index: int | None = None
+    peripheral_class: PeripheralClass = PeripheralClass.INTERNAL_BUILTIN
 
     def __init__(
         self,
@@ -177,6 +291,7 @@ class AudioEndpointInfo:
         enumerator: str | None = None,
         container_key: str = "",
         portaudio_index: int | None = None,
+        peripheral_class: PeripheralClass | None = None,
         *,
         endpoint_key: str | None = None,
         device_name: str | None = None,
@@ -189,6 +304,16 @@ class AudioEndpointInfo:
             else bool(is_built_in)
         )
         resolved_container = container_key or _compute_container_key(resolved_name)
+        resolved_pclass = (
+            classify_peripheral(
+                resolved_name,
+                direction=direction,
+                form_factor=form_factor,
+                enumerator=enumerator,
+            )
+            if peripheral_class is None
+            else peripheral_class
+        )
         object.__setattr__(self, "endpoint_id", resolved_id)
         object.__setattr__(self, "name", resolved_name)
         object.__setattr__(self, "kind", kind)
@@ -200,6 +325,7 @@ class AudioEndpointInfo:
         object.__setattr__(self, "enumerator", enumerator)
         object.__setattr__(self, "container_key", resolved_container)
         object.__setattr__(self, "portaudio_index", portaudio_index)
+        object.__setattr__(self, "peripheral_class", resolved_pclass)
 
     @property
     def is_headphone(self) -> bool:
@@ -208,6 +334,17 @@ class AudioEndpointInfo:
             EndpointKind.WIRED_HEADPHONE,
             EndpointKind.BLUETOOTH_A2DP,
             EndpointKind.BLUETOOTH_HFP,
+        }
+
+    @property
+    def is_hotplug_peripheral(self) -> bool:
+        """Return True for external real peripherals eligible for plug-and-play switching."""
+        return self.peripheral_class in {
+            PeripheralClass.USB_HEADSET,
+            PeripheralClass.USB_MICROPHONE,
+            PeripheralClass.USB_SPEAKER_OR_DAC,
+            PeripheralClass.WIRED_HEADSET_OR_HEADPHONES,
+            PeripheralClass.BLUETOOTH_HEADSET,
         }
 
     @property
@@ -238,6 +375,9 @@ class TopologyEvent:
     recommended_output: AudioEndpointInfo | None = None
     recommended_input_name: str | None = None
     previous_endpoint: AudioEndpointInfo | None = None
+    peripheral_class: str = ""
+    recommended_input: AudioEndpointInfo | None = None
+    paired_endpoints: tuple[AudioEndpointInfo, ...] = ()
 
 
 @contextmanager
@@ -661,11 +801,103 @@ class TopologyMonitor:
         self._lock = threading.Lock()
         self._initialized = False
         self._known_outputs: dict[str, AudioEndpointInfo] = {}
+        self._known_inputs: dict[str, AudioEndpointInfo] = {}
         self._pending_connects: dict[str, tuple[float, AudioEndpointInfo]] = {}
+        self._pending_input_connects: dict[str, tuple[float, AudioEndpointInfo]] = {}
         self._active_endpoints: tuple[AudioEndpointInfo, ...] = ()
         self._last_default_key: str | None = None
         self._running = False
         self._task: asyncio.Task[None] | None = None
+
+    @staticmethod
+    def _select_fallback_input(
+        inputs: Sequence[AudioEndpointInfo],
+        *,
+        protect_audio_quality: bool = True,
+    ) -> AudioEndpointInfo | None:
+        return select_preferred_input_for_output(
+            inputs,
+            None,
+            protect_audio_quality=protect_audio_quality,
+        )
+
+    @staticmethod
+    def _select_preferred_peripheral(
+        outputs: Sequence[AudioEndpointInfo],
+        inputs: Sequence[AudioEndpointInfo],
+        *,
+        protect_audio_quality: bool = True,
+    ) -> tuple[AudioEndpointInfo | None, AudioEndpointInfo | None, str]:
+        out_keys = {ep.container_key for ep in outputs if ep.container_key}
+        in_keys = {ep.container_key for ep in inputs if ep.container_key}
+        paired_keys = out_keys & in_keys
+
+        # Prioritize USB / wired headsets and Bluetooth A2DP over standalone speakers/mics.
+        if outputs:
+            hp_out = select_preferred_headphone(
+                outputs,
+                protect_audio_quality=protect_audio_quality,
+            )
+            if hp_out is not None:
+                is_paired = hp_out.container_key in paired_keys
+                pclass = classify_peripheral(
+                    hp_out.name,
+                    direction="output",
+                    form_factor=hp_out.form_factor,
+                    enumerator=hp_out.enumerator,
+                    has_matching_peer=is_paired,
+                )
+                matched_in = next(
+                    (
+                        ep
+                        for ep in inputs
+                        if ep.container_key == hp_out.container_key
+                        and (not protect_audio_quality or ep.kind != EndpointKind.BLUETOOTH_HFP)
+                    ),
+                    None,
+                )
+                if (
+                    matched_in is None
+                    and is_paired
+                    and (not protect_audio_quality or hp_out.kind != EndpointKind.BLUETOOTH_A2DP)
+                ):
+                    matched_in = next(
+                        (ep for ep in inputs if ep.container_key == hp_out.container_key),
+                        None,
+                    )
+                return hp_out, matched_in, pclass.value
+
+            usb_spks = [
+                ep
+                for ep in outputs
+                if ep.peripheral_class == PeripheralClass.USB_SPEAKER_OR_DAC
+            ]
+            if usb_spks:
+                chosen_spk = usb_spks[0]
+                matched_in = next(
+                    (ep for ep in inputs if ep.container_key == chosen_spk.container_key),
+                    None,
+                )
+                if matched_in is not None:
+                    return chosen_spk, matched_in, PeripheralClass.USB_HEADSET.value
+                return chosen_spk, None, PeripheralClass.USB_SPEAKER_OR_DAC.value
+
+        if inputs:
+            usb_mics = [
+                ep
+                for ep in inputs
+                if ep.peripheral_class
+                in {PeripheralClass.USB_MICROPHONE, PeripheralClass.USB_HEADSET}
+            ]
+            if usb_mics:
+                return None, usb_mics[0], PeripheralClass.USB_MICROPHONE.value
+            non_hfp = [ep for ep in inputs if ep.kind != EndpointKind.BLUETOOTH_HFP]
+            if non_hfp:
+                return None, non_hfp[0], non_hfp[0].peripheral_class.value
+            if not protect_audio_quality:
+                return None, inputs[0], inputs[0].peripheral_class.value
+
+        return None, None, ""
 
     @property
     def active_endpoints(self) -> tuple[AudioEndpointInfo, ...]:
@@ -690,15 +922,23 @@ class TopologyMonitor:
         now = self._clock_fn() if now_monotonic is None else float(now_monotonic)
         current_list = tuple(self._enumerate_fn())
         current_map = {ep.endpoint_key: ep for ep in current_list}
+        current_inputs: tuple[AudioEndpointInfo, ...] = ()
+        current_input_map: dict[str, AudioEndpointInfo] = {}
+        if self._enumerate_inputs_fn is not None:
+            with contextlib.suppress(Exception):
+                current_inputs = tuple(self._enumerate_inputs_fn())
+                current_input_map = {ep.endpoint_key: ep for ep in current_inputs}
 
         events: list[TopologyEvent] = []
-        pending_batch: list[AudioEndpointInfo] = []
+        pending_out_batch: list[AudioEndpointInfo] = []
+        pending_in_batch: list[AudioEndpointInfo] = []
 
         with self._lock:
             self._active_endpoints = current_list
             if not self._initialized:
                 self._initialized = True
                 self._known_outputs = dict(current_map)
+                self._known_inputs = dict(current_input_map)
                 self._last_default_key = next(
                     (ep.endpoint_key for ep in current_list if ep.is_default),
                     None,
@@ -708,6 +948,9 @@ class TopologyMonitor:
             for pending_key in list(self._pending_connects.keys()):
                 if pending_key not in current_map:
                     self._pending_connects.pop(pending_key, None)
+            for pending_in_key in list(self._pending_input_connects.keys()):
+                if pending_in_key not in current_input_map:
+                    self._pending_input_connects.pop(pending_in_key, None)
 
             for known_key in list(self._known_outputs.keys()):
                 if known_key not in current_map:
@@ -719,12 +962,40 @@ class TopologyMonitor:
                             active_endpoints=current_list,
                             timestamp_monotonic=now,
                             recommended_output=select_preferred_speaker(current_list),
+                            recommended_input=self._select_fallback_input(
+                                current_inputs,
+                                protect_audio_quality=self._protect_audio_quality,
+                            ),
+                            peripheral_class=removed.peripheral_class.value,
                         )
                     )
 
+            for known_in_key in list(self._known_inputs.keys()):
+                if known_in_key not in current_input_map:
+                    removed_in = self._known_inputs.pop(known_in_key)
+                    fallback_in = self._select_fallback_input(
+                        current_inputs,
+                        protect_audio_quality=self._protect_audio_quality,
+                    )
+                    if removed_in.is_hotplug_peripheral:
+                        events.append(
+                            TopologyEvent(
+                                event_type="disconnected",
+                                endpoint=removed_in,
+                                active_endpoints=current_list,
+                                timestamp_monotonic=now,
+                                recommended_output=select_preferred_speaker(current_list),
+                                recommended_input=fallback_in,
+                                recommended_input_name=(
+                                    fallback_in.name if fallback_in is not None else None
+                                ),
+                                peripheral_class=removed_in.peripheral_class.value,
+                            )
+                        )
+
             for key, ep in current_map.items():
                 if key not in self._known_outputs:
-                    if ep.is_headphone:
+                    if ep.is_headphone or ep.is_hotplug_peripheral:
                         if key in self._pending_connects:
                             first_seen, _prev_ep = self._pending_connects[key]
                             self._pending_connects[key] = (first_seen, ep)
@@ -735,14 +1006,36 @@ class TopologyMonitor:
                 else:
                     self._known_outputs[key] = ep
 
-            if self._pending_connects and any(
+            for key, in_ep in current_input_map.items():
+                if key not in self._known_inputs:
+                    if in_ep.is_hotplug_peripheral:
+                        if key in self._pending_input_connects:
+                            first_seen, _prev_in = self._pending_input_connects[key]
+                            self._pending_input_connects[key] = (first_seen, in_ep)
+                        else:
+                            self._pending_input_connects[key] = (now, in_ep)
+                    else:
+                        self._known_inputs[key] = in_ep
+                else:
+                    self._known_inputs[key] = in_ep
+
+            out_ready = bool(self._pending_connects) and any(
                 (now - first_seen) >= self._debounce_s
                 for first_seen, _ep in self._pending_connects.values()
-            ):
-                pending_batch = [ep for _first, ep in self._pending_connects.values()]
+            )
+            in_ready = bool(self._pending_input_connects) and any(
+                (now - first_seen) >= self._debounce_s
+                for first_seen, _ep in self._pending_input_connects.values()
+            )
+            if out_ready or in_ready:
+                pending_out_batch = [ep for _first, ep in self._pending_connects.values()]
+                pending_in_batch = [ep for _first, ep in self._pending_input_connects.values()]
                 self._pending_connects.clear()
-                for ep in pending_batch:
+                self._pending_input_connects.clear()
+                for ep in pending_out_batch:
                     self._known_outputs[ep.endpoint_key] = ep
+                for in_ep in pending_in_batch:
+                    self._known_inputs[in_ep.endpoint_key] = in_ep
 
             new_default_key = next(
                 (ep.endpoint_key for ep in current_list if ep.is_default),
@@ -750,33 +1043,36 @@ class TopologyMonitor:
             )
             default_shifted = new_default_key != self._last_default_key
             self._last_default_key = new_default_key
-            has_pending_connects = bool(self._pending_connects)
+            has_pending_connects = bool(self._pending_connects or self._pending_input_connects)
 
-        if pending_batch:
-            chosen = select_preferred_headphone(
-                pending_batch,
+        if pending_out_batch or pending_in_batch:
+            chosen_out, chosen_in, pclass = self._select_preferred_peripheral(
+                pending_out_batch,
+                pending_in_batch,
                 protect_audio_quality=self._protect_audio_quality,
             )
-            if chosen is not None:
-                rec_input: str | None = None
-                if self._enumerate_inputs_fn is not None:
-                    with contextlib.suppress(Exception):
-                        inputs = self._enumerate_inputs_fn()
-                        inp_ep = select_preferred_input_for_output(
-                            inputs,
-                            chosen,
-                            protect_audio_quality=self._protect_audio_quality,
-                        )
-                        if inp_ep is not None:
-                            rec_input = inp_ep.name
+            primary_ep = chosen_out or chosen_in
+            if primary_ep is not None:
+                rec_input_ep = chosen_in
+                if rec_input_ep is None and chosen_out is not None and current_inputs:
+                    rec_input_ep = select_preferred_input_for_output(
+                        current_inputs,
+                        chosen_out,
+                        protect_audio_quality=self._protect_audio_quality,
+                    )
                 events.append(
                     TopologyEvent(
                         event_type="connected",
-                        endpoint=chosen,
+                        endpoint=primary_ep,
                         active_endpoints=current_list,
                         timestamp_monotonic=now,
-                        recommended_output=chosen,
-                        recommended_input_name=rec_input,
+                        recommended_output=chosen_out,
+                        recommended_input=rec_input_ep,
+                        recommended_input_name=(
+                            rec_input_ep.name if rec_input_ep is not None else None
+                        ),
+                        peripheral_class=pclass,
+                        paired_endpoints=tuple(pending_out_batch + pending_in_batch),
                     )
                 )
         elif (

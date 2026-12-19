@@ -29,7 +29,7 @@ from audio_pipeline import (
     select_preferred_input_for_output,
     select_preferred_speaker,
 )
-from core_hub.config import HubSettings
+from core_hub.config import AudioAutoSwitchPolicy, HubSettings
 from pydantic import ValidationError
 
 
@@ -714,6 +714,7 @@ async def test_topology_monitor_poll_loop_unplug_restores_without_self_cancellat
             sqlite_db_path=p / "m.db",
             audit_log_path=p / "a.jsonl",
             audio_profile=AudioProfile.LAPTOP_ECHO_SAFE,
+            audio_auto_switch_policy=AudioAutoSwitchPolicy.ASK,
         )
         orch = OmniOrchestrator(settings=settings)
         await orch.start(connect_live=False)

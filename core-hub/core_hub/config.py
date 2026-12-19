@@ -39,6 +39,13 @@ class ListeningMode(StrEnum):
     WAKE_WORD = "wake_word"
 
 
+class AudioAutoSwitchPolicy(StrEnum):
+    """Plug-and-play hot-plug audio switching behavior."""
+
+    AUTO = "auto"
+    ASK = "ask"
+
+
 def detect_host_platform() -> OsPlatform:
     """Detect the current host OS mapped to canonical OsPlatform enum."""
     if sys.platform.startswith("win"):
@@ -236,6 +243,9 @@ class HubSettings(BaseModel):
     dictation_max_chars: int = Field(default=1000, ge=100, le=2000)
     enable_hinglish_tier2_voice_confirm: bool = Field(default=True)
     bluetooth_protect_audio_quality: bool = Field(default=True)
+    audio_auto_switch_policy: AudioAutoSwitchPolicy = Field(
+        default=AudioAutoSwitchPolicy.AUTO
+    )
     headphone_confirmation_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
     vision_stream_fps: float = Field(default=1.0, gt=0.1, le=2.0)
     vision_max_dimension_px: int = Field(default=1024, ge=320, le=1280)
@@ -433,6 +443,9 @@ class HubSettings(BaseModel):
         bt_protect_quality = _parse_bool_env(
             os.environ.get("OMNI_BLUETOOTH_PROTECT_AUDIO_QUALITY"), True
         )
+        auto_switch_raw = (
+            os.environ.get("OMNI_AUDIO_AUTO_SWITCH") or AudioAutoSwitchPolicy.AUTO.value
+        ).strip().lower()
         headphone_timeout_s = float(
             _env_or_default("OMNI_HEADPHONE_CONFIRMATION_TIMEOUT_S", "20.0")
         )
@@ -501,6 +514,7 @@ class HubSettings(BaseModel):
             dictation_max_chars=dict_max,
             enable_hinglish_tier2_voice_confirm=hinglish_t2,
             bluetooth_protect_audio_quality=bt_protect_quality,
+            audio_auto_switch_policy=AudioAutoSwitchPolicy(auto_switch_raw),
             headphone_confirmation_timeout_s=headphone_timeout_s,
             vision_stream_fps=vision_stream_fps,
             vision_max_dimension_px=vision_max_dim,

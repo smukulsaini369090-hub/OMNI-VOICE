@@ -18,7 +18,7 @@ from audio_pipeline import (
     EndpointKind,
     TopologyEvent,
 )
-from core_hub.config import AudioProfile, HubSettings, ListeningMode
+from core_hub.config import AudioAutoSwitchPolicy, AudioProfile, HubSettings, ListeningMode
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import LocalInProcessTransport, McpRouter
 from core_hub.memory_store import AsyncSQLiteMemoryStore
@@ -87,6 +87,7 @@ def _build_orchestrator(
         audit_log_path=tmp_path / "actions.jsonl",
         host_platform=OsPlatform.WINDOWS,
         audio_profile=AudioProfile.LAPTOP_ECHO_SAFE,
+        audio_auto_switch_policy=AudioAutoSwitchPolicy.ASK,
         headphone_confirmation_timeout_s=20.0,
     )
     nonce_mgr = NonceManager(clock=active_clock, wall_clock=active_clock)

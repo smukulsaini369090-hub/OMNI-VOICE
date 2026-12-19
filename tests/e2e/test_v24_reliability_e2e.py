@@ -48,7 +48,13 @@ from audio_pipeline import (
     desktop_audio as desktop_audio_mod,
 )
 from core_hub.app import create_app
-from core_hub.config import AudioProfile, HubSettings, ListeningMode, detect_host_platform
+from core_hub.config import (
+    AudioAutoSwitchPolicy,
+    AudioProfile,
+    HubSettings,
+    ListeningMode,
+    detect_host_platform,
+)
 from core_hub.key_manager import ApiKeyManager, KeyProbeOutcome
 from core_hub.live_client import LiveSessionClient
 from core_hub.mcp_router import LocalInProcessTransport, McpRouter
@@ -460,6 +466,7 @@ class ReliabilityE2EHarness:
     tmp_path: Path
     clock: MutableClock = field(default_factory=MutableClock)
     audio_profile: AudioProfile = AudioProfile.LAPTOP_ECHO_SAFE
+    audio_auto_switch_policy: AudioAutoSwitchPolicy = AudioAutoSwitchPolicy.ASK
     listening_mode: ListeningMode = ListeningMode.DIRECT_TALK
     local_only: bool = False
     bluetooth_protect_audio_quality: bool = True
@@ -483,6 +490,7 @@ class ReliabilityE2EHarness:
             self.tmp_path,
             local_only_mode=self.local_only,
             audio_profile=self.audio_profile,
+            audio_auto_switch_policy=self.audio_auto_switch_policy,
             listening_mode=self.listening_mode,
             bluetooth_protect_audio_quality=self.bluetooth_protect_audio_quality,
             headphone_confirmation_timeout_s=self.headphone_confirmation_timeout_s,

@@ -31,12 +31,14 @@ from audio_pipeline import (
     BargeInFsm,
     EndpointKind,
     OpenWakeWordOnnxBackend,
+    PeripheralClass,
     RingBufferPCM,
     SileroOnnxVadBackend,
     TopologyEvent,
     VadDetector,
     VoiceState,
     WakeWordEngine,
+    classify_peripheral,
     pcm16_rms,
     select_preferred_speaker,
     silence_frame,
@@ -69,7 +71,12 @@ from workers.focus_guard import FocusGuard
 from workers.notification_triage import NotificationTriageWorker, RawNotification
 from workers.scheduler import ReminderFireEvent, ReminderSchedulerWorker
 
-from core_hub.config import AudioProfile, HubSettings, ListeningMode
+from core_hub.config import (
+    AudioAutoSwitchPolicy,
+    AudioProfile,
+    HubSettings,
+    ListeningMode,
+)
 from core_hub.hub_tools import (
     build_live_function_declaration,
     compile_hub_live_declarations,
@@ -498,8 +505,15 @@ class OmniOrchestrator:
         self._active_output_device_name: str | None = None
         self._active_output_endpoint_key: str | None = None
         self._active_output_kind: EndpointKind | None = None
+        self._active_input_device_name: str | None = settings.input_device
+        self._active_input_endpoint_key: str | None = None
+        self._active_input_kind: EndpointKind | None = None
         self._pinned_speaker_name: str | None = None
         self._pinned_speaker_key: str | None = None
+        self._previous_audio_snapshot: dict[str, Any] | None = None
+        self._last_auto_switch_notice: dict[str, Any] | None = None
+        self._suppressed_auto_switch_keys: set[str] = set()
+        self._audio_auto_switch_policy: AudioAutoSwitchPolicy = settings.audio_auto_switch_policy
         self._mic_suppressed_until_monotonic: float = 0.0
         self._headphone_timeout_handle: asyncio.TimerHandle | None = None
         self._receive_task: asyncio.Task[None] | None = None
@@ -707,6 +721,16 @@ class OmniOrchestrator:
     def audio_profile(self) -> AudioProfile:
         """Return active speaker/headphone AEC duplex profile."""
         return self._audio_profile
+
+    @property
+    def audio_auto_switch_policy(self) -> AudioAutoSwitchPolicy:
+        """Return active hot-plug switching policy (auto vs ask)."""
+        return self._audio_auto_switch_policy
+
+    @property
+    def mic_uplink_suppressed(self) -> bool:
+        """Return True while transient click/pop mic settling gate is active."""
+        return self._now_monotonic() < self._mic_suppressed_until_monotonic
 
     @property
     def listening_mode(self) -> ListeningMode:
@@ -1104,6 +1128,17 @@ class OmniOrchestrator:
                 return dev_name
         return self._active_output_device_name or self._pinned_speaker_name
 
+    def _resolve_active_input_device_name(self) -> str | None:
+        if self._desktop_audio_engine is not None:
+            dev_name = getattr(self._desktop_audio_engine, "current_input_device_name", None)
+            if isinstance(dev_name, str) and dev_name.strip():
+                return dev_name
+            cfg = getattr(self._desktop_audio_engine, "config", None)
+            cfg_in = getattr(cfg, "input_device", None) if cfg is not None else None
+            if isinstance(cfg_in, str) and cfg_in.strip():
+                return cfg_in.strip()
+        return self._active_input_device_name
+
     def set_desktop_audio_engine(self, engine: Any | None) -> None:
         """Attach DesktopAudioEngine for headphone hot-plug pinning and device switching."""
         self._desktop_audio_engine = engine
@@ -1113,6 +1148,12 @@ class OmniOrchestrator:
                 self._active_output_device_name = cur_dev
                 if self._pinned_speaker_name is None:
                     self._pinned_speaker_name = cur_dev
+            cur_in = getattr(engine, "current_input_device_name", None)
+            if not (isinstance(cur_in, str) and cur_in.strip()):
+                cfg = getattr(engine, "config", None)
+                cur_in = getattr(cfg, "input_device", None) if cfg is not None else None
+            if isinstance(cur_in, str) and cur_in.strip():
+                self._active_input_device_name = cur_in.strip()
 
     def _now_monotonic(self) -> float:
         if time.monotonic is not _stdlib_time.monotonic:
@@ -1240,6 +1281,8 @@ class OmniOrchestrator:
             "listeningMode": self._listening_mode.value,
             "wakePhrase": self.wake_phrase,
             "audioProfile": self._audio_profile.value,
+            "audioAutoSwitchPolicy": self._audio_auto_switch_policy.value,
+            "bluetoothProtectAudioQuality": bool(self._settings.bluetooth_protect_audio_quality),
             "muted": self._acoustic_frontend.muted,
             "paused": self._paused,
             "rms": round(self._last_input_rms, 1),
@@ -1248,6 +1291,12 @@ class OmniOrchestrator:
             "pendingTier2": tier2_payload,
             "pendingHeadphoneSwitch": hp_payload,
             "activeOutputDevice": self._resolve_active_output_device_name(),
+            "activeInputDevice": self._resolve_active_input_device_name(),
+            "lastAudioSwitch": (
+                dict(self._last_auto_switch_notice)
+                if self._last_auto_switch_notice is not None
+                else None
+            ),
             "activeReminders": list(self._active_reminders_cache),
             "ringingReminder": (
                 dict(self._ringing_reminder_cache)
@@ -1295,6 +1344,19 @@ class OmniOrchestrator:
         self._audio_profile = parsed
         self._echo_safe_streak = 0
         self._acoustic_frontend.set_audio_profile(parsed.value)
+        self.emit_state_snapshot()
+        return parsed
+
+    def set_audio_auto_switch_policy(
+        self, policy: AudioAutoSwitchPolicy | str
+    ) -> AudioAutoSwitchPolicy:
+        """Update plug-and-play audio auto-switching policy ('auto' or 'ask')."""
+        parsed = (
+            policy
+            if isinstance(policy, AudioAutoSwitchPolicy)
+            else AudioAutoSwitchPolicy(policy.strip().lower())
+        )
+        self._audio_auto_switch_policy = parsed
         self.emit_state_snapshot()
         return parsed
 
@@ -1398,17 +1460,19 @@ class OmniOrchestrator:
         output_device: str | None,
         input_device: str | None,
         profile: AudioProfile,
-    ) -> None:
+        abort_on_failure: bool = False,
+    ) -> bool:
         eng = self._desktop_audio_engine
         if eng is None:
-            return
+            return True
         prof_fn = getattr(eng, "set_audio_profile", None)
-        if callable(prof_fn):
-            prof_fn(profile.value)
         pin_fn = getattr(eng, "pin_output_device", None)
-        if callable(pin_fn) and output_device:
-            pin_fn(output_device)
         reconf_fn = getattr(eng, "reconfigure_devices", None)
+        if not abort_on_failure:
+            if callable(prof_fn):
+                prof_fn(profile.value)
+            if callable(pin_fn) and output_device:
+                pin_fn(output_device)
         if callable(reconf_fn) and getattr(eng, "running", None) is not False:
             try:
                 await reconf_fn(input_device=input_device, output_device=output_device)
@@ -1416,12 +1480,277 @@ class OmniOrchestrator:
                     pin_fn(output_device)
                 if callable(prof_fn):
                     prof_fn(profile.value)
+                return True
             except Exception as exc:
                 _LOGGER.warning(
                     "orchestrator.audio_reconfigure_failed",
                     output_device=output_device,
+                    input_device=input_device,
                     error=type(exc).__name__,
                 )
+                return not abort_on_failure
+        if callable(pin_fn) and output_device:
+            pin_fn(output_device)
+        if callable(prof_fn):
+            prof_fn(profile.value)
+        return True
+
+    def _resolve_event_peripheral_class(self, event: TopologyEvent) -> PeripheralClass:
+        raw_pclass = event.peripheral_class.strip().lower()
+        if raw_pclass:
+            with contextlib.suppress(ValueError):
+                return PeripheralClass(raw_pclass)
+        target_ep = event.recommended_output or event.recommended_input or event.endpoint
+        has_pair = (
+            event.recommended_output is not None and event.recommended_input is not None
+        )
+        return classify_peripheral(
+            target_ep.name,
+            direction=target_ep.direction,
+            form_factor=target_ep.form_factor,
+            enumerator=target_ep.enumerator,
+            has_matching_peer=has_pair,
+        )
+
+    async def _handle_auto_topology_connect_locked(self, event: TopologyEvent) -> None:
+        pclass = self._resolve_event_peripheral_class(event)
+        if pclass in {PeripheralClass.INTERNAL_BUILTIN, PeripheralClass.VIRTUAL_OR_MONITOR}:
+            if (
+                event.endpoint.direction == "output"
+                and event.endpoint.kind == EndpointKind.SPEAKER
+                and self._pinned_speaker_name is None
+                and pclass == PeripheralClass.INTERNAL_BUILTIN
+            ):
+                self._pinned_speaker_name = event.endpoint.device_name
+                self._pinned_speaker_key = event.endpoint.endpoint_key
+            return
+
+        target_out_ep = event.recommended_output or (
+            event.endpoint if event.endpoint.direction == "output" else None
+        )
+        target_in_ep = event.recommended_input or (
+            event.endpoint if event.endpoint.direction == "input" else None
+        )
+        if target_out_ep is not None and target_out_ep.endpoint_key in (
+            self._suppressed_auto_switch_keys | self._declined_headphone_keys
+        ):
+            return
+        if target_out_ep is None and target_in_ep is not None and (
+            target_in_ep.endpoint_key in self._suppressed_auto_switch_keys
+        ):
+            return
+        if (
+            target_out_ep is not None
+            and self._settings.bluetooth_protect_audio_quality
+            and target_out_ep.kind == EndpointKind.BLUETOOTH_HFP
+        ):
+            return
+
+        prev_out_name = self._resolve_active_output_device_name()
+        prev_in_name = self._resolve_active_input_device_name()
+        prev_snapshot = {
+            "outputDevice": prev_out_name,
+            "outputKey": self._active_output_endpoint_key or self._pinned_speaker_key,
+            "outputKind": (
+                self._active_output_kind.value
+                if self._active_output_kind is not None
+                else EndpointKind.SPEAKER.value
+            ),
+            "inputDevice": prev_in_name,
+            "inputKey": self._active_input_endpoint_key,
+            "inputKind": (
+                self._active_input_kind.value if self._active_input_kind is not None else None
+            ),
+            "audioProfile": self._audio_profile.value,
+        }
+        if self._pinned_speaker_name is None and prev_out_name:
+            self._pinned_speaker_name = prev_out_name
+
+        next_out_name = prev_out_name
+        next_out_key = self._active_output_endpoint_key
+        next_out_kind = self._active_output_kind
+        next_in_name = prev_in_name
+        next_in_key = self._active_input_endpoint_key
+        next_in_kind = self._active_input_kind
+        next_profile = self._audio_profile
+        bt_mic_protected = False
+        switched_keys: list[str] = []
+        primary_label = (target_out_ep or target_in_ep or event.endpoint).device_name
+
+        if pclass in {PeripheralClass.USB_HEADSET, PeripheralClass.WIRED_HEADSET_OR_HEADPHONES}:
+            if target_out_ep is not None:
+                next_out_name = target_out_ep.device_name
+                next_out_key = target_out_ep.endpoint_key
+                next_out_kind = target_out_ep.kind
+                switched_keys.append(target_out_ep.endpoint_key)
+                next_profile = AudioProfile.HEADPHONES_FULL_DUPLEX
+            if target_in_ep is not None:
+                next_in_name = target_in_ep.device_name
+                next_in_key = target_in_ep.endpoint_key
+                next_in_kind = target_in_ep.kind
+                switched_keys.append(target_in_ep.endpoint_key)
+            elif event.recommended_input_name:
+                next_in_name = self._safe_non_hfp_input_device(event.recommended_input_name)
+        elif pclass == PeripheralClass.USB_MICROPHONE:
+            if target_in_ep is not None:
+                next_in_name = target_in_ep.device_name
+                next_in_key = target_in_ep.endpoint_key
+                next_in_kind = target_in_ep.kind
+                switched_keys.append(target_in_ep.endpoint_key)
+        elif pclass == PeripheralClass.USB_SPEAKER_OR_DAC:
+            if target_out_ep is not None:
+                next_out_name = target_out_ep.device_name
+                next_out_key = target_out_ep.endpoint_key
+                next_out_kind = target_out_ep.kind
+                switched_keys.append(target_out_ep.endpoint_key)
+                next_profile = AudioProfile.LAPTOP_ECHO_SAFE
+        elif pclass == PeripheralClass.BLUETOOTH_HEADSET:
+            if target_out_ep is not None:
+                next_out_name = target_out_ep.device_name
+                next_out_key = target_out_ep.endpoint_key
+                next_out_kind = target_out_ep.kind
+                switched_keys.append(target_out_ep.endpoint_key)
+                next_profile = AudioProfile.HEADPHONES_FULL_DUPLEX
+            if self._settings.bluetooth_protect_audio_quality:
+                safe_mic = self._safe_non_hfp_input_device(prev_in_name)
+                if safe_mic is not None:
+                    next_in_name = safe_mic
+                    bt_mic_protected = True
+            elif target_in_ep is not None:
+                next_in_name = target_in_ep.device_name
+                next_in_key = target_in_ep.endpoint_key
+                next_in_kind = target_in_ep.kind
+                switched_keys.append(target_in_ep.endpoint_key)
+
+        if not switched_keys:
+            return
+
+        applied = await self._apply_engine_routing(
+            output_device=next_out_name,
+            input_device=next_in_name,
+            profile=next_profile,
+            abort_on_failure=True,
+        )
+        if not applied:
+            self._emit_ui_event(
+                {
+                    "type": "notification",
+                    "urgency": "WARNING",
+                    "appName": "OMNI Audio Routing",
+                    "title": "Audio Switch Aborted",
+                    "body": (
+                        f"Could not open {primary_label}. Kept current working audio devices."
+                    ),
+                }
+            )
+            return
+
+        self.suppress_mic_uplink(0.45)
+        self._previous_audio_snapshot = {**prev_snapshot, "switchedKeys": switched_keys}
+        self._active_output_device_name = next_out_name
+        self._active_output_endpoint_key = next_out_key
+        self._active_output_kind = next_out_kind
+        self._active_input_device_name = next_in_name
+        self._active_input_endpoint_key = next_in_key
+        self._active_input_kind = next_in_kind
+        self._audio_profile = next_profile
+        self._echo_safe_streak = 0
+        self._acoustic_frontend.set_audio_profile(next_profile.value)
+
+        detail_parts: list[str] = []
+        if target_out_ep is not None:
+            detail_parts.append("Speaker")
+        if target_in_ep is not None and not bt_mic_protected:
+            detail_parts.append("Mic")
+        role_desc = " + ".join(detail_parts) or "Audio"
+        summary = f"Switched to {primary_label} ({role_desc})"
+        if bt_mic_protected:
+            summary += " — keeping non-BT mic for stereo quality"
+
+        notice = {
+            "type": "audio_device_switched",
+            "switchId": f"sw_{uuid.uuid4().hex[:10]}",
+            "deviceName": primary_label,
+            "peripheralClass": pclass.value,
+            "inputDevice": next_in_name,
+            "outputDevice": next_out_name,
+            "audioProfile": next_profile.value,
+            "btMicProtected": bt_mic_protected,
+            "reverted": False,
+            "canRevert": True,
+            "summary": summary,
+        }
+        self._last_auto_switch_notice = notice
+        self._emit_ui_event(notice)
+        self.emit_state_snapshot()
+
+    async def revert_last_audio_switch(self) -> dict[str, Any]:
+        """Restore audio input/output/profile from before the latest auto-switch and pin it."""
+        async with self._headphone_lock:
+            snap = self._previous_audio_snapshot
+            if snap is None:
+                return {"ok": False, "error": "No previous audio switch to revert."}
+            prev_out = snap.get("outputDevice")
+            prev_in = snap.get("inputDevice")
+            prev_prof_raw = str(snap.get("audioProfile") or AudioProfile.LAPTOP_ECHO_SAFE.value)
+            try:
+                prev_profile = AudioProfile(prev_prof_raw)
+            except ValueError:
+                prev_profile = AudioProfile.LAPTOP_ECHO_SAFE
+            applied = await self._apply_engine_routing(
+                output_device=prev_out if isinstance(prev_out, str) else None,
+                input_device=prev_in if isinstance(prev_in, str) else None,
+                profile=prev_profile,
+                abort_on_failure=True,
+            )
+            if not applied:
+                return {"ok": False, "error": "Failed to reopen previous audio devices."}
+            self.suppress_mic_uplink(0.45)
+            for k in snap.get("switchedKeys", []):
+                if isinstance(k, str) and k:
+                    self._suppressed_auto_switch_keys.add(k)
+            self._previous_audio_snapshot = None
+            self._active_output_device_name = prev_out if isinstance(prev_out, str) else None
+            self._active_output_endpoint_key = (
+                snap.get("outputKey") if isinstance(snap.get("outputKey"), str) else None
+            )
+            raw_okind = snap.get("outputKind")
+            self._active_output_kind = (
+                EndpointKind(raw_okind) if isinstance(raw_okind, str) else EndpointKind.SPEAKER
+            )
+            self._active_input_device_name = prev_in if isinstance(prev_in, str) else None
+            self._active_input_endpoint_key = (
+                snap.get("inputKey") if isinstance(snap.get("inputKey"), str) else None
+            )
+            raw_ikind = snap.get("inputKind")
+            self._active_input_kind = (
+                EndpointKind(raw_ikind) if isinstance(raw_ikind, str) else None
+            )
+            self._audio_profile = prev_profile
+            self._echo_safe_streak = 0
+            self._acoustic_frontend.set_audio_profile(prev_profile.value)
+            notice = {
+                "type": "audio_device_switched",
+                "switchId": f"sw_{uuid.uuid4().hex[:10]}",
+                "deviceName": str(prev_out or prev_in or "previous audio devices"),
+                "peripheralClass": "revert",
+                "inputDevice": self._active_input_device_name,
+                "outputDevice": self._active_output_device_name,
+                "audioProfile": prev_profile.value,
+                "btMicProtected": False,
+                "reverted": True,
+                "canRevert": False,
+                "summary": f"Reverted audio to {prev_out or 'default speaker'}.",
+            }
+            self._last_auto_switch_notice = None
+            self._emit_ui_event(notice)
+            self.emit_state_snapshot()
+            return {
+                "ok": True,
+                "outputDevice": self._active_output_device_name,
+                "inputDevice": self._active_input_device_name,
+                "audioProfile": prev_profile.value,
+            }
 
     async def handle_topology_event(
         self,
@@ -1442,6 +1771,10 @@ class OmniOrchestrator:
         }.get(raw_kind, raw_kind)
 
         if normalized_event == "connected":
+            if self._audio_auto_switch_policy == AudioAutoSwitchPolicy.AUTO:
+                await self._handle_auto_topology_connect_locked(event)
+                return None
+
             target_ep: AudioEndpointInfo = event.recommended_output or event.endpoint
             if not target_ep.is_headphone:
                 if (
@@ -1562,6 +1895,7 @@ class OmniOrchestrator:
             ep = event.endpoint
             removed_key = ep.endpoint_key
             self._declined_headphone_keys.discard(removed_key)
+            self._suppressed_auto_switch_keys.discard(removed_key)
 
             pending_hp = self._pending_headphone_switch
             if pending_hp is not None and pending_hp.endpoint_key == removed_key:
@@ -1578,6 +1912,50 @@ class OmniOrchestrator:
                     }
                 )
 
+            cur_in_name = self._resolve_active_input_device_name()
+            using_removed_input = ep.direction == "input" and (
+                self._active_input_endpoint_key == removed_key
+                or (
+                    cur_in_name is not None
+                    and ep.device_name.strip() != ""
+                    and cur_in_name.strip().lower() == ep.device_name.strip().lower()
+                )
+            )
+            if using_removed_input:
+                self.suppress_mic_uplink(0.45)
+                fallback_in_name = (
+                    event.recommended_input.device_name
+                    if event.recommended_input is not None
+                    else event.recommended_input_name
+                )
+                fallback_in_key = (
+                    event.recommended_input.endpoint_key
+                    if event.recommended_input is not None
+                    else None
+                )
+                keep_out = self._resolve_active_output_device_name()
+                await self._apply_engine_routing(
+                    output_device=keep_out,
+                    input_device=fallback_in_name,
+                    profile=self._audio_profile,
+                )
+                self._active_input_device_name = fallback_in_name
+                self._active_input_endpoint_key = fallback_in_key
+                self._emit_ui_event(
+                    {
+                        "type": "notification",
+                        "urgency": "INFO",
+                        "appName": "OMNI Audio Routing",
+                        "title": "Microphone Disconnected",
+                        "body": (
+                            f"{ep.device_name} unplugged; switched microphone to "
+                            f"{fallback_in_name or 'default microphone'}."
+                        ),
+                    }
+                )
+                self.emit_state_snapshot()
+                return None
+
             cur_name = self._resolve_active_output_device_name()
             playing_removed = (
                 self._active_output_endpoint_key == removed_key
@@ -1587,7 +1965,7 @@ class OmniOrchestrator:
                     and cur_name.strip().lower() == ep.device_name.strip().lower()
                 )
             )
-            if playing_removed and ep.is_headphone:
+            if playing_removed and (ep.is_headphone or ep.is_hotplug_peripheral):
                 self.suppress_mic_uplink(0.4)
                 restored_ep = (
                     event.recommended_output
