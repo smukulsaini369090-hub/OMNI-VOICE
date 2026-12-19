@@ -985,4 +985,27 @@ try {{
     assert "NATIVE_STDERR_DIAGNOSTIC" in log_text
 
 
+def test_restore_classic_ui_ps1_parses_cleanly_and_scopes_to_4_ui_files() -> None:
+    """restore_classic_ui.ps1 is PS 5.1 clean, BOM-free, and restores only the 4 UI files."""
+    ps1_path = REPO_ROOT / "scripts" / "restore_classic_ui.ps1"
+    assert ps1_path.is_file(), "scripts/restore_classic_ui.ps1 must exist"
+    raw_bytes = ps1_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf"), "must not have UTF-8 BOM"
+    text = raw_bytes.decode("utf-8")
+    assert "&&" not in text
+    assert "||" not in text
+    assert "SupportsShouldProcess" in text
+    assert "RebuildLauncher" in text
+    assert "ui-classic-baseline" in text
+    for ui_file in (
+        "scripts/OmniVoiceLauncher.cs",
+        "scripts/floating_hud.py",
+        "core-hub/core_hub/console.py",
+        "core-hub/core_hub/hud.py",
+    ):
+        assert ui_file in text
+    assert "onboarding_tour.py" not in text
+    _assert_ps1_parse_file_clean(ps1_path)
+
+
 
