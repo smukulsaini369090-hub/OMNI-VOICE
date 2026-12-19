@@ -5,6 +5,26 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.1] - 2026-12-19
+
+### Added
+- **Live 10-Step Interactive Guided Tour & Android Setup Checklist (`core_hub/onboarding_tour.py`, `core_hub/console.py`, `core_hub/app.py`, `scripts/tray_app.py`, `mcp-adapters/android/`):**
+  - Added bilingual EN / Hinglish spotlight tour (`GET/PUT /api/onboarding/tour`) with 4-quadrant dimmed scrim, viewport-clamped desktop popover & mobile bottom sheet, keyboard navigation (`ArrowLeft`/`ArrowRight`/`Escape`/`Shift+?`), and SQLite persistence in `operator_settings` (`SCHEMA_VERSION = 2` unchanged).
+  - Added `? Guide` top-bar launch button, `/?tour=1` deep-link support (stripped via `history.replaceState`), System Tray **Open Setup Guide** menu item, and wizard-collision suppression so Setup & Diagnostics never stacks over the Guided Tour.
+  - Added collapsible Material 3 **Quick Setup Guide (4 Steps)** card in Android Companion (`SetupGuideEvaluator.kt`, `MainActivity.kt`) tracking Mic & Notifications, Accessibility, Notification Listener, and Hub QR Pairing with auto-collapse to `"Setup Complete ✓ — Reopen Guide"`.
+  - Added Playwright Guided Tour E2E suite (`web/e2e/omni_guided_tour.spec.ts`) on isolated port `18766` and `scripts/restore_classic_ui.ps1` anchored to `ui-classic-baseline`.
+- **Obsidian Spatial Glass UI Overhaul:**
+  - Upgraded `OmniVoiceLauncher.cs`, `scripts/floating_hud.py`, `core_hub/console.py`, and `core_hub/hud.py` with macOS Sequoia × HarmonyOS NEXT 3-layer optical glass, specular rims, breathing Aurora orbs, smoothed equalizer bars, DWM rounded/dark/Acrylic chrome, and `prefers-reduced-motion` support.
+
+### Fixed
+- **Installer & Windows Runtime Reliability:**
+  - Set `RedirectionGuard=no` in `installer/omni-voice-setup.iss` (with `PrivilegesRequired=lowest`) to eliminate Windows 11 `os error 448` inside `uv` minor-version junctions.
+  - Inserted all 8 workspace source directories into `sys.path` inside `scripts/generate_dev_certs.py` so clean subprocess invocations without `PYTHONPATH` never raise `ModuleNotFoundError: audio_pipeline`.
+  - Switched `/target:winexe` `OMNI-VOICE.exe --check` checks in `bootstrap_windows_install.ps1` and `build_windows_launcher.ps1` to `Start-Process -Wait -PassThru` (inspecting `$proc.ExitCode`), reset `$global:LASTEXITCODE = 0`, and logged failing native stdout/stderr into `installer_bootstrap.log`.
+  - Added loopback-only Ollama HTTP `404` auto-detection against `GET /api/tags` in `core_hub/offline_fallback.py` (skipping embedding models and returning an actionable `ollama pull <model>` hint when none exists).
+  - Raised `ensure_omni_win_ocr_exe()` compile timeout from `15.0s` to `45.0s` with `proc.kill()`, `await proc.wait()`, and retryable `ToolErrorCode.TIMEOUT`.
+  - Synchronized version `2.9.1` across Python, Android, Web, Windows Installer/Tray/Launcher, and docs.
+
 ## [2.9.0] - 2026-12-18
 
 ### Added
