@@ -7,6 +7,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 
 data class WidgetSnapshot(
     val statusLine: String,
@@ -62,7 +65,13 @@ class OmniVoiceWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        when (intent.action) {
+        val action = intent.action
+        if (action == ACTION_WIDGET_POWER || action == ACTION_WIDGET_MUTE_OR_TALK) {
+            if (!hasValidWidgetToken(context.applicationContext, intent)) {
+                return
+            }
+        }
+        when (action) {
             ACTION_WIDGET_POWER -> {
                 if (VoiceForegroundService.isServiceRunning.value) {
                     VoiceForegroundService.stopSpokeFromSystemControl(context.applicationContext)
@@ -97,6 +106,31 @@ class OmniVoiceWidgetProvider : AppWidgetProvider() {
     companion object {
         const val ACTION_WIDGET_POWER: String = "com.omnivoice.spoke.WIDGET_POWER"
         const val ACTION_WIDGET_MUTE_OR_TALK: String = "com.omnivoice.spoke.WIDGET_MUTE_OR_TALK"
+        private const val WIDGET_PREFS_NAME: String = "omni_voice_widget_security"
+        private const val KEY_WIDGET_TOKEN: String = "widget_action_token"
+        private const val EXTRA_WIDGET_TOKEN: String = "extra_widget_token"
+
+        private fun getOrCreateWidgetToken(context: Context): String {
+            val prefs = context.getSharedPreferences(WIDGET_PREFS_NAME, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_WIDGET_TOKEN, null)
+            if (!existing.isNullOrBlank()) return existing
+            val bytes = ByteArray(24)
+            SecureRandom().nextBytes(bytes)
+            val token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+            prefs.edit().putString(KEY_WIDGET_TOKEN, token).apply()
+            return token
+        }
+
+        private fun hasValidWidgetToken(context: Context, intent: Intent): Boolean {
+            val provided = intent.getStringExtra(EXTRA_WIDGET_TOKEN) ?: return false
+            val expected = context.getSharedPreferences(WIDGET_PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_WIDGET_TOKEN, null)
+                ?: return false
+            return MessageDigest.isEqual(
+                provided.toByteArray(Charsets.UTF_8),
+                expected.toByteArray(Charsets.UTF_8),
+            )
+        }
 
         fun updateAllWidgets(context: Context) {
             val appCtx = context.applicationContext
@@ -132,8 +166,11 @@ class OmniVoiceWidgetProvider : AppWidgetProvider() {
             )
             views.setTextViewText(R.id.widget_btn_talk_mute, snap.secondaryLabel)
 
+            val widgetToken = getOrCreateWidgetToken(context.applicationContext)
             val powerIntent = Intent(context, OmniVoiceWidgetProvider::class.java).apply {
                 action = ACTION_WIDGET_POWER
+                setPackage(context.packageName)
+                putExtra(EXTRA_WIDGET_TOKEN, widgetToken)
             }
             val powerPending = PendingIntent.getBroadcast(
                 context,
@@ -145,6 +182,8 @@ class OmniVoiceWidgetProvider : AppWidgetProvider() {
 
             val secondaryIntent = Intent(context, OmniVoiceWidgetProvider::class.java).apply {
                 action = ACTION_WIDGET_MUTE_OR_TALK
+                setPackage(context.packageName)
+                putExtra(EXTRA_WIDGET_TOKEN, widgetToken)
             }
             val secondaryPending = PendingIntent.getBroadcast(
                 context,
