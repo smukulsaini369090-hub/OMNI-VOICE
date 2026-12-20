@@ -62,7 +62,7 @@ def resolve_local_tray_version(pyproject_path: Path | None = None) -> str:
                 ver = project_tbl.get("version")
                 if isinstance(ver, str) and ver.strip():
                     return ver.strip().lstrip("vV")
-    return "2.10.1"
+    return "2.10.2"
 
 
 def parse_semver_tuple(raw: str) -> tuple[int, int, int]:
@@ -680,6 +680,8 @@ class OmniTrayApplication:
         self._update_installer: Callable[[], bool] | None = update_installer
         self._update_result: HubUpdateCheckResult | None = None
         self._update_checking: bool = False
+        self._notified_update_version: str = ""
+        self._update_sync_counter: int = 0
         self._update_lock = threading.Lock()
         self._status_override: str | None = None
         self._stop_event = threading.Event()
@@ -759,6 +761,8 @@ class OmniTrayApplication:
         if checking:
             return "Checking for Hub Updates..."
         if result is not None and result.status == "update_available":
+            if self._update_installer is not None:
+                return f"Update Ready: Install {result.tag_name}"
             return f"Update Available: Download {result.tag_name}"
         if result is not None and result.status == "up_to_date":
             return f"Check for Hub Updates (v{self._installed_version} · Latest)"
@@ -796,6 +800,59 @@ class OmniTrayApplication:
             with contextlib.suppress(Exception):
                 self._icon.update_menu()
         return res
+
+    def _sync_hub_updater_status(self) -> None:
+        """Mirror Hub's auto-updater status to Tray menu, notify once, and yield on 'applying'."""
+        get_status = getattr(self._client, "get_updater_status", None)
+        if not callable(get_status):
+            return
+        payload = get_status()
+        if not isinstance(payload, dict):
+            return
+        state = str(payload.get("state") or "")
+        latest_ver = str(payload.get("latestVersion") or "").strip().lstrip("vV")
+        tag_name = str(payload.get("tagName") or (f"v{latest_ver}" if latest_ver else "")).strip()
+        if state in {"ready_to_restart", "applying"}:
+            self._watchdog_enabled = False
+            self._status_override = (
+                f"OMNI-VOICE: Updating to {tag_name or 'latest'}..."
+            )
+            _LOGGER.info("tray.stopping_for_app_update", version=latest_ver)
+            self._stop_event.set()
+            self.stop_hud()
+            if self._icon is not None:
+                with contextlib.suppress(Exception):
+                    self._icon.stop()
+            return
+        if bool(payload.get("updateAvailable")) and latest_ver:
+            release_url = str(payload.get("releaseUrl") or DEFAULT_GITHUB_RELEASES_PAGE)
+            notes = payload.get("releaseBullets")
+            first_bullet = (
+                str(notes[0]).strip()
+                if isinstance(notes, list) and len(notes) > 0
+                else "Click in Operator Console or Tray menu to update in one click."
+            )
+            with self._update_lock:
+                self._update_result = HubUpdateCheckResult(
+                    status="update_available",
+                    installed_version=self._installed_version,
+                    latest_version=latest_ver,
+                    tag_name=tag_name or f"v{latest_ver}",
+                    release_url=release_url,
+                    message=first_bullet,
+                )
+            if self._notified_update_version != latest_ver:
+                self._notified_update_version = latest_ver
+                if self._icon is not None:
+                    notify_fn = getattr(self._icon, "notify", None)
+                    if callable(notify_fn):
+                        with contextlib.suppress(Exception):
+                            notify_fn(
+                                f"{first_bullet} Click Update in OMNI-VOICE to install.",
+                                f"New OMNI-VOICE {tag_name} Ready",
+                            )
+                    with contextlib.suppress(Exception):
+                        self._icon.update_menu()
 
     def handle_check_for_updates_click(self) -> None:
         """Open discovered GitHub release or start background update check on tray click."""
@@ -1000,6 +1057,10 @@ class OmniTrayApplication:
                     if changed:
                         self._icon.icon = render_tray_icon(next_snap.visual_state)
                     self._icon.update_menu()
+            if next_snap.visual_state != TrayVisualState.DISCONNECTED:
+                self._update_sync_counter += 1
+                if self._update_sync_counter == 1 or (self._update_sync_counter % 3 == 0):
+                    self._sync_hub_updater_status()
             if self._child_process is not None and self._child_process.poll() is not None:
                 exit_code = self._child_process.returncode
                 uptime_s = max(0.0, time.monotonic() - self._child_started_at)

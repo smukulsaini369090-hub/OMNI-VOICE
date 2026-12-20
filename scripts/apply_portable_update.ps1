@@ -41,6 +41,26 @@ if ($ParentPid -gt 0) {
     }
 }
 
+$normInstallPrefix = $resolvedInstall.TrimEnd('\') + '\'
+$pyDeadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $pyDeadline) {
+    $lockProcs = @()
+    try {
+        $lockProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessId -ne $PID -and (
+                ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($normInstallPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                ($_.CommandLine -and $_.CommandLine.IndexOf($resolvedInstall, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            )
+        })
+    } catch {
+        $lockProcs = @()
+    }
+    if ($lockProcs.Count -eq 0) {
+        break
+    }
+    Start-Sleep -Milliseconds 350
+}
+
 $oldLockHash = Get-FileSha256OrEmpty -FilePath (Join-Path $resolvedInstall "uv.lock")
 $newLockHash = Get-FileSha256OrEmpty -FilePath (Join-Path $resolvedStaging "uv.lock")
 

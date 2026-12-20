@@ -2,7 +2,7 @@
 ; Compiles cleanly without administrator privileges and bootstraps uv + Python 3.12 + ONNX voice models.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.10.1"
+  #define MyAppVersion "2.10.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\portable-stage"
@@ -37,7 +37,7 @@ RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
-RestartApplications=no
+RestartApplications=yes
 LicenseFile={#StageDir}\Docs\LICENSE
 SetupIconFile={#StageDir}\assets\omni_voice.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}

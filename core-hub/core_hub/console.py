@@ -1324,6 +1324,56 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       overflow-y: auto;
     }
     .update-notes-box.visible { display: block; }
+    .update-modal-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .update-bullets {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--bg-well);
+      border: 1px solid var(--border);
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .update-bullets li {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--text-primary);
+    }
+    .update-bullets li .dot {
+      margin-top: 6px;
+      flex-shrink: 0;
+    }
+    .update-modal-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+    }
+    @media (max-width: 640px) {
+      .update-modal-actions .btn {
+        min-height: 48px;
+        flex: 1 1 auto;
+      }
+    }
     .audio-switch-toast {
       position: fixed;
       right: 24px;
@@ -1472,8 +1522,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             <div class="update-banner-sub" id="update-banner-sub">A newer verified OMNI-VOICE release is available.</div>
           </div>
           <div class="actions">
-            <button class="btn btn-primary btn-sm" id="update-install-btn" type="button">Update &amp; Restart</button>
-            <button class="btn btn-sm" id="update-notes-btn" type="button">Release Notes</button>
+            <button class="btn btn-primary btn-sm" id="update-install-btn" type="button">Update Now &amp; Restart</button>
+            <button class="btn btn-sm" id="update-notes-btn" type="button">What&#39;s New</button>
             <button class="btn btn-sm" id="update-later-btn" type="button">Later</button>
           </div>
         </div>
@@ -2098,6 +2148,31 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="form-row">
         <button class="btn" id="copy-pairing-btn" type="button">Copy Setup Code</button>
         <a class="btn" id="download-ca-link" href="/pairing/ca.crt" aria-disabled="true" tabindex="-1" target="_blank" rel="noopener">Download Certificate</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-modal-title" aria-describedby="update-modal-sub">
+    <div class="modal-card">
+      <div class="panel-head">
+        <span class="update-modal-badge" id="update-modal-badge">New Release Ready</span>
+        <button class="btn btn-sm" id="update-modal-close-btn" type="button" aria-label="Close update notice">Later</button>
+      </div>
+      <div>
+        <h2 class="update-banner-title" id="update-modal-title" style="font-size: 18px;">New version is ready</h2>
+        <p class="update-banner-sub" id="update-modal-sub" style="margin-top: 6px;">Update directly inside OMNI-VOICE in one click. Your settings, keys, and notes stay safe.</p>
+      </div>
+      <div>
+        <div class="field-label" style="margin-bottom: 6px;">What is new and improved:</div>
+        <ul class="update-bullets" id="update-modal-bullets"></ul>
+      </div>
+      <div class="update-progress-track" id="update-modal-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="update-progress-fill" id="update-modal-progress-fill"></div>
+      </div>
+      <div class="update-banner-sub" id="update-modal-status"></div>
+      <div class="update-modal-actions">
+        <button class="btn btn-primary" id="update-modal-install-btn" type="button">Update Now &amp; Restart</button>
+        <button class="btn" id="update-modal-later-btn" type="button">Remind Me Later</button>
       </div>
     </div>
   </div>
@@ -3361,6 +3436,81 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         sendUiCmd({ type: "set_audio_profile", profile: e.target.value }, "change the speaker setup");
       });
       let updaterDismissedVersion = "";
+      let updaterModalShownVersion = "";
+      let pendingUpdateModalStatus = null;
+      let prevUpdateModalFocus = null;
+      let lastUpdaterStatus = null;
+      let updaterPollRetries = 0;
+      let updaterPollTimer = null;
+      let consoleBootDone = false;
+
+      function isBlockingOverlayOpen() {
+        const tier2El = document.getElementById("tier2-banner");
+        const pairingEl = document.getElementById("pairing-modal");
+        return Boolean(
+          tourOpen ||
+          (onboardingDrawer && onboardingDrawer.classList && onboardingDrawer.classList.contains("open")) ||
+          (pairingEl && pairingEl.classList && pairingEl.classList.contains("open")) ||
+          (tier2El && tier2El.classList && tier2El.classList.contains("visible"))
+        );
+      }
+      function renderUpdateBullets(listEl, bullets, fallbackNotes) {
+        if (!listEl) return;
+        listEl.replaceChildren();
+        const items = Array.isArray(bullets) && bullets.length > 0
+          ? bullets.slice(0, 5)
+          : String(fallbackNotes || "")
+              .split(/\\r?\\n/)
+              .map((s) => s.replace(/^[-*•\\s]+/, "").trim())
+              .filter(Boolean)
+              .slice(0, 5);
+        const safeItems = items.length > 0
+          ? items
+          : ["Faster and smoother voice replies", "Automatic one-click update inside OMNI-VOICE", "Better stability across Windows and Android"];
+        safeItems.forEach((line) => {
+          const li = document.createElement("li");
+          const dot = document.createElement("span");
+          dot.className = "dot ok";
+          dot.setAttribute("aria-hidden", "true");
+          const txt = document.createElement("span");
+          txt.textContent = String(line);
+          li.appendChild(dot);
+          li.appendChild(txt);
+          listEl.appendChild(li);
+        });
+      }
+      function openUpdateModal() {
+        const modal = document.getElementById("update-modal");
+        if (!modal || modal.classList.contains("open")) return;
+        prevUpdateModalFocus = document.activeElement;
+        modal.classList.add("open");
+        const instBtn = document.getElementById("update-modal-install-btn");
+        const laterBtn = document.getElementById("update-modal-later-btn");
+        const targetFocus = (instBtn && !instBtn.disabled) ? instBtn : laterBtn;
+        if (targetFocus && typeof targetFocus.focus === "function") {
+          targetFocus.focus();
+        }
+      }
+      function closeUpdateModal() {
+        const modal = document.getElementById("update-modal");
+        if (!modal || !modal.classList.contains("open")) return;
+        modal.classList.remove("open");
+        if (prevUpdateModalFocus && typeof prevUpdateModalFocus.focus === "function") {
+          prevUpdateModalFocus.focus();
+        }
+        prevUpdateModalFocus = null;
+      }
+      function maybeOpenPendingUpdateModal() {
+        if (pendingUpdateModalStatus && !isBlockingOverlayOpen()) {
+          const queued = pendingUpdateModalStatus;
+          pendingUpdateModalStatus = null;
+          const ver = String(queued.latestVersion || "");
+          if (queued.updateAvailable && ver && updaterModalShownVersion !== ver) {
+            updaterModalShownVersion = ver;
+            openUpdateModal();
+          }
+        }
+      }
       function showAudioSwitchToast(info) {
         const toast = document.getElementById("audio-switch-toast");
         const titleEl = document.getElementById("audio-switch-toast-title");
@@ -3378,6 +3528,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       }
       function renderUpdaterStatus(st) {
         if (!st || typeof st !== "object") return;
+        lastUpdaterStatus = st;
         const banner = document.getElementById("update-banner");
         const titleEl = document.getElementById("update-banner-title");
         const subEl = document.getElementById("update-banner-sub");
@@ -3386,6 +3537,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const fill = document.getElementById("update-progress-fill");
         const notesBox = document.getElementById("update-notes-box");
         const obBox = document.getElementById("ob-updater-status");
+        const modalTitleEl = document.getElementById("update-modal-title");
+        const modalSubEl = document.getElementById("update-modal-sub");
+        const modalBulletsEl = document.getElementById("update-modal-bullets");
+        const modalTrack = document.getElementById("update-modal-progress-track");
+        const modalFill = document.getElementById("update-modal-progress-fill");
+        const modalStatusEl = document.getElementById("update-modal-status");
+        const modalInstBtn = document.getElementById("update-modal-install-btn");
         const curVer = String(st.currentVersion || "");
         const latestVer = String(st.latestVersion || curVer);
         const state = String(st.state || "idle");
@@ -3395,31 +3553,83 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             (st.stage ? (" · " + String(st.stage)) : "") +
             (st.error ? (" · " + String(st.error)) : "");
         }
+        if (state === "checking" && updaterPollRetries < 3 && !updaterPollTimer) {
+          updaterPollRetries += 1;
+          updaterPollTimer = setTimeout(() => {
+            updaterPollTimer = null;
+            loadUpdaterStatus();
+          }, 2500);
+        }
         if (!banner || !titleEl || !subEl || !instBtn || !track || !fill || !notesBox) return;
         const busy = state === "downloading" || state === "verifying" || state === "ready_to_restart" || state === "applying";
         const show = (st.updateAvailable && updaterDismissedVersion !== latestVer) || busy;
         banner.classList.toggle("visible", Boolean(show));
         if (show) {
+          const readOnlyDev = st.installMode === "git_dev" || st.installMode === "unix_source";
+          const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
           if (busy) {
             titleEl.textContent = "Updating to OMNI-VOICE v" + latestVer;
-            subEl.textContent = String(st.stage || "Downloading and verifying SHA-256...");
+            subEl.textContent = String(st.stage || "Downloading and verifying update...");
             instBtn.disabled = true;
             instBtn.textContent = "Updating...";
-            const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
             track.classList.add("visible");
             track.setAttribute("aria-valuenow", String(pct));
             fill.style.width = pct + "%";
+            if (modalTitleEl) modalTitleEl.textContent = "Updating OMNI-VOICE to v" + latestVer;
+            if (modalStatusEl) modalStatusEl.textContent = String(st.stage || "Downloading and verifying update...");
+            if (modalInstBtn) {
+              modalInstBtn.disabled = true;
+              modalInstBtn.textContent = "Updating...";
+            }
+            if (modalTrack && modalFill) {
+              modalTrack.classList.add("visible");
+              modalTrack.setAttribute("aria-valuenow", String(pct));
+              modalFill.style.width = pct + "%";
+            }
           } else {
+            const devMsg = String(st.guidance || "Developer checkout active. Run git pull to update.");
+            const userMsg = "You are on v" + curVer + ". Update now in one click — your settings, keys, and notes stay safe.";
             titleEl.textContent = "Update Ready: OMNI-VOICE v" + latestVer;
-            subEl.textContent = st.installMode === "git_dev"
-              ? String(st.guidance || "Git checkout detected. Run git pull to update safely.")
-              : "SHA-256 verified update available. User settings and data stay intact.";
-            instBtn.disabled = st.installMode === "git_dev" || st.installMode === "unix_source";
-            instBtn.textContent = "Update & Restart";
+            subEl.textContent = readOnlyDev ? devMsg : userMsg;
+            instBtn.disabled = readOnlyDev;
+            instBtn.textContent = "Update Now & Restart";
             track.classList.remove("visible");
             fill.style.width = "0%";
+            if (modalTitleEl) modalTitleEl.textContent = "OMNI-VOICE v" + latestVer + " (Stable) is Ready";
+            if (modalSubEl) modalSubEl.textContent = readOnlyDev ? devMsg : userMsg;
+            if (modalStatusEl) modalStatusEl.textContent = state === "error" && st.error ? String(st.error) : "";
+            if (modalInstBtn) {
+              modalInstBtn.disabled = readOnlyDev;
+              modalInstBtn.textContent = "Update Now & Restart";
+            }
+            if (modalTrack && modalFill) {
+              modalTrack.classList.remove("visible");
+              modalFill.style.width = "0%";
+            }
           }
-          notesBox.textContent = String(st.releaseNotes || "");
+          renderUpdateBullets(modalBulletsEl, st.releaseBullets, st.releaseNotes);
+          const bulletsText = Array.isArray(st.releaseBullets) && st.releaseBullets.length > 0
+            ? st.releaseBullets.map((b) => "• " + String(b)).join("\\n")
+            : String(st.releaseNotes || "");
+          notesBox.textContent = bulletsText;
+          if (st.updateAvailable && !busy && latestVer && updaterModalShownVersion !== latestVer) {
+            if (!consoleBootDone || isBlockingOverlayOpen()) {
+              pendingUpdateModalStatus = st;
+            } else {
+              updaterModalShownVersion = latestVer;
+              openUpdateModal();
+            }
+          }
+        } else {
+          closeUpdateModal();
+        }
+      }
+      async function triggerInAppUpdateInstall() {
+        try {
+          const data = await settingsFetch("/api/updater/install", { method: "POST" });
+          renderUpdaterStatus(data);
+        } catch (err) {
+          setActionLog("Could not start update: " + (err.message || String(err)));
         }
       }
       async function loadUpdaterStatus() {
@@ -3459,20 +3669,26 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       }
       const updInstallBtn = document.getElementById("update-install-btn");
       if (updInstallBtn) {
-        updInstallBtn.addEventListener("click", async () => {
-          try {
-            const data = await settingsFetch("/api/updater/install", { method: "POST" });
-            renderUpdaterStatus(data);
-          } catch (err) {
-            setActionLog("Could not start update: " + (err.message || String(err)));
-          }
+        updInstallBtn.addEventListener("click", triggerInAppUpdateInstall);
+      }
+      const updModalInstBtn = document.getElementById("update-modal-install-btn");
+      if (updModalInstBtn) {
+        updModalInstBtn.addEventListener("click", triggerInAppUpdateInstall);
+      }
+      const updModalLaterBtn = document.getElementById("update-modal-later-btn");
+      if (updModalLaterBtn) updModalLaterBtn.addEventListener("click", closeUpdateModal);
+      const updModalCloseBtn = document.getElementById("update-modal-close-btn");
+      if (updModalCloseBtn) updModalCloseBtn.addEventListener("click", closeUpdateModal);
+      const updModalEl = document.getElementById("update-modal");
+      if (updModalEl) {
+        updModalEl.addEventListener("click", (e) => {
+          if (e.target === updModalEl) closeUpdateModal();
         });
       }
       const updNotesBtn = document.getElementById("update-notes-btn");
       if (updNotesBtn) {
         updNotesBtn.addEventListener("click", () => {
-          const notesBox = document.getElementById("update-notes-box");
-          if (notesBox) notesBox.classList.toggle("visible");
+          openUpdateModal();
         });
       }
       const updLaterBtn = document.getElementById("update-later-btn");
@@ -3712,6 +3928,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
         previousModalFocus = null;
         updateWakeStandbyHint();
+        maybeOpenPendingUpdateModal();
       }
       async function ensurePairingTlsAndRefresh(selectedIp) {
         try {
@@ -4596,8 +4813,10 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
         previousModalFocus = null;
         updateWakeStandbyHint();
+        maybeOpenPendingUpdateModal();
       }
       function openOnboardingDrawer() {
+        closeUpdateModal();
         if (!previousModalFocus) {
           previousModalFocus = document.activeElement;
         }
@@ -6119,6 +6338,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
 
       function openGuidedTour(startIdx) {
         if (!tourRoot || !tourSteps.length) return;
+        closeUpdateModal();
         if (onboardingDrawer && onboardingDrawer.classList && onboardingDrawer.classList.contains("open")) {
           onboardingDrawer.classList.remove("open");
         }
@@ -6151,6 +6371,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         }
         tourPrevFocus = null;
         updateWakeStandbyHint();
+        maybeOpenPendingUpdateModal();
       }
 
       function stepGuidedTour(delta) {
@@ -6263,6 +6484,9 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         } catch (_) {}
         const tourLaunched = await initGuidedTour(forceTour);
         await loadOnboardingStatus(!tourLaunched);
+        consoleBootDone = true;
+        await loadUpdaterStatus();
+        maybeOpenPendingUpdateModal();
       }
 
       refreshHealth();
@@ -6272,6 +6496,14 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       loadKnowledgeStatus();
       initConsoleBoot();
       connectUiSocket();
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          const m = document.getElementById("update-modal");
+          if (m && m.classList.contains("open")) {
+            closeUpdateModal();
+          }
+        }
+      });
     })();
   </script>
 </body>

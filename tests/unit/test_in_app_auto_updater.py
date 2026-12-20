@@ -314,6 +314,137 @@ async def test_updater_portable_zip_unwraps_single_top_level_folder(tmp_path: Pa
         assert (Path(staging_arg) / "Docs" / "How to Start.txt").is_file()
 
 
+def test_format_friendly_update_bullets_strips_jargon_and_caps_count() -> None:
+    from core_hub.updater import format_friendly_update_bullets
+
+    raw_notes = (
+        "## What's Changed\n"
+        "- feat(installer): keep all files in one clean OMNI-VOICE folder (#123)\n"
+        "- fix(ui): update directly from inside the app without downloading again by @dev\n"
+        "- `core_hub/updater.py` faster voice start on Windows 11\n"
+        "Full Changelog: https://github.com/smukulsaini369090-hub/OMNI-VOICE/compare/v2.10.1...v2.10.2\n"
+    )
+    bullets = format_friendly_update_bullets(raw_notes)
+    assert len(bullets) == 3
+    assert "Keep all files in one clean OMNI-VOICE folder" in bullets[0]
+    assert "feat(" not in bullets[0]
+    assert "#123" not in bullets[0]
+    assert "@dev" not in bullets[1]
+    assert "core_hub/updater.py" not in bullets[2]
+    assert all("Full Changelog" not in b for b in bullets)
+
+    fallback = format_friendly_update_bullets("")
+    assert len(fallback) >= 2
+
+
+def test_apply_inno_update_ps1_parses_and_iss_enables_restart_applications() -> None:
+    ps1_path = REPO_ROOT / "scripts" / "apply_inno_update.ps1"
+    assert ps1_path.is_file(), "scripts/apply_inno_update.ps1 must exist"
+    raw = ps1_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "must not have UTF-8 BOM"
+    text = raw.decode("utf-8")
+    assert "&&" not in text
+    assert "||" not in text
+    for required in (
+        "$ParentPid",
+        "$InstallerExe",
+        "$InstallDir",
+        "$RelaunchExe",
+        "/SILENT",
+        "/CLOSEAPPLICATIONS",
+    ):
+        assert required in text
+
+    iss_text = (REPO_ROOT / "installer" / "omni-voice-setup.iss").read_text(encoding="utf-8")
+    assert "RestartApplications=yes" in iss_text
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps_exe is not None:
+        parse_cmd = (
+            "$errs = $null; $tokens = $null; "
+            "$null = [System.Management.Automation.Language.Parser]::ParseFile("
+            f"'{ps1_path}', [ref]$tokens, [ref]$errs); "
+            "if ($errs -and $errs.Count -gt 0) { exit 1 }"
+        )
+        proc = subprocess.run(  # noqa: S603
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"PS parse failed: {proc.stderr}\n{proc.stdout}"
+
+
+async def test_updater_inno_setup_uses_apply_inno_helper_when_present(tmp_path: Path) -> None:
+    app_dir = tmp_path / "inno_with_helper"
+    data_dir = tmp_path / "data"
+    (app_dir / "scripts").mkdir(parents=True)
+    data_dir.mkdir()
+    (app_dir / "unins000.exe").write_bytes(b"mz")
+    (app_dir / "OMNI-VOICE.exe").write_bytes(b"mz")
+    (app_dir / "scripts" / "apply_inno_update.ps1").write_text("# helper\n", encoding="utf-8")
+
+    payload = b"INNO_SETUP_2_10_2"
+    sha = hashlib.sha256(payload).hexdigest()
+    release_json = {
+        "tag_name": "v2.10.2",
+        "name": "OMNI-VOICE v2.10.2",
+        "body": (
+            "- Easier 1-click updates right inside OMNI-VOICE\n"
+            "- App restarts automatically after updating"
+        ),
+        "html_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.10.2",
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "name": "omni-voice-windows-setup-2.10.2.exe",
+                "size": len(payload),
+                "browser_download_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.10.2/omni-voice-windows-setup-2.10.2.exe",
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "size": 100,
+                "browser_download_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.10.2/SHA256SUMS.txt",
+            },
+        ],
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if u.endswith("/releases/latest"):
+            return httpx.Response(200, json=release_json)
+        if u.endswith("SHA256SUMS.txt"):
+            return httpx.Response(200, text=f"{sha}  omni-voice-windows-setup-2.10.2.exe\n")
+        if u.endswith(".exe"):
+            return httpx.Response(200, content=payload)
+        return httpx.Response(404)
+
+    launched: list[tuple[list[str], Path]] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), follow_redirects=False
+    ) as client:
+        svc = AppUpdaterService(
+            current_version="2.10.1",
+            app_root=app_dir,
+            data_dir=data_dir,
+            http_client=client,
+            platform_name="win32",
+            launcher_fn=lambda argv, cwd: launched.append((list(argv), cwd)),
+        )
+        st = await svc.check_for_updates(force=True)
+        assert st.updateAvailable is True
+        assert len(st.releaseBullets) == 2
+        res = await svc.run_install_pipeline()
+        assert res.state == "applying"
+        assert len(launched) == 1
+        argv, _cwd = launched[0]
+        assert any("apply_inno_update.ps1" in a for a in argv)
+        assert "-InstallerExe" in argv
+        assert "-RelaunchExe" in argv
+
+
 def test_apply_portable_update_ps1_parses_and_preserves_user_data() -> None:
     ps1_path = REPO_ROOT / "scripts" / "apply_portable_update.ps1"
     assert ps1_path.is_file(), "scripts/apply_portable_update.ps1 must exist"
@@ -358,6 +489,11 @@ def test_updater_and_audio_routing_api_auth_csp_and_zero_innerhtml(tmp_path: Pat
     for required_id in (
         'id="update-banner"',
         'id="update-install-btn"',
+        'id="update-modal"',
+        'id="update-modal-title"',
+        'id="update-modal-bullets"',
+        'id="update-modal-install-btn"',
+        'id="update-modal-later-btn"',
         'id="ob-check-updates-btn"',
         'id="audio-auto-switch-select"',
         'id="audio-switch-toast"',

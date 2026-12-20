@@ -5,6 +5,14 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.2] - 2026-12-20
+
+### Added & Improved
+- Update right inside OMNI-VOICE in one click — no need to visit GitHub or download new installers manually anymore
+- Friendly popup automatically lets you know when a new stable version is out with clear bullet points of what is better
+- Automatic relaunch after updating so OMNI-VOICE opens right back up while keeping your API keys, saved notes, reminders, and settings safe
+- System Tray alert and status sync so Windows Tray never fights background updates and installs updates cleanly
+
 ## [2.10.1] - 2026-12-20
 
 ### Fixed

@@ -51,6 +51,18 @@ _SCRIPT_STYLE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _WINDOWS_DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z]:")
 
+_CONVENTIONAL_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:feat|fix|chore|refactor|perf|docs|style|test|build|ci|security)(?:\([^)]{1,40}\))?:\s*",
+    re.IGNORECASE,
+)
+_PR_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\s*\(#\d+\)\s*$")
+_BY_AUTHOR_RE: Final[re.Pattern[str]] = re.compile(r"\s+by\s+@[A-Za-z0-9_-]+\b.*$", re.IGNORECASE)
+_CODE_MODULE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:[a-z0-9_-]+/)+[a-z0-9_.-]+\.[a-z0-9]{1,8}\b",
+    re.IGNORECASE,
+)
+_PARENS_PATHS_RE: Final[re.Pattern[str]] = re.compile(r"\(\s*(?:[^()]*\.[a-z]{1,4}[^()]*)\s*\)")
+
 InstallMode = Literal["inno_setup", "portable_zip", "git_dev", "unix_source"]
 UpdateState = Literal[
     "idle",
@@ -90,6 +102,7 @@ class UpdateStatusResponse(BaseModel):
     assetName: str | None = None
     releaseUrl: str = RELEASES_PAGE_URL
     releaseNotes: str = ""
+    releaseBullets: list[str] = Field(default_factory=list)
     stage: str = ""
     downloadedBytes: int = Field(default=0, ge=0)
     totalBytes: int = Field(default=0, ge=0)
@@ -168,6 +181,53 @@ def sanitize_release_notes_text(raw_body: str, *, max_chars: int = 1200) -> str:
     if len(normalized) > max_chars:
         return normalized[: max_chars - 3].rstrip() + "..."
     return normalized
+
+
+def format_friendly_update_bullets(raw_body: str, *, max_bullets: int = 5) -> list[str]:
+    """Extract short, plain-language bullet highlights from GitHub release notes."""
+    default_bullets = [
+        "Faster and smoother voice replies across desktop and phone",
+        "One-click updates right inside OMNI-VOICE while keeping your data safe",
+        "Stability and security improvements across Windows and Android",
+    ]
+    cleaned = sanitize_release_notes_text(raw_body, max_chars=2400)
+    bullets: list[str] = []
+    seen: set[str] = set()
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        skip_headings = {
+            "what's changed",
+            "new contributors",
+            "added",
+            "fixed",
+            "changed",
+            "release",
+            "bug fixes, reliability, and security improvements.",
+        }
+        if low.startswith("full changelog:") or low in skip_headings:
+            continue
+        line = line.lstrip("-*• ").strip()
+        line = _CONVENTIONAL_PREFIX_RE.sub("", line).strip()
+        line = _PR_SUFFIX_RE.sub("", line).strip()
+        line = _BY_AUTHOR_RE.sub("", line).strip()
+        line = _PARENS_PATHS_RE.sub("", line).strip()
+        line = _CODE_MODULE_RE.sub("", line).strip()
+        line = re.sub(r"\s{2,}", " ", line).strip(" :;-")
+        if len(line) < 12:
+            continue
+        line = line[0].upper() + line[1:]
+        if len(line) > 115:
+            line = line[:112].rstrip() + "..."
+        key = line.lower()
+        if key not in seen:
+            seen.add(key)
+            bullets.append(line)
+        if len(bullets) >= max_bullets:
+            break
+    return bullets or default_bullets[:max_bullets]
 
 
 def extract_expected_sha256(sha256_sums_text: str, target_filename: str) -> str | None:
@@ -261,8 +321,10 @@ def _resolve_extracted_staging_root(staging_dir: Path) -> Path:
 def _default_spawn_detached(argv: list[str], cwd: Path) -> None:
     creation_flags = 0
     if sys.platform == "win32":
-        creation_flags = int(getattr(subprocess, "DETACHED_PROCESS", 0)) | int(
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        creation_flags = (
+            int(getattr(subprocess, "DETACHED_PROCESS", 0))
+            | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            | int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
         )
     subprocess.Popen(  # noqa: S603
         argv,
@@ -591,6 +653,7 @@ class AppUpdaterService:
                     else RELEASES_PAGE_URL
                 )
                 notes = sanitize_release_notes_text(str(data.get("body") or ""))
+                bullets = format_friendly_update_bullets(str(data.get("body") or ""))
                 raw_assets = data.get("assets")
                 target_asset, checksum_asset = self._select_target_assets(
                     raw_assets if isinstance(raw_assets, list) else [],
@@ -610,6 +673,7 @@ class AppUpdaterService:
                     assetName=target_asset.name if (is_newer and target_asset) else None,
                     releaseUrl=release_url,
                     releaseNotes=notes,
+                    releaseBullets=bullets if is_newer else [],
                     stage=(
                         f"OMNI-VOICE {tag_name} is ready to install."
                         if is_newer
@@ -821,16 +885,40 @@ class AppUpdaterService:
                 self._emit_status()
 
                 if self._install_mode == "inno_setup":
-                    argv = [
-                        str(dest_file),
-                        "/SILENT",
-                        "/SUPPRESSMSGBOXES",
-                        "/NORESTART",
-                        "/CLOSEAPPLICATIONS",
-                        "/RESTARTAPPLICATIONS",
-                        f"/DIR={self._app_root}",
-                    ]
-                    self._launcher_fn(argv, updates_root)
+                    inno_helper = self._app_root / "scripts" / "apply_inno_update.ps1"
+                    relaunch_exe = self._app_root / "OMNI-VOICE.exe"
+                    if inno_helper.is_file():
+                        ps_exe = shutil.which("powershell.exe") or "powershell.exe"
+                        argv = [
+                            ps_exe,
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-File",
+                            str(inno_helper),
+                            "-ParentPid",
+                            str(os.getpid()),
+                            "-InstallerExe",
+                            str(dest_file),
+                            "-InstallDir",
+                            str(self._app_root),
+                            "-RelaunchExe",
+                            str(relaunch_exe),
+                        ]
+                        self._launcher_fn(argv, self._app_root)
+                    else:
+                        argv = [
+                            str(dest_file),
+                            "/SILENT",
+                            "/SUPPRESSMSGBOXES",
+                            "/NORESTART",
+                            "/CLOSEAPPLICATIONS",
+                            "/RESTARTAPPLICATIONS",
+                            f"/DIR={self._app_root}",
+                        ]
+                        self._launcher_fn(argv, updates_root)
                 else:
                     staging_dir = updates_root / "extracted"
                     if staging_dir.exists():

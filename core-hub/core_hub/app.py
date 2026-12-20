@@ -2398,6 +2398,10 @@ def create_app(
         if cur_snap.installMode in {"git_dev", "unix_source"}:
             res_snap = await svc.run_install_pipeline(target_version=target_ver)
             return JSONResponse(status_code=409, content=res_snap.model_dump())
+        if cur_snap.state == "idle" or (
+            not cur_snap.updateAvailable and cur_snap.state != "applying"
+        ):
+            cur_snap = await svc.check_for_updates(force=True)
         if target_ver and cur_snap.latestVersion and (
             target_ver.strip().lstrip("vV") != cur_snap.latestVersion
         ):

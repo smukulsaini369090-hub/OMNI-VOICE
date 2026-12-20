@@ -230,4 +230,86 @@ test.describe("OMNI-VOICE Console & HUD Wave 1 E2E", () => {
     expect(errors).toEqual([]);
     expect(hudErrors).toEqual([]);
   });
+
+  test("In-app update popup renders plain bullet points, >= 44px mobile controls, and zero overflow", async ({
+    page,
+  }) => {
+    const errors = attachErrorCollectors(page);
+    await page.route("**/api/updater/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          state: "update_available",
+          installMode: "inno_setup",
+          currentVersion: "2.10.1",
+          latestVersion: "2.10.2",
+          tagName: "v2.10.2",
+          updateAvailable: true,
+          assetName: "omni-voice-windows-setup-2.10.2.exe",
+          releaseUrl: "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.10.2",
+          releaseNotes: "- One-click update inside the app",
+          releaseBullets: [
+            "Update right inside OMNI-VOICE in one click",
+            "Friendly popup shows what is better",
+            "App reopens automatically after updating",
+          ],
+          stage: "OMNI-VOICE v2.10.2 is ready to install.",
+          downloadedBytes: 0,
+          totalBytes: 5_700_000,
+          percent: 0,
+          checksumVerified: false,
+          error: null,
+          errorCode: null,
+          guidance: null,
+          lastCheckedEpochMs: Date.now(),
+        }),
+      });
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const onboardingRespPromise = page.waitForResponse((r) =>
+      r.url().includes("/api/onboarding/status"),
+    );
+    await page.goto("/");
+    await onboardingRespPromise;
+
+    const wizardDialog = page.getByRole("dialog", { name: "Setup & Diagnostics Wizard" });
+    try {
+      await wizardDialog.waitFor({ state: "visible", timeout: 1500 });
+      await wizardDialog.getByRole("button", { name: "Close" }).click();
+      await expect(wizardDialog).toBeHidden();
+    } catch {
+      // Wizard remains closed when keys or offline mode were previously configured.
+    }
+
+    const modal = page.locator("#update-modal");
+    await expect(modal).toBeVisible({ timeout: 8_000 });
+    await expect(page.locator("#update-modal-title")).toContainText("v2.10.2");
+    await expect(page.locator("#update-modal-bullets li")).toHaveCount(3);
+    await expect(page.locator("#update-modal-bullets")).toContainText(
+      "Update right inside OMNI-VOICE in one click",
+    );
+    await expectNoHorizontalOverflow(page);
+
+    // Dismissing popup keeps top banner accessible and allows reopening via What's New
+    await page.locator("#update-modal-later-btn").click();
+    await expect(modal).toBeHidden();
+    await expect(page.getByText("Connected", { exact: true }).first()).toBeVisible();
+    await expect(page.locator("#update-banner")).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator("#update-notes-btn").click();
+    await expect(modal).toBeVisible();
+    await page.waitForTimeout(260);
+    await expectNoHorizontalOverflow(page);
+    const instBox = await page.locator("#update-modal-install-btn").boundingBox();
+    const laterBox = await page.locator("#update-modal-later-btn").boundingBox();
+    expect((instBox?.height ?? 0) >= 44).toBe(true);
+    expect((laterBox?.height ?? 0) >= 44).toBe(true);
+
+    await page.keyboard.press("Escape");
+    await expect(modal).toBeHidden();
+    expect(errors).toEqual([]);
+  });
 });

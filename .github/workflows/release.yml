@@ -295,6 +295,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Checkout repository for release notes
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
       - name: Download build artifacts
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
@@ -308,6 +313,50 @@ jobs:
           sha256sum omni-voice-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Build friendly release notes body
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          ver = tag.lstrip("vV")
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
+          bullets = []
+          if m:
+              for raw in m.group(1).splitlines():
+                  s = raw.strip()
+                  if s.startswith("- "):
+                      clean = s[2:].replace("**", "").replace("`", "")
+                      clean = re.sub(r"\s*\([^)]*\.(?:py|ps1|cs|iss|yml|kt|tsx?)\)", "", clean).strip()
+                      if clean:
+                          bullets.append(f"- {clean}")
+                  if len(bullets) >= 6:
+                      break
+          if not bullets:
+              bullets = [
+                  "- Automatic 1-click updates right inside OMNI-VOICE while keeping your data safe.",
+                  "- Faster and more reliable voice controls across Windows and Android.",
+                  "- Important stability and security improvements.",
+              ]
+          lines = [
+              f"## OMNI-VOICE {tag} (Stable Release)",
+              "",
+              "### What's New",
+              *bullets,
+              "",
+              "### Easy Upgrade",
+              "- Existing Windows & Android users (`v2.10.0+`): update directly inside OMNI-VOICE in one click — no manual download needed.",
+              "- Your API key, saved notes, reminders, and settings stay safe automatically.",
+          ]
+          Path("release_body.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
       - name: Upload checksums artifact
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
@@ -319,7 +368,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # softprops/action-gh-release@v3 (v3.0.5)
         with:
-          generate_release_notes: true
+          body_path: release_body.md
+          generate_release_notes: false
           files: |
             release-assets/*.apk
             release-assets/*.exe

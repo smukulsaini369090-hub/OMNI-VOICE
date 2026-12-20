@@ -334,7 +334,7 @@ def _assert_ps1_parse_file_clean(ps1_path: Path) -> None:
 def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
     tmp_path: Path,
 ) -> None:
-    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.10.1."""
+    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.10.2."""
     ps1_path = REPO_ROOT / "start_omni_voice.ps1"
     raw_bytes = ps1_path.read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf"), "start_omni_voice.ps1 must not have UTF-8 BOM"
@@ -353,7 +353,7 @@ def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
     tray_mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = tray_mod
     spec.loader.exec_module(tray_mod)
-    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.10.1"
+    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.10.2"
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if sys.platform == "win32" and ps_exe is not None:
@@ -529,6 +529,8 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
         "Start Here.txt",
         'Join-Path $zipRoot "OMNI-VOICE"',
         "Compress-Archive -Path $zipAppDir",
+        "body_path: release_body.md",
+        "generate_release_notes: false",
     ):
         assert required_rel in rel_text, f"Missing '{required_rel}' in release.yml"
 
@@ -1194,6 +1196,76 @@ def test_bootstrap_python_install_falls_back_to_system_python_312(
     assert str(system_py) in uv_calls
     log_text = (sandbox / "logs" / "installer_bootstrap.log").read_text(encoding="utf-8")
     assert "system python 3.12" in log_text.lower()
+
+
+def test_tray_stops_watchdog_when_hub_update_is_applying(tmp_path: Path) -> None:
+    """Tray syncs Hub updater status, notifies cleanly once, and stops watchdog on 'applying'."""
+    tray_path = REPO_ROOT / "scripts" / "tray_app.py"
+    spec = importlib.util.spec_from_file_location("omni_tray_updater_sync_test", tray_path)
+    assert spec is not None and spec.loader is not None
+    tray_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = tray_mod
+    spec.loader.exec_module(tray_mod)
+
+    notices: list[tuple[str, str]] = []
+
+    class _FakeIcon:
+        title = ""
+        icon = None
+
+        def update_menu(self) -> None:
+            return None
+
+        def notify(self, msg: str, title: str) -> None:
+            notices.append((title, msg))
+
+        def stop(self) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, updater_payload: dict[str, object]) -> None:
+            self.payload = updater_payload
+
+        def fetch_health(self) -> dict[str, object]:
+            return {"status": "ok", "fsmState": "IDLE_WAKEWORD", "listeningMode": "wake_word"}
+
+        def get_updater_status(self) -> dict[str, object]:
+            return dict(self.payload)
+
+        def close(self) -> None:
+            return None
+
+    app = tray_mod.OmniTrayApplication(
+        hub_url="http://127.0.0.1:8765",
+        client=_FakeClient(
+            {
+                "state": "update_available",
+                "updateAvailable": True,
+                "latestVersion": "2.10.2",
+                "tagName": "v2.10.2",
+                "releaseUrl": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.10.2",
+                "releaseBullets": ["Cleaner 1-click updates right inside OMNI-VOICE."],
+            }
+        ),
+        watchdog_enabled=True,
+        update_installer=lambda: True,
+        installed_version="2.10.1",
+    )
+    app._icon = _FakeIcon()
+    app._sync_hub_updater_status()
+    assert len(notices) == 1
+    assert "2.10.2" in notices[0][0]
+    assert "Install v2.10.2" in app.update_menu_label()
+
+    # Duplicate sync for same version must not re-spam tray balloon notification
+    app._sync_hub_updater_status()
+    assert len(notices) == 1
+
+    # When update reaches 'applying', watchdog shuts down Tray cleanly without respawning Hub
+    app._client.payload = {"state": "applying", "latestVersion": "2.10.2"}
+    app._sync_hub_updater_status()
+    assert app._watchdog_enabled is False
+    assert app._stop_event.is_set() is True
 
 
 
