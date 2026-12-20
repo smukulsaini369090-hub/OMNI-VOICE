@@ -32,3 +32,25 @@
 - [x] **Task 7: Wave 1 + Wave 2 Institutional Hardening (`v2.9.0`)**
   - **Targets:** `core-hub/core_hub/{time_parser,vector_index,hub_tools,memory_store,app,console,hud,orchestrator,offline_fallback,session_manager}.py`, `workers/workers/scheduler.py`, `security-policy/security_policy/path_guard.py`, `scripts/{floating_hud,setup_models,tray_app,OmniVoiceLauncher}.*`, `web/e2e/`, `tests/unit/test_wave2_*.py`
   - **Scope:** Stabilized persistent reminders scheduler + hybrid FTS5/MiniLM knowledge index (8 Hub tools total) + Playwright E2E; hardened PathGuard/vector_index TOCTOU & corrupted-BLOB handling; added forward-only `PRAGMA user_version` migrations (`SCHEMA_VERSION = 2`) + retention pruning, auth-gated redacted `GET /admin/diagnostics/export`, soak/chaos tests, config/doc drift reconciliation, and `v2.9.0` version parity.
+
+## `v2.11.0` Reliability, Offline Fast-Path & Cross-Device Clipboard Continuity
+
+- [x] **Task 8: Harden `mcp_router.py` Envelope Precedence & Plain Error Translation**
+  - **Targets:** `core-hub/core_hub/mcp_router.py`, `core-hub/core_hub/offline_fallback.py`, `core-hub/core_hub/console.py`, `tests/unit/test_v211_hardening_continuity.py`
+  - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_v211_hardening_continuity.py -k mcp_envelope -v`
+
+- [x] **Task 9: Offline Connection Handling & `< 5 ms` Deterministic Tier-1 Fast-Path**
+  - **Targets:** `core-hub/core_hub/offline_fallback.py`, `tests/unit/test_v211_hardening_continuity.py`, `tests/unit/test_offline_speech_onnx.py`
+  - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_v211_hardening_continuity.py tests/unit/test_offline_speech_onnx.py -v`
+
+- [x] **Task 10: RSS 2 MB Streaming, Bounded SSRF Redirects & Honest Briefing Speech**
+  - **Targets:** `workers/workers/news_briefing.py`, `core-hub/core_hub/offline_fallback.py`, `tests/unit/test_v211_hardening_continuity.py`, `tests/unit/test_workers.py`
+  - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_v211_hardening_continuity.py tests/unit/test_workers.py -v`
+
+- [x] **Task 11: Cross-Device Clipboard Privacy, Tag Unwrap & HMAC-SHA256 `hubv1` Paired Grant**
+  - **Targets:** `security-policy/security_policy/{nonce_manager,engine}.py`, `core-hub/core_hub/orchestrator.py`, `mcp-adapters/{windows/omni_mcp_windows,macos/omni_mcp_macos,linux/omni_mcp_linux}/system_control.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{ToolRegistry,VoiceForegroundService}.kt`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/ToolRegistryTest.kt`
+  - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_v211_hardening_continuity.py tests/unit/test_security_policy.py tests/unit/test_adversarial_security.py -v` and `mcp-adapters\android\gradlew.bat testDebugUnitTest --no-daemon`
+
+- [x] **Task 12: Plain UI/Voice Error Translation, `v2.11.0` Version Parity & Launcher Rebuild**
+  - **Targets:** `core-hub/core_hub/console.py`, `pyproject.toml`, `uv.lock`, `web/package.json`, `web/package-lock.json`, `web/src/data/omniData.ts`, `installer/omni-voice-setup.iss`, `mcp-adapters/android/app/build.gradle.kts`, `scripts/{tray_app.py,OmniVoiceLauncher.cs}`, `README.md`, `CHANGELOG.md`, `llms.txt`, `tests/unit/`
+  - **Gate:** Full pytest, `ruff`, `mypy --strict` (Win+Linux), `check_zero_stubs.py`, `bandit -ll`, `gitleaks`, `npm --prefix web run test:e2e`, `./gradlew testDebugUnitTest`.

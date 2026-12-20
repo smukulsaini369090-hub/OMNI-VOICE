@@ -53,6 +53,7 @@ import java.io.StringReader
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -62,6 +63,8 @@ import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -240,6 +243,56 @@ interface AndroidPlatformBridge {
     ): BridgeExecutionOutcome
 }
 
+private val CLIPBOARD_OUTER_TAG_REGEX = Regex(
+    "^\\s*<untrusted_os_data\\b[^>]*>(.*)</untrusted_os_data>\\s*$",
+    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+)
+private val CLIPBOARD_CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]")
+private val PAIRED_GRANT_NONCE_REGEX = Regex("^[0-9a-fA-F]{16,32}$")
+
+fun unwrapUntrustedClipboardText(rawText: String, maxChars: Int = 4096): String {
+    var text = rawText
+    for (i in 0 until 5) {
+        val m = CLIPBOARD_OUTER_TAG_REGEX.matchEntire(text) ?: break
+        text = m.groupValues[1]
+    }
+    return CLIPBOARD_CONTROL_CHAR_REGEX.replace(text, "").take(maxChars)
+}
+
+fun evaluateAndroidClipboardReadPrecheck(
+    foregroundPkg: String,
+    foregroundTitle: String,
+    isFlagSecure: Boolean,
+    rawClipText: String,
+    selfPackageName: String,
+    sdkInt: Int,
+): ToolErrorPayload? {
+    if (foregroundPkg.isNotBlank() || foregroundTitle.isNotBlank() || isFlagSecure) {
+        val privacy = PrivacyGuard.checkForeground(foregroundPkg, foregroundTitle, isFlagSecure)
+        if (!privacy.allowed) {
+            return ToolErrorPayload(
+                code = ToolErrorCode.PRIVACY_REDACTED.wireValue,
+                message = privacy.reason,
+                retryable = false,
+            )
+        }
+    }
+    if (
+        sdkInt >= 29
+        && rawClipText.isBlank()
+        && foregroundPkg.isNotBlank()
+        && foregroundPkg != selfPackageName
+    ) {
+        return ToolErrorPayload(
+            code = ToolErrorCode.PERMISSION_REQUIRED.wireValue,
+            message = "Android blocks background apps from reading the clipboard.",
+            retryable = false,
+            remediationHint = "Unlock your phone and briefly open OMNI-VOICE, then ask again.",
+        )
+    }
+    return null
+}
+
 /**
  * Single-use, 15s-TTL, SHA-256 digest-bound Tier-2 nonce manager.
  */
@@ -253,6 +306,7 @@ class AndroidNonceManager {
     private val random = SecureRandom()
     private val lock = Any()
     private val active = HashMap<String, StoredChallenge>()
+    private val consumedPairedNonces = LinkedHashMap<String, Boolean>(64, 0.75f, false)
 
     fun canonicalDigest(toolName: String, args: JsonObject): String {
         val filtered = buildJsonObject {
@@ -304,6 +358,55 @@ class AndroidNonceManager {
             }
             stored.consumed = true
             return stored.digest == expectedDigest
+        }
+    }
+
+    fun verifyPairedGrant(
+        grant: String,
+        toolName: String,
+        args: JsonObject,
+        sharedSecret: String?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val secret = sharedSecret?.trim().orEmpty()
+        if (secret.isEmpty() || grant.isBlank()) return false
+        val parts = grant.trim().split('.')
+        if (parts.size != 4 || parts[0] != "hubv1") return false
+        val expMs = parts[1].toLongOrNull() ?: return false
+        val nonce16 = parts[2]
+        val sigHex = parts[3].lowercase()
+        if (!PAIRED_GRANT_NONCE_REGEX.matches(nonce16) || sigHex.length != 64) return false
+        if (expMs <= nowEpochMs || (expMs - nowEpochMs) > (TTL_SECONDS + 5) * 1000L) return false
+
+        val expectedDigest = canonicalDigest(toolName, args)
+        val signingInput = "$expMs.$nonce16.$expectedDigest"
+        val expectedSigHex = try {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+            mac.doFinal(signingInput.toByteArray(StandardCharsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            return false
+        }
+        val sigMatch = MessageDigest.isEqual(
+            sigHex.toByteArray(StandardCharsets.UTF_8),
+            expectedSigHex.toByteArray(StandardCharsets.UTF_8),
+        )
+        if (!sigMatch) return false
+
+        synchronized(lock) {
+            if (consumedPairedNonces.containsKey(nonce16)) {
+                return false
+            }
+            if (consumedPairedNonces.size >= 1024) {
+                val iter = consumedPairedNonces.entries.iterator()
+                if (iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
+            }
+            consumedPairedNonces[nonce16] = true
+            return true
         }
     }
 
@@ -764,6 +867,30 @@ class RealAndroidPlatformBridge(
                 } else {
                     ""
                 }
+                val a11yMeta = OmniAccessibilityService.currentInstance()?.currentForegroundMetadata()
+                val fgPkg = a11yMeta?.first.orEmpty()
+                val fgTitle = a11yMeta?.second.orEmpty()
+                val fgSecure = a11yMeta?.third ?: false
+                val precheckErr = evaluateAndroidClipboardReadPrecheck(
+                    foregroundPkg = fgPkg,
+                    foregroundTitle = fgTitle,
+                    isFlagSecure = fgSecure,
+                    rawClipText = raw,
+                    selfPackageName = context.packageName,
+                    sdkInt = Build.VERSION.SDK_INT,
+                )
+                if (precheckErr != null) {
+                    return BridgeExecutionOutcome(
+                        ok = false,
+                        securityTier = if (precheckErr.code == ToolErrorCode.PRIVACY_REDACTED.wireValue) {
+                            SecurityTier.TIER_3
+                        } else {
+                            SecurityTier.TIER_1
+                        },
+                        quarantined = false,
+                        error = precheckErr,
+                    )
+                }
                 val (quarantined, truncated) = TextQuarantineSanitizer.quarantine(
                     source = "clipboard",
                     rawText = raw,
@@ -781,7 +908,8 @@ class RealAndroidPlatformBridge(
                 )
             }
             "write" -> {
-                val payload = text ?: return validationErrorOutcome("'text' is required for clipboard write")
+                val rawPayload = text ?: return validationErrorOutcome("'text' is required for clipboard write")
+                val payload = unwrapUntrustedClipboardText(rawPayload)
                 cm.setPrimaryClip(ClipData.newPlainText("omni_voice", payload))
                 BridgeExecutionOutcome(
                     ok = true,
@@ -2173,9 +2301,25 @@ class RealAndroidPlatformBridge(
 class ToolRegistry(
     private val bridge: AndroidPlatformBridge,
     private val nonceManager: AndroidNonceManager = AndroidNonceManager(),
+    private val hubSharedSecretProvider: () -> String? = { null },
 ) {
     private val json = Json {
         encodeDefaults = true
+    }
+
+    @Volatile
+    private var runtimeHubSharedSecret: String? = null
+
+    fun updateHubSharedSecret(secret: String?) {
+        runtimeHubSharedSecret = secret?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun verifyConfirmationNonce(nonce: String, toolName: String, args: JsonObject): Boolean {
+        if (nonce.startsWith("hubv1.")) {
+            val secret = runtimeHubSharedSecret ?: hubSharedSecretProvider()?.takeIf { it.isNotBlank() }
+            return nonceManager.verifyPairedGrant(nonce, toolName, args, secret)
+        }
+        return nonceManager.consume(nonce, toolName, args)
     }
 
     fun getToolSpec(name: String): ToolSpec? = SPEC_MAP[name]
@@ -2248,6 +2392,22 @@ class ToolRegistry(
 
     fun dispatch(toolName: String, arguments: JsonObject): ToolResultEnvelope {
         val startNs = System.nanoTime()
+        val effectiveArguments = if (
+            toolName == "clipboard.manage"
+            && (arguments["text"] as? JsonPrimitive)?.isString == true
+        ) {
+            buildJsonObject {
+                for ((k, v) in arguments) {
+                    if (k == "text" && v is JsonPrimitive && v.isString) {
+                        put(k, unwrapUntrustedClipboardText(v.content))
+                    } else {
+                        put(k, v)
+                    }
+                }
+            }
+        } else {
+            arguments
+        }
         val spec = SPEC_MAP[toolName]
             ?: return ToolResultEnvelope(
                 ok = false,
@@ -2264,7 +2424,7 @@ class ToolRegistry(
                 ),
             )
 
-        if (spec.name == "app.launch" && PrivacyGuard.isTier3ElevatedApp(strOrNull(arguments, "appIdentifier").orEmpty())) {
+        if (spec.name == "app.launch" && PrivacyGuard.isTier3ElevatedApp(strOrNull(effectiveArguments, "appIdentifier").orEmpty())) {
             return ToolResultEnvelope(
                 ok = false,
                 toolName = spec.name,
@@ -2281,9 +2441,9 @@ class ToolRegistry(
             )
         }
 
-        val validationError = validateArguments(spec, arguments)
+        val validationError = validateArguments(spec, effectiveArguments)
         if (validationError != null) {
-            val errCode = if (toolName == "shell.safe_run" && arguments.containsKey("commandId")) {
+            val errCode = if (toolName == "shell.safe_run" && effectiveArguments.containsKey("commandId")) {
                 ToolErrorCode.POLICY_TIER_3_BLOCKED.wireValue
             } else {
                 ToolErrorCode.VALIDATION_ERROR.wireValue
@@ -2309,14 +2469,14 @@ class ToolRegistry(
         }
 
         if (spec.name == "ui.click") {
-            return dispatchUiClick(spec, arguments, startNs)
+            return dispatchUiClick(spec, effectiveArguments, startNs)
         }
 
-        val nonce = strOrNull(arguments, "confirmationNonce")
-        val tier2Reason = checkTier2Gate(spec.name, arguments)
+        val nonce = strOrNull(effectiveArguments, "confirmationNonce")
+        val tier2Reason = checkTier2Gate(spec.name, effectiveArguments)
         if (tier2Reason != null) {
             if (nonce.isNullOrBlank()) {
-                val challenge = nonceManager.issue(spec.name, arguments, tier2Reason)
+                val challenge = nonceManager.issue(spec.name, effectiveArguments, tier2Reason)
                 return ToolResultEnvelope(
                     ok = false,
                     toolName = spec.name,
@@ -2334,7 +2494,7 @@ class ToolRegistry(
                     confirmationChallenge = challenge,
                 )
             }
-            if (!nonceManager.consume(nonce, spec.name, arguments)) {
+            if (!verifyConfirmationNonce(nonce, spec.name, effectiveArguments)) {
                 return ToolResultEnvelope(
                     ok = false,
                     toolName = spec.name,
@@ -2352,9 +2512,9 @@ class ToolRegistry(
             }
         }
 
-        val outcome = executeBridge(spec.name, arguments)
+        val outcome = executeBridge(spec.name, effectiveArguments)
         if (outcome.requiresNonceSummary != null) {
-            val challenge = nonceManager.issue(spec.name, arguments, outcome.requiresNonceSummary)
+            val challenge = nonceManager.issue(spec.name, effectiveArguments, outcome.requiresNonceSummary)
             return ToolResultEnvelope(
                 ok = false,
                 toolName = spec.name,
@@ -2477,7 +2637,7 @@ class ToolRegistry(
                     confirmationChallenge = challenge,
                 )
             }
-            if (!nonceManager.consume(nonce, spec.name, arguments)) {
+            if (!verifyConfirmationNonce(nonce, spec.name, arguments)) {
                 return ToolResultEnvelope(
                     ok = false,
                     toolName = spec.name,

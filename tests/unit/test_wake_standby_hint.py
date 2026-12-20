@@ -191,8 +191,8 @@ def test_native_floating_hud_dynamic_wake_standby_hint_gating() -> None:
 
 
 def test_console_and_web_hud_markup_csp_and_omni_data_truth() -> None:
-    console_html = render_operator_console_html("2.10.2")
-    hud_html = render_floating_hud_html("2.10.2")
+    console_html = render_operator_console_html("2.11.0")
+    hud_html = render_floating_hud_html("2.11.0")
 
     c_dom = _HtmlSecurityCollector()
     c_dom.feed(console_html)

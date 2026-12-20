@@ -17,7 +17,13 @@ from typing import Any, Final
 
 import psutil  # type: ignore[import-untyped]
 import structlog
-from security_policy import PathGuard, PathSecurityError, quarantine_untrusted_text, redact_secrets
+from security_policy import (
+    PathGuard,
+    PathSecurityError,
+    quarantine_untrusted_text,
+    redact_secrets,
+    unwrap_untrusted_clipboard_text,
+)
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.tool_schemas import (
     AllowedShellCommandId,
@@ -519,13 +525,14 @@ class MacosSystemController:
                     ToolErrorCode.VALIDATION_ERROR,
                     "clipboard.manage action='write' requires non-null 'text'",
                 )
+            clean_text = unwrap_untrusted_clipboard_text(params.text)
             if self._clipboard_writer is not None:
-                await asyncio.to_thread(self._clipboard_writer, params.text)
+                await asyncio.to_thread(self._clipboard_writer, clean_text)
             else:
                 self._require_darwin("macOS pbcopy/pbpaste clipboard")
                 pbcopy = shutil.which("pbcopy") or "/usr/bin/pbcopy"
-                await _exec_cmd([pbcopy], stdin_bytes=params.text.encode("utf-8"))
-            redacted = redact_secrets(params.text)
+                await _exec_cmd([pbcopy], stdin_bytes=clean_text.encode("utf-8"))
+            redacted = redact_secrets(clean_text)
             truncated = len(redacted) > _MAX_OUTPUT_CHARS
             return ClipboardManageOutput(
                 action=params.action.value,

@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — OMNI-VOICE System Blueprint
 
-**Status:** Active Architecture (v2.10.2 — 21 Universal MCP Tools + 8 Built-in Core Hub Tools)  
+**Status:** Active Architecture (v2.11.0 — 21 Universal MCP Tools + 8 Built-in Core Hub Tools)  
 **Target Latency:** `< 800 ms` End-to-End Voice Turn (`< 100 ms` Barge-In Halt, `< 150 ms` Local MCP Tool Dispatch)  
 **Target Platforms:** Windows 11, Android 14+ (API 34/35), macOS 14+, Linux (Wayland & X11)
 
@@ -30,7 +30,7 @@ OMNI-VOICE/
 ├── SECURITY_MATRIX.md                     # 3-tier sandbox & red-team threat matrix
 ├── SECURITY.md                            # Security disclosure policy & defense summary
 ├── CONTRIBUTING.md                        # Developer setup, TDD & PR checklist
-├── CHANGELOG.md                           # Keep-a-Changelog release history (v1.0.0–v2.10.2)
+├── CHANGELOG.md                           # Keep-a-Changelog release history (v1.0.0–v2.11.0)
 ├── CODE_OF_CONDUCT.md                     # Contributor Covenant v2.1
 ├── LICENSE                                # MIT License
 ├── pyproject.toml                         # Root uv workspace + mypy/ruff/pytest config
@@ -338,3 +338,23 @@ flowchart TD
 | **Universal Navigation (`input.shortcut`, `input.scroll`)** | Win32 `SendInput` (`KEYEVENTF_EXTENDEDKEY` chords: `Alt+Tab`, `Win+Left/Right/Up/Down`, `Win+Ctrl+Left/Right/D`, edit chords + `MOUSEEVENTF_WHEEL`/`HWHEEL`) | `OmniAccessibilityService` global actions (`Recents`, `Home`, `Back`, `Split Screen`), `ACTION_COPY`/`PASTE`/`SCROLL_FORWARD`/`BACKWARD`, `GestureDescription` directional swipe | `Quartz` `CGEventCreateKeyboardEvent` + `CGEventCreateScrollWheelEvent` | `wtype` (Wayland) / `xdotool` (X11) chords & pointer wheel click `4`–`7` | PrivacyFilter fails closed on banking/password/incognito windows & scroll coordinates; edit shortcuts Tier-3 blocked in terminals; `enter`/`delete_selection` enforce 15s Tier-2 voice nonce. |
 | **Screen Text OCR & Intelligent Search (`screen.find_text`, `ui.search`)** | Deep UIA tree + DPI-aligned built-in Windows 10/11 WinRT `Windows.Media.Ocr.OcrEngine` (`OmniWinOcr.cs`, stdin PNG); 4-stage UIA input / icon / OCR / `Ctrl+F` search cascade | `OmniAccessibilityService` text/contentDesc/hint bounds lookup + `ACTION_CLICK` / `ACTION_SET_TEXT` + `ACTION_IME_ENTER` | Deep `AXUIElement` text & `AXSearchField` lookup + `Cmd+F` fallback | AT-SPI2 node lookup + `Ctrl+F` / pointer click | `PrivacyFilter` fails closed; clicked words check Tier-2 (`send`, `submit`, `buy`, `delete`, etc.) and Tier-3 rules; `ui.search` blocks terminals and password inputs; `screen.capture_safe` JPEGs stream directly to Gemini Live vision. |
 | **Background Daemon & Launcher** | `OMNI-VOICE.exe` zero-terminal GUI launcher (`OmniVoiceLauncher.cs`), System Tray (`tray_app.py`), Windows Task Scheduler (`install_windows_task.ps1`) | Sticky `VoiceForegroundService` + `BOOT_COMPLETED` receiver (optional) | `launchd` LaunchAgent (`~/Library/LaunchAgents`) | `systemd --user` unit (`omni-voice-linux.service`) | CLI foreground mode (`start_omni_voice.ps1` / `uvicorn`) remains fully functional without daemon registration. |
+
+---
+
+## 9. `v2.11.0` Reliability, Offline Fast-Path & Cross-Device Clipboard Continuity
+
+### 9.1 Scope, Constraints & Approved Option B Tradeoffs
+- **Goal:** Eliminate brittle MCP envelope parsing, offline cold-start / Ollama-down dead ends, clipped/stale RSS news briefings, and cross-device clipboard friction across Windows, macOS, Linux, and Android — strictly keeping `SCHEMAS.json` at **21 universal OS tools** and `hub_tools.py` at **8 built-in Hub tools** with ₹0 local/free-tier operation and zero external CDNs.
+- **Tradeoff Locks:**
+  1. **MCP Envelope Precedence:** Validate `TextContent` JSON via `ToolResultEnvelope.model_validate` *before* `structured_content`; scan all `TextContent` chunks; preserve `quarantined` flags; fail closed (`ok=False`) on unparseable payloads instead of synthesizing `ok=True`.
+  2. **Deterministic Offline Fast-Path (`OfflineCircuitBreaker`):** Route unambiguous single-intent Tier-1 voice commands (`system.media`, `system.volume_brightness`, safe `dnd`/`night_light` in `system.control_center`, `reminder.manage`) in `< 5 ms` through `PolicyEngine` / `execute_hub_tool` without invoking Ollama first, supporting both English and Hinglish. Catch `httpx.ConnectError`/`TimeoutException` cleanly in `OllamaLlmBackend`, preserve `OllamaLlmBackend` model-pull hint string for unit contract parity while rewriting TTS output in `OfflineCircuitBreaker` into everyday spoken language, and cap fallback examples to 2–3 phrases.
+  3. **RSS & Briefing Hardening (`workers/news_briefing.py`):** Stream up to **2 MB** (`2_097_152` bytes) per feed, follow at most **3 redirects** sharing a single `2.0 s` wall-clock budget, reject `https -> http` downgrades, re-run `validate_public_url` + DNS pinning per hop, skip `_save_cached` when `all_items` is empty and any feed errored, and speak an honest load-failure message instead of claiming readiness on empty items.
+  4. **Cross-Device Clipboard Continuity & Shared-Secret HMAC Grant:**
+     - Add `"clipboard.manage"` to `_FOREGROUND_SENSITIVE_TOOLS` in `orchestrator.py` when `target_platform != OsPlatform.ANDROID`, and enforce `PrivacyFilter.check_window` in `PolicyEngine` when `clipboard.manage(action="read")` runs on desktop hosts with explicit foreground metadata absent or blocked.
+     - Unwrap outer `<untrusted_os_data ...>...</untrusted_os_data>` wrappers and strip unsafe control bytes (`<= 4096` chars) before Tier-2 digesting and desktop/Android clipboard writes so raw XML quarantine tags are never pasted.
+     - On Android `ToolRegistry.clipboardManage("read")`, enforce `PrivacyGuard.checkForeground(...)` using `OmniAccessibilityService.currentForegroundMetadata()` and return `PERMISSION_REQUIRED` with explicit 1-step guidance when background clipboard access is blocked by Android 10+ focus restrictions.
+     - Eliminate Hub vs. Android Tier-2 split-brain using a single-use HMAC-SHA256 `<= 15 s` paired grant (`hubv1.<exp_ms>.<nonce16>.<hmac_hex>`) over `bearerToken` bound to canonical JSON `{"args":<sorted>,"tool":<name>}`, keeping `SCHEMAS.json` unchanged and translating internal tool errors / Tier-2 prompts into plain, device-aware prose.
+
+### 9.2 Verification Gate (`v2.11.0`)
+- Red-Green-Refactor TDD across `tests/unit/test_v211_hardening_continuity.py` and `ToolRegistryTest.kt`.
+- Full Python gate (`pytest`, `ruff check .`, `mypy --strict` Win + Linux, `check_zero_stubs.py --strict-dirs`, `bandit -ll`), Android (`./gradlew testDebugUnitTest`), Next.js (`lint`, `test`, `build`, `test:e2e`), `gitleaks`, and rebuilt `OMNI-VOICE.exe`.

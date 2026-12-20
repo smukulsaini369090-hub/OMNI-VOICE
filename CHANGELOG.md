@@ -5,6 +5,14 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.0] - 2026-12-20
+
+### Reliability, Offline Fast-Path & Cross-Device Continuity
+- Fixed MCP envelope precedence so spoke JSON payloads inside `TextContent` are validated strictly before `structuredContent` and invalid/malformed responses fail closed instead of fabricating success
+- Added `< 5 ms` offline fast-path routing (`OfflineCircuitBreaker`) for clear single-intent volume, brightness, media playback, Do Not Disturb, night light, and timer commands in English and Hinglish, plus clean Ollama unreachable/timeout handling without CLI syntax in speech or console setup hints
+- Hardened `NewsBriefingWorker` with 2 MB streamed RSS feed limits, up to 3 SSRF-revalidated HTTPS redirects sharing one 2s budget, non-empty cache preservation when feeds fail, and honest spoken failure messages
+- Unified cross-device PC ↔ Android clipboard continuity and privacy: automatic outer quarantine tag unwrapping across all desktop/Android spokes, foreground privacy protection when reading desktop/Android clipboards, clear Android background-focus remediation, single-use `<= 15s` HMAC-SHA256 `hubv1` cross-device confirmation grants, and plain everyday action labels in Operator Console
+
 ## [2.10.2] - 2026-12-20
 
 ### Added & Improved

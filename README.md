@@ -186,15 +186,15 @@ Measured on **Windows 11 (`win32`)** via `uv run --no-sync python scripts/benchm
 
 No Git clone or manual SDK toolchain setup required for everyday Windows users:
 
-| Platform | Direct Download (`v2.10.2`) | What It Does |
+| Platform | Direct Download (`v2.11.0`) | What It Does |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64) — Recommended** | **[Download `omni-voice-windows-setup-2.10.2.exe`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.10.2/omni-voice-windows-setup-2.10.2.exe)** | Per-user installer (zero admin UAC). Keeps all files inside one clean `OMNI-VOICE` folder (default: `%LOCALAPPDATA%\OMNI-VOICE`), sets up voice models, and automatically notifies & updates in-app for all future releases. |
-| **Windows Portable Bundle** | **[Download `omni-voice-windows-portable-2.10.2.zip`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.10.2/omni-voice-windows-portable-2.10.2.zip)** | Extracts cleanly into one `OMNI-VOICE\` folder with `Docs\` and `Start Here.txt`. Open `OMNI-VOICE.exe` (or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1`). |
-| **Android 14+ Companion Spoke** | **[Download `omni-voice-android-spoke-2.10.2.apk`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.10.2/omni-voice-android-spoke-2.10.2.apk)** | Companion app with LiteRT TFLite wake-word, Quick Tile, Home Widget, CameraX Vision, in-app OTA popup, and 1-tap QR pairing with your PC Hub. |
-| **Release Integrity & Checksums** | **[`v2.10.2` Release Notes](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.10.2)** · **[`SHA256SUMS.txt`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.10.2/SHA256SUMS.txt)** | Verify SHA-256 digests (`Get-FileHash <file> -Algorithm SHA256`) before running. |
+| **Windows 10 / 11 (x64) — Recommended** | **[Download `omni-voice-windows-setup-2.11.0.exe`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.11.0/omni-voice-windows-setup-2.11.0.exe)** | Per-user installer (zero admin UAC). Keeps all files inside one clean `OMNI-VOICE` folder (default: `%LOCALAPPDATA%\OMNI-VOICE`), sets up voice models, and automatically notifies & updates in-app for all future releases. |
+| **Windows Portable Bundle** | **[Download `omni-voice-windows-portable-2.11.0.zip`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.11.0/omni-voice-windows-portable-2.11.0.zip)** | Extracts cleanly into one `OMNI-VOICE\` folder with `Docs\` and `Start Here.txt`. Open `OMNI-VOICE.exe` (or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1`). |
+| **Android 14+ Companion Spoke** | **[Download `omni-voice-android-spoke-2.11.0.apk`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.11.0/omni-voice-android-spoke-2.11.0.apk)** | Companion app with LiteRT TFLite wake-word, Quick Tile, Home Widget, CameraX Vision, in-app OTA popup, and 1-tap QR pairing with your PC Hub. |
+| **Release Integrity & Checksums** | **[`v2.11.0` Release Notes](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.11.0)** · **[`SHA256SUMS.txt`](https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/download/v2.11.0/SHA256SUMS.txt)** | Verify SHA-256 digests (`Get-FileHash <file> -Algorithm SHA256`) before running. |
 
 > [!NOTE]
-> **Windows SmartScreen (`₹0` Open-Source Build):** Because OMNI-VOICE ships cleanly at ₹0 without a paid EV Authenticode certificate, Windows SmartScreen may show *"Windows protected your PC"* once on first launch of `omni-voice-windows-setup-2.10.2.exe`. Verify the hash against `SHA256SUMS.txt`, click **More info -> Run anyway**, complete setup, and paste a free Gemini API key (or enable `LOCAL_ONLY_MODE=true` with Ollama) in the Operator Console Setup Wizard.
+> **Windows SmartScreen (`₹0` Open-Source Build):** Because OMNI-VOICE ships cleanly at ₹0 without a paid EV Authenticode certificate, Windows SmartScreen may show *"Windows protected your PC"* once on first launch of `omni-voice-windows-setup-2.11.0.exe`. Verify the hash against `SHA256SUMS.txt`, click **More info -> Run anyway**, complete setup, and paste a free Gemini API key (or enable `LOCAL_ONLY_MODE=true` with Ollama) in the Operator Console Setup Wizard.
 
 ---
 

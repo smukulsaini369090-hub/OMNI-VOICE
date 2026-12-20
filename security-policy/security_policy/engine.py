@@ -1248,8 +1248,11 @@ class PolicyEngine:
             return False, ""
 
         if tool_name == "clipboard.manage" and isinstance(parsed_input, ClipboardManageInput):
-            if parsed_input.action in {ClipboardAction.WRITE, ClipboardAction.CLEAR}:
-                return True, f"Modify clipboard ({parsed_input.action.value})?"
+            target_device = "phone" if request.platform == OsPlatform.ANDROID else "PC"
+            if parsed_input.action == ClipboardAction.WRITE:
+                return True, f"Copy text to your {target_device} clipboard?"
+            if parsed_input.action == ClipboardAction.CLEAR:
+                return True, f"Clear your {target_device} clipboard?"
             return False, ""
 
         if tool_name == "input.dictate" and isinstance(parsed_input, InputDictateInput):
@@ -1365,7 +1368,15 @@ class PolicyEngine:
                 request, decision, args_hash, start_perf, outcome="UNKNOWN_TOOL_REJECTED"
             )
 
-        if request.tool_name in {"screen.capture_safe", "ui.inspect", "ui.click"}:
+        is_host_clipboard_read = (
+            request.tool_name == "clipboard.manage"
+            and request.platform != OsPlatform.ANDROID
+            and str(request.args.get("action") or "").strip().lower() == "read"
+        )
+        if (
+            request.tool_name in {"screen.capture_safe", "ui.inspect", "ui.click"}
+            or is_host_clipboard_read
+        ):
             privacy = self._privacy_filter.check_window(
                 request.foreground_process,
                 request.foreground_window_title,

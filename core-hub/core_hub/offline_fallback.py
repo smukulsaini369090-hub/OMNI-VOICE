@@ -34,6 +34,7 @@ from audio_pipeline.wire_spec import (
     resample_pcm16,
     silence_frame,
 )
+from security_policy import issue_hub_paired_grant, unwrap_untrusted_clipboard_text
 from shared_contracts import (
     TOOL_REGISTRY,
     ConfirmationOrigin,
@@ -134,6 +135,255 @@ def _build_offline_model_switch_reply(model_name: str) -> str:
     )
 
 
+def _friendly_tool_phrase(tool_name: str) -> str:
+    """Return a concise everyday spoken description for an internal tool identifier."""
+    mapping = {
+        "clipboard.manage": "your clipboard",
+        "news.briefing": "the news briefing",
+        "notifications.triage": "your notifications",
+        "notifications.read": "your notifications",
+        "system.volume_brightness": "volume or brightness",
+        "system.media": "media playback",
+        "system.control_center": "device settings",
+        "system.power": "device power",
+        "app.launch": "opening that app",
+        "app.focus": "switching apps",
+        "input.dictate": "voice typing",
+        "input.shortcut": "that keyboard action",
+        "input.scroll": "scrolling",
+        "screen.capture_safe": "checking the screen",
+        "screen.find_text": "finding text on screen",
+        "ui.inspect": "inspecting the screen",
+        "ui.click": "clicking that item",
+        "ui.search": "in-app search",
+        "browser.control": "your browser",
+        "filesystem.search": "finding files",
+        "files.read_preview": "reading that file",
+        "files.search_content": "searching inside files",
+        "reminder.manage": "your timers and reminders",
+        "knowledge.query": "searching local notes",
+        "knowledge.manage": "local knowledge setup",
+        "routine.manage": "voice routines",
+        "routine.run": "that routine",
+        "device.list_spokes": "connected devices",
+        "memory.remember": "saving that memory",
+        "memory.recall": "checking saved memories",
+        "shell.safe_run": "that diagnostic check",
+    }
+    return mapping.get(tool_name, "that action")
+
+
+_RAW_TOOL_ID_RE = re.compile(
+    r"\b(?:system|app|browser|clipboard|filesystem|files|input|notifications|screen|shell|ui|"
+    r"device|memory|news|knowledge|reminder|routine)\.[a-z0-9_]+\b",
+    re.IGNORECASE,
+)
+_FASTPATH_COMPOUND_RE = re.compile(
+    r"(?is)(?:[,;\n]|(?:\b(?:and|then|aur|phir|fer|baad|after|plus|also)\b))"
+)
+_FASTPATH_VOL_SET_RE = re.compile(
+    r"(?is)^(?:please\s+)?(?:set\s+)?(?:system\s+)?volume\s+(?:to\s+)?(\d{1,3})"
+    r"(?:\s*(?:%|percent))?(?:\s+karo|\s+par\s+set\s+karo)?$"
+)
+_FASTPATH_BRI_SET_RE = re.compile(
+    r"(?is)^(?:please\s+)?(?:set\s+)?(?:screen\s+)?brightness\s+(?:to\s+)?(\d{1,3})"
+    r"(?:\s*(?:%|percent))?(?:\s+karo|\s+par\s+set\s+karo)?$"
+)
+_FASTPATH_TIMER_EN_RE = re.compile(
+    r"(?is)^(?:please\s+)?(?:set\s+(?:a\s+)?)?(timer|alarm)\s+(?:for|of)\s+(\d{1,3})\s*"
+    r"(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)$"
+)
+_FASTPATH_TIMER_HI_RE = re.compile(
+    r"(?is)^(\d{1,3})\s*(seconds?|secs?|minutes?|mins?|min|hours?|hrs?|ghant[ae]?)\s+ka\s+"
+    r"(timer|alarm)\s+(?:lagao|set\s+karo|banao)$"
+)
+
+
+def _humanize_offline_fallback_reply(raw_reply: str, model_name: str) -> str:
+    """Rewrite CLI-heavy fallback hints into natural spoken prose capped to 2-3 examples."""
+    raw = str(raw_reply or "").strip()
+    low = raw.lower()
+    if "ollama pull" in low or "is not installed" in low:
+        return (
+            f"Local Ollama is running, though {model_name or 'the local model'} isn't "
+            "downloaded yet. Open the console to download a model, or say a quick command "
+            "like volume up, pause music, or set a 5-minute timer."
+        )
+    if "not reachable" in low or "not running" in low:
+        return (
+            "Local Ollama isn't responding right now. Quick controls like volume up, "
+            "pause music, and timers still work offline."
+        )
+    return sanitize_speech_first_reply(raw)
+
+
+def _match_offline_tier1_fastpath(transcript: str) -> OfflineLlmDecision | None:
+    """Match unambiguous single-intent Tier-1 controls in <5ms without invoking Ollama."""
+    cleaned = re.sub(r"\s+", " ", str(transcript or "").strip()).strip(".!?। ")
+    if not cleaned or len(cleaned) > 140:
+        return None
+    if _FASTPATH_COMPOUND_RE.search(cleaned):
+        return None
+    low = cleaned.lower()
+
+    if "not" in low and "do not disturb" not in low:
+        return None
+
+    m_vol = _FASTPATH_VOL_SET_RE.match(low)
+    if m_vol:
+        pct = max(0, min(100, int(m_vol.group(1))))
+        return OfflineLlmDecision(
+            tool_name="system.volume_brightness",
+            arguments={"target": "volume", "mode": "set", "value": pct},
+        )
+    m_bri = _FASTPATH_BRI_SET_RE.match(low)
+    if m_bri:
+        pct = max(0, min(100, int(m_bri.group(1))))
+        return OfflineLlmDecision(
+            tool_name="system.volume_brightness",
+            arguments={"target": "brightness", "mode": "set", "value": pct},
+        )
+
+    _vol_up: tuple[str, dict[str, Any]] = (
+        "system.volume_brightness",
+        {"target": "volume", "mode": "delta", "value": 10},
+    )
+    _vol_dn: tuple[str, dict[str, Any]] = (
+        "system.volume_brightness",
+        {"target": "volume", "mode": "delta", "value": -10},
+    )
+    _vol_mute: tuple[str, dict[str, Any]] = (
+        "system.volume_brightness",
+        {"target": "volume", "mode": "mute"},
+    )
+    _vol_unmute: tuple[str, dict[str, Any]] = (
+        "system.volume_brightness",
+        {"target": "volume", "mode": "unmute"},
+    )
+    _bri_up: tuple[str, dict[str, Any]] = (
+        "system.volume_brightness",
+        {"target": "brightness", "mode": "delta", "value": 15},
+    )
+    _bri_dn: tuple[str, dict[str, Any]] = (
+        "system.volume_brightness",
+        {"target": "brightness", "mode": "delta", "value": -15},
+    )
+    _dnd_on: tuple[str, dict[str, Any]] = (
+        "system.control_center",
+        {"target": "dnd", "action": "on"},
+    )
+    _dnd_off: tuple[str, dict[str, Any]] = (
+        "system.control_center",
+        {"target": "dnd", "action": "off"},
+    )
+    _nl_on: tuple[str, dict[str, Any]] = (
+        "system.control_center",
+        {"target": "night_light", "action": "on"},
+    )
+    _nl_off: tuple[str, dict[str, Any]] = (
+        "system.control_center",
+        {"target": "night_light", "action": "off"},
+    )
+    exact_map: dict[str, tuple[str, dict[str, Any]]] = {
+        "mute": _vol_mute,
+        "mute volume": _vol_mute,
+        "mute audio": _vol_mute,
+        "awaz band karo": _vol_mute,
+        "sound mute karo": _vol_mute,
+        "unmute": _vol_unmute,
+        "unmute volume": _vol_unmute,
+        "unmute audio": _vol_unmute,
+        "awaz chalu karo": _vol_unmute,
+        "volume up": _vol_up,
+        "increase volume": _vol_up,
+        "louder": _vol_up,
+        "volume badhao": _vol_up,
+        "awaz badhao": _vol_up,
+        "volume down": _vol_dn,
+        "decrease volume": _vol_dn,
+        "quieter": _vol_dn,
+        "volume kam karo": _vol_dn,
+        "awaz kam karo": _vol_dn,
+        "brightness up": _bri_up,
+        "increase brightness": _bri_up,
+        "brightness badhao": _bri_up,
+        "brightness down": _bri_dn,
+        "decrease brightness": _bri_dn,
+        "brightness kam karo": _bri_dn,
+        "pause music": ("system.media", {"command": "pause"}),
+        "pause song": ("system.media", {"command": "pause"}),
+        "pause video": ("system.media", {"command": "pause"}),
+        "pause playback": ("system.media", {"command": "pause"}),
+        "gaana roko": ("system.media", {"command": "pause"}),
+        "music pause karo": ("system.media", {"command": "pause"}),
+        "play music": ("system.media", {"command": "play"}),
+        "resume music": ("system.media", {"command": "play"}),
+        "gaana chalao": ("system.media", {"command": "play"}),
+        "music chalao": ("system.media", {"command": "play"}),
+        "next song": ("system.media", {"command": "next"}),
+        "next track": ("system.media", {"command": "next"}),
+        "skip track": ("system.media", {"command": "next"}),
+        "agla gaana": ("system.media", {"command": "next"}),
+        "previous song": ("system.media", {"command": "previous"}),
+        "prev song": ("system.media", {"command": "previous"}),
+        "previous track": ("system.media", {"command": "previous"}),
+        "pichla gaana": ("system.media", {"command": "previous"}),
+        "stop music": ("system.media", {"command": "stop"}),
+        "stop playback": ("system.media", {"command": "stop"}),
+        "music band karo": ("system.media", {"command": "stop"}),
+        "turn on do not disturb": _dnd_on,
+        "enable dnd": _dnd_on,
+        "dnd on": _dnd_on,
+        "do not disturb on": _dnd_on,
+        "do not disturb on karo": _dnd_on,
+        "turn off do not disturb": _dnd_off,
+        "disable dnd": _dnd_off,
+        "dnd off": _dnd_off,
+        "do not disturb band karo": _dnd_off,
+        "turn on night light": _nl_on,
+        "enable night light": _nl_on,
+        "night light on": _nl_on,
+        "night light on karo": _nl_on,
+        "turn off night light": _nl_off,
+        "disable night light": _nl_off,
+        "night light off": _nl_off,
+        "night light band karo": _nl_off,
+    }
+    hit = exact_map.get(low)
+    if hit is not None:
+        return OfflineLlmDecision(tool_name=hit[0], arguments=dict(hit[1]))
+
+    m_timer_en = _FASTPATH_TIMER_EN_RE.match(low)
+    m_timer_hi = _FASTPATH_TIMER_HI_RE.match(low)
+    if m_timer_en is not None or m_timer_hi is not None:
+        if m_timer_en is not None:
+            kind = m_timer_en.group(1).lower()
+            qty = int(m_timer_en.group(2))
+            unit = m_timer_en.group(3).lower()
+        elif m_timer_hi is not None:
+            qty = int(m_timer_hi.group(1))
+            unit = m_timer_hi.group(2).lower()
+            kind = m_timer_hi.group(3).lower()
+        else:
+            return None
+        mult = 1
+        if unit.startswith("m"):
+            mult = 60
+        elif unit.startswith(("h", "g")):
+            mult = 3600
+        secs = max(1, min(604800, qty * mult))
+        return OfflineLlmDecision(
+            tool_name="reminder.manage",
+            arguments={
+                "action": "create",
+                "kind": kind,
+                "title": f"{qty} {unit} {kind}",
+                "durationSeconds": secs,
+            },
+        )
+    return None
+
+
 def format_tool_error_for_speech(
     tool_name: str,
     raw_message: str,
@@ -143,6 +393,7 @@ def format_tool_error_for_speech(
     raw = str(raw_message or "").strip()
     low = raw.lower()
     code_str = error_code.value if isinstance(error_code, ToolErrorCode) else str(error_code or "")
+    friendly_target = _friendly_tool_phrase(tool_name)
 
     if "foreground window metadata" in low:
         return (
@@ -173,14 +424,35 @@ def format_tool_error_for_speech(
         or code_str == "UNAVAILABLE"
     ):
         detail = raw.split(":", 1)[1].strip() if ":" in raw else raw
-        clean_detail = sanitize_speech_first_reply(detail)
+        clean_detail = sanitize_speech_first_reply(_RAW_TOOL_ID_RE.sub(friendly_target, detail))
         return clean_detail or "Yeh hardware feature is device par available nahi hai."
     if "permission_required" in low or code_str == ToolErrorCode.PERMISSION_REQUIRED.value:
         detail = raw.split(":", 1)[1].strip() if ":" in raw else raw
-        return sanitize_speech_first_reply(detail) or "Is action ke liye permission chahiye."
+        clean_detail = sanitize_speech_first_reply(_RAW_TOOL_ID_RE.sub(friendly_target, detail))
+        return clean_detail or "Is action ke liye permission chahiye."
+    if code_str == ToolErrorCode.TIMEOUT.value or "timed out" in low or "timeout" in low:
+        return (
+            f"Abhi {friendly_target} time par complete nahi ho paya. "
+            "Thodi der baad dubara try karein."
+        )
+    if code_str == ToolErrorCode.NONCE_INVALID_OR_EXPIRED.value:
+        return "Confirmation ka time expire ho gaya hai; kripya yeh action dubara bolein."
+    if (
+        code_str == ToolErrorCode.INTERNAL_ERROR.value
+        or "toolresultenvelope" in low
+        or "remote mcp spoke returned" in low
+        or "unvalidated response payload" in low
+    ):
+        return (
+            f"Abhi {friendly_target} pura nahi ho paya; "
+            "kripya kuch seconds baad dubara try karein."
+        )
+    if code_str == ToolErrorCode.VALIDATION_ERROR.value:
+        return "Command details sahi format mein nahi thin; kripya dubara bolein."
 
     cleaned = re.sub(r"^[A-Z][A-Z0-9_]{2,}:\s*", "", raw)
-    return sanitize_speech_first_reply(cleaned or f"{tool_name} failed.")
+    cleaned = _RAW_TOOL_ID_RE.sub(friendly_target, cleaned)
+    return sanitize_speech_first_reply(cleaned or f"Abhi {friendly_target} complete nahi ho paya.")
 
 
 def sanitize_speech_first_reply(raw_text: str) -> str:
@@ -269,9 +541,15 @@ def format_tool_result_for_speech(
     if tool_name == "news.briefing":
         items = data.get("items")
         if isinstance(items, list) and items:
-            first_hl = sanitize_speech_first_reply(str(items[0].get("headline") or ""))
+            raw_hl = (
+                items[0].get("quarantinedHeadline")
+                or items[0].get("quarantined_headline")
+                or items[0].get("headline")
+                or ""
+            )
+            first_hl = sanitize_speech_first_reply(str(raw_hl))
             return f"Here is the top headline: {first_hl}."
-        return "News briefing is ready."
+        return "I could not load fresh news headlines right now."
 
     if tool_name == "notifications.triage":
         notifs = data.get("notifications")
@@ -380,6 +658,17 @@ def format_tool_result_for_speech(
         return f"Local knowledge index has {docs_total} documents and {chunks_total} chunks."
 
     if tool_name == "clipboard.manage":
+        clip_action = str(data.get("action") or "").strip().lower()
+        target_label = "your phone" if tool_result.platform == OsPlatform.ANDROID else "your PC"
+        if clip_action == "clear":
+            return f"Cleared {target_label} clipboard."
+        if clip_action == "write":
+            return f"Copied that to {target_label} clipboard."
+        if clip_action == "read":
+            snippet = sanitize_speech_first_reply(str(data.get("quarantinedContent") or ""))
+            if snippet and snippet != "Done.":
+                return f"Clipboard on {target_label} says: {snippet[:140]}"
+            return f"{target_label.capitalize()} clipboard is empty."
         return "Clipboard updated."
 
     if tool_name == "app.launch":
@@ -582,6 +871,7 @@ class OfflineTurnResult:
     tool_result: ToolResultEnvelope | None
     tts_pcm_24khz: bytes
     paused_routine: PausedRoutineState | None = None
+    spoken_reply: str = ""
 
 
 @runtime_checkable
@@ -1269,6 +1559,32 @@ class OllamaLlmBackend:
                     return OfflineLlmDecision(spoken_reply=hint, raw_response="")
             response.raise_for_status()
             body: dict[str, Any] = response.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            _LOGGER.warning("ollama.unreachable", base_url=safe_base, error=str(exc))
+            return OfflineLlmDecision(
+                spoken_reply=(
+                    "Local AI engine Ollama is not reachable right now. "
+                    "Please make sure Ollama is running locally."
+                ),
+                raw_response="",
+            )
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            _LOGGER.warning("ollama.timeout", base_url=safe_base, error=str(exc))
+            return OfflineLlmDecision(
+                spoken_reply=(
+                    "Local AI took too long to respond. Try a shorter command or retry in a moment."
+                ),
+                raw_response="",
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            _LOGGER.warning("ollama.http_error", base_url=safe_base, error=str(exc))
+            return OfflineLlmDecision(
+                spoken_reply=(
+                    "Local AI could not complete that request right now. "
+                    "Please try again in a moment."
+                ),
+                raw_response="",
+            )
         finally:
             if owns_client:
                 await client.aclose()
@@ -2105,6 +2421,8 @@ class OfflineCircuitBreaker:
                 tool_name=None,
                 spoken_reply=_build_offline_model_switch_reply(model_actor),
             )
+        elif (fast_decision := _match_offline_tier1_fastpath(transcript)) is not None:
+            decision = fast_decision
         else:
             decision = await self._llm_backend.propose_tool_or_reply(
                 transcript,
@@ -2182,6 +2500,8 @@ class OfflineCircuitBreaker:
                     ToolErrorCode.VALIDATION_ERROR,
                 )
             else:
+                if active_tool == "clipboard.manage" and isinstance(clean_args.get("text"), str):
+                    clean_args["text"] = unwrap_untrusted_clipboard_text(clean_args["text"])
                 decision = OfflineLlmDecision(
                     tool_name=active_tool,
                     arguments=clean_args,
@@ -2345,11 +2665,22 @@ class OfflineCircuitBreaker:
                     else:
                         spec = TOOL_REGISTRY.get(active_tool)
                         call_id = f"offline_{int(time.time() * 1000)}"
+                        dispatch_args = dict(clean_args)
+                        if (
+                            target_platform == OsPlatform.ANDROID
+                            and confirmation_nonce
+                            and self._settings.streamable_http_bearer_token
+                        ):
+                            dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
+                                active_tool,
+                                dispatch_args,
+                                shared_secret=self._settings.streamable_http_bearer_token,
+                            )
                         tool_result = await mcp_router.dispatch(
                             call_id=call_id,
                             platform=target_platform,
                             tool_name=active_tool,
-                            arguments=clean_args,
+                            arguments=dispatch_args,
                             scheduling=(
                                 spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
                             ),
@@ -2365,13 +2696,17 @@ class OfflineCircuitBreaker:
                     else:
                         reply_text = format_tool_result_for_speech(active_tool, tool_result)
         if reply_text:
-            reply_text = sanitize_speech_first_reply(reply_text)
+            reply_text = sanitize_speech_first_reply(
+                _humanize_offline_fallback_reply(reply_text, model_actor)
+            )
 
-        tts_pcm = await self._tts_backend.synthesize(reply_text or "Done.")
+        final_reply = reply_text or "Done."
+        tts_pcm = await self._tts_backend.synthesize(final_reply)
         return OfflineTurnResult(
             transcript=transcript,
             decision=decision,
             tool_result=tool_result,
             tts_pcm_24khz=tts_pcm,
             paused_routine=paused_routine_state,
+            spoken_reply=final_reply,
         )

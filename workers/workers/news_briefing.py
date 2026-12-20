@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiosqlite
 import defusedxml.ElementTree as DefusedET  # type: ignore[import-untyped]
@@ -38,8 +38,10 @@ if TYPE_CHECKING:
 _LOGGER = structlog.get_logger(__name__)
 
 HttpFetcher = Callable[[str], Awaitable[str]]
-_MAX_FEED_RESPONSE_BYTES = 1_048_576
+_MAX_FEED_RESPONSE_BYTES = 2_097_152
 _PER_REQUEST_TIMEOUT_S = 2.0
+_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
@@ -254,60 +256,84 @@ async def _resolve_public_ips(hostname: str, port: int) -> list[str]:
 
 
 async def _default_http_fetcher(url: str) -> str:
-    validated = validate_public_url(url)
-    parsed = urlparse(validated)
-    hostname = parsed.hostname
-    if not hostname:
-        raise SsrfBlockedError("URL missing hostname")
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    current_url = validate_public_url(url)
+    deadline = time.monotonic() + _PER_REQUEST_TIMEOUT_S
 
-    ip_literal = _try_parse_nonstandard_ip(hostname.strip().lower().rstrip("."))
-    if ip_literal is not None:
-        if _is_forbidden_ip(ip_literal):
-            raise SsrfBlockedError(f"Blocked non-public IP address: {hostname!r}")
-        pinned_ip = str(ip_literal)
-    else:
-        pinned_ips = await _resolve_public_ips(hostname, port)
-        pinned_ip = pinned_ips[0]
+    for hop in range(_MAX_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(f"Timed out fetching {current_url!r}")
 
-    pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-    default_port = 443 if parsed.scheme.lower() == "https" else 80
-    pinned_netloc = (
-        pinned_host if parsed.port is None and port == default_port else f"{pinned_host}:{port}"
-    )
-    pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+        parsed = urlparse(current_url)
+        hostname = parsed.hostname
+        if not hostname:
+            raise SsrfBlockedError("URL missing hostname")
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
 
-    headers = {
-        "User-Agent": "OMNI-VOICE/1.0",
-        "Host": parsed.netloc,
-    }
-    extensions = {"sni_hostname": hostname} if parsed.scheme.lower() == "https" else {}
+        ip_literal = _try_parse_nonstandard_ip(hostname.strip().lower().rstrip("."))
+        if ip_literal is not None:
+            if _is_forbidden_ip(ip_literal):
+                raise SsrfBlockedError(f"Blocked non-public IP address: {hostname!r}")
+            pinned_ip = str(ip_literal)
+        else:
+            pinned_ips = await _resolve_public_ips(hostname, port)
+            pinned_ip = pinned_ips[0]
 
-    async with (
-        httpx.AsyncClient(
-            timeout=_PER_REQUEST_TIMEOUT_S,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client,
-        client.stream(
-            "GET",
-            pinned_url,
-            headers=headers,
-            extensions=extensions,
-        ) as resp,
-    ):
-        resp.raise_for_status()
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in resp.aiter_bytes():
-            total += len(chunk)
-            if total > _MAX_FEED_RESPONSE_BYTES:
-                raise ValueError(
-                    f"Response from {hostname!r} exceeded {_MAX_FEED_RESPONSE_BYTES} bytes"
-                )
-            chunks.append(chunk)
-        encoding = resp.charset_encoding or "utf-8"
-        return b"".join(chunks).decode(encoding, errors="replace")
+        pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        default_port = 443 if parsed.scheme.lower() == "https" else 80
+        pinned_netloc = (
+            pinned_host if parsed.port is None and port == default_port else f"{pinned_host}:{port}"
+        )
+        pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+
+        headers = {
+            "User-Agent": "OMNI-VOICE/1.0",
+            "Host": parsed.netloc,
+        }
+        extensions = {"sni_hostname": hostname} if parsed.scheme.lower() == "https" else {}
+
+        async with (
+            httpx.AsyncClient(
+                timeout=max(0.05, remaining),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client,
+            client.stream(
+                "GET",
+                pinned_url,
+                headers=headers,
+                extensions=extensions,
+            ) as resp,
+        ):
+            if resp.status_code in _REDIRECT_STATUSES:
+                if hop >= _MAX_REDIRECTS:
+                    raise ValueError(f"Exceeded maximum redirects ({_MAX_REDIRECTS}) for {url!r}")
+                location = (resp.headers.get("location") or "").strip()
+                if not location:
+                    raise ValueError(f"Redirect ({resp.status_code}) missing Location header")
+                next_url = validate_public_url(urljoin(current_url, location))
+                if (
+                    parsed.scheme.lower() == "https"
+                    and urlparse(next_url).scheme.lower() != "https"
+                ):
+                    raise SsrfBlockedError("Blocked HTTPS -> HTTP redirect downgrade")
+                current_url = next_url
+                continue
+
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > _MAX_FEED_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Response from {hostname!r} exceeded {_MAX_FEED_RESPONSE_BYTES} bytes"
+                    )
+                chunks.append(chunk)
+            encoding = resp.charset_encoding or "utf-8"
+            return b"".join(chunks).decode(encoding, errors="replace")
+
+    raise ValueError(f"Exceeded maximum redirects ({_MAX_REDIRECTS}) for {url!r}")
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -688,10 +714,12 @@ class NewsBriefingWorker:
             feed_results = list(await asyncio.gather(*feed_tasks, return_exceptions=True))
             weather_result = None
 
+        feed_had_error = False
         for feed, res in zip(self._feeds, feed_results, strict=True):
             if isinstance(res, SsrfBlockedError):
                 raise res
             if isinstance(res, BaseException):
+                feed_had_error = True
                 _LOGGER.warning("news_briefing_feed_error", source=feed.source, error=str(res))
             elif isinstance(res, list):
                 all_items.extend(res)
@@ -709,7 +737,8 @@ class NewsBriefingWorker:
                 )
 
         generated_at_utc = _utc_iso(self._clock())
-        await self._save_cached(generated_at_utc, weather_summary, all_items)
+        if all_items or not feed_had_error:
+            await self._save_cached(generated_at_utc, weather_summary, all_items)
         return generated_at_utc, weather_summary, all_items
 
     async def get_briefing(

@@ -2505,6 +2505,83 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         updateWakeStandbyHint();
       }
 
+      function formatFriendlyToolLabel(toolName) {
+        const key = String(toolName || "").trim();
+        const labels = {
+          "clipboard.manage": "Clipboard Sync",
+          "news.briefing": "News & Weather",
+          "system.volume_brightness": "Volume & Brightness",
+          "system.media": "Media Playback",
+          "system.control_center": "Quick Settings",
+          "system.power": "Device Power",
+          "app.launch": "Open App",
+          "app.focus": "Switch or Close App",
+          "input.dictate": "Voice Typing",
+          "input.shortcut": "Keyboard Action",
+          "input.scroll": "Scroll Page",
+          "screen.capture_safe": "Screen Check",
+          "screen.find_text": "Find on Screen",
+          "ui.inspect": "Inspect Screen",
+          "ui.click": "Tap or Click",
+          "ui.search": "In-App Search",
+          "notifications.read": "Read Notifications",
+          "notifications.triage": "Notification Summary",
+          "browser.control": "Browser Control",
+          "filesystem.search": "Find Files",
+          "files.read_preview": "Read File Preview",
+          "files.search_content": "Search Inside Files",
+          "reminder.manage": "Timers & Reminders",
+          "knowledge.query": "Local Docs Search",
+          "knowledge.manage": "Local Docs Setup",
+          "routine.manage": "Voice Routines",
+          "routine.run": "Run Routine",
+          "device.list_spokes": "Connected Devices",
+          "memory.remember": "Save Memory",
+          "memory.recall": "Check Memories",
+          "shell.safe_run": "System Diagnostics"
+        };
+        if (labels[key]) return labels[key];
+        if (!key) return "Action";
+        return key.split(".").pop().replace(/_/g, " ").replace(/\\b\\w/g, (ch) => ch.toUpperCase());
+      }
+
+      function formatFriendlyErrorText(rawError) {
+        const msg = String(rawError || "").trim();
+        if (!msg) return "";
+        const low = msg.toLowerCase();
+        if (low.includes("privacy_redacted") || low.includes("sensitive window") || low.includes("foreground window metadata")) {
+          return "Blocked on a private or password-protected screen.";
+        }
+        if (low.includes("permission_required")) {
+          const clean = msg.replace(/^permission_required:\\s*/i, "").trim();
+          return clean || "Additional OS permission is needed for this action.";
+        }
+        if (low.includes("nonce_invalid_or_expired")) {
+          return "Confirmation expired; please try the action again.";
+        }
+        if (low.includes("toolresultenvelope") || low.includes("unvalidated response payload")) {
+          return "The device did not return a valid completion status.";
+        }
+        if (low.includes("timeout") || low.includes("timed out")) {
+          return "Action timed out before completing.";
+        }
+        return msg.replace(/^[A-Z][A-Z0-9_]{2,}:\\s*/, "").trim();
+      }
+
+      function formatFriendlyTier2Title(challenge) {
+        const toolName = String((challenge && challenge.toolName) || "").trim();
+        const summary = String((challenge && challenge.summary) || "").trim();
+        if (toolName === "clipboard.manage") {
+          const onPhone = /phone|android/i.test(summary);
+          return onPhone ? "Phone Clipboard Approval" : "PC Clipboard Approval";
+        }
+        if (toolName === "system.power") return "Device Power Approval";
+        if (toolName === "app.focus") return "Close App Approval";
+        if (toolName === "input.dictate" || toolName === "input.shortcut") return "Keyboard Action Approval";
+        if (toolName === "ui.click" || toolName === "screen.find_text") return "Sensitive Click Approval";
+        return "Confirm " + formatFriendlyToolLabel(toolName);
+      }
+
       function renderFeedItems() {
         const tFeed = document.getElementById("transcript-feed");
         tFeed.replaceChildren();
@@ -2550,8 +2627,13 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
             meta.appendChild(statusBadge);
             meta.appendChild(lat);
             const txt = document.createElement("div");
-            txt.className = "feed-text mono";
-            txt.textContent = String(item.toolName || "unknown") + (item.error ? " — " + item.error : "");
+            txt.className = "feed-text";
+            const rawToolKey = String(item.toolName || "").trim();
+            const friendlyLabel = formatFriendlyToolLabel(rawToolKey);
+            const friendlyErr = item.error ? formatFriendlyErrorText(item.error) : "";
+            txt.textContent =
+              (rawToolKey ? friendlyLabel + " (" + rawToolKey + ")" : friendlyLabel) +
+              (friendlyErr ? " — " + friendlyErr : "");
             row.appendChild(meta);
             row.appendChild(txt);
             toolFeed.appendChild(row);
@@ -2818,8 +2900,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           remainingMs = 15000;
         }
         tier2DeadlinePerfMs = performance.now() + remainingMs;
-        document.getElementById("tier2-title").textContent =
-          "Approval Required: " + String(challenge.toolName || "");
+        document.getElementById("tier2-title").textContent = formatFriendlyTier2Title(challenge);
         document.getElementById("tier2-summary").textContent = String(challenge.summary || "");
         if (countdownEl) {
           countdownEl.textContent = (remainingMs / 1000).toFixed(1) + "s remaining";
@@ -4935,8 +5016,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const ollamaModels = Array.isArray(lai.ollamaModels) ? lai.ollamaModels.join(", ") : "";
           const pullModel = String(lai.selectedOllamaModel || (latestState && latestState.ollamaModel) || "llama3.2");
           const lines = [
-            "Offline AI (Ollama): " + (lai.ollamaAvailable ? ("Ready (" + (ollamaModels || "no models downloaded yet") + ")") : ("Not running — start Ollama and run: ollama pull " + pullModel)),
-            "Voice Detection: " + (lai.modelsReady ? "Ready" : ("Missing files (" + String(lai.missingModelsCount || 0) + ") — run: uv run --no-sync python scripts/setup_models.py")),
+            "Offline AI (Ollama): " + (lai.ollamaAvailable ? ("Ready (" + (ollamaModels || "no models downloaded yet") + ")") : ("Not running — start the Ollama app and click Setup Local Model to download " + pullModel)),
+            "Voice Detection: " + (lai.modelsReady ? "Ready" : ("Missing files (" + String(lai.missingModelsCount || 0) + ") — re-run voice model setup")),
             "Computer Control (" + String(spoke.platform || "windows") + "): " + String(spoke.toolCount || 21) + " tools (" + (spoke.registered ? "connected" : "standby") + ")"
           ];
           laiBox.textContent = lines.join("\\n");

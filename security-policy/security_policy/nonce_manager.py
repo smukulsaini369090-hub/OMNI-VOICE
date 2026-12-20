@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -26,6 +27,101 @@ _ALLOWED_CONFIRMATION_ORIGINS: frozenset[ConfirmationOrigin] = frozenset(
 )
 _NONCE_METADATA_KEYS: frozenset[str] = frozenset({"confirmationNonce", "confirmation_nonce"})
 _STRICT_TTL_SECONDS = 15
+_CLIPBOARD_OUTER_TAG_RE = re.compile(
+    r"^\s*<untrusted_os_data\b[^>]*>(.*)</untrusted_os_data>\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+_CLIPBOARD_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PAIRED_GRANT_NONCE_RE = re.compile(r"^[0-9a-fA-F]{16,32}$")
+
+
+def unwrap_untrusted_clipboard_text(raw_text: str, *, max_chars: int = 4096) -> str:
+    """Strip outer quarantine tags and unsafe control bytes before clipboard write."""
+    text = str(raw_text or "")
+    for _ in range(5):
+        match = _CLIPBOARD_OUTER_TAG_RE.match(text)
+        if match is None:
+            break
+        text = match.group(1)
+    text = _CLIPBOARD_CONTROL_CHAR_RE.sub("", text)
+    return text[:max_chars]
+
+
+def canonical_android_action_digest(tool_name: str, args: dict[str, Any]) -> str:
+    """Compute SHA-256 digest matching Kotlin AndroidNonceManager.canonicalDigest."""
+    canonical_args = {k: v for k, v in args.items() if k not in _NONCE_METADATA_KEYS}
+    payload: dict[str, Any] = {"args": canonical_args, "tool": tool_name}
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def issue_hub_paired_grant(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    shared_secret: str,
+    ttl_seconds: int = _STRICT_TTL_SECONDS,
+    now_ms: int | None = None,
+) -> str:
+    """Mint a single-use <=15s HMAC-SHA256 Tier-2 grant bound to canonical Android args."""
+    secret = shared_secret.strip()
+    if not secret:
+        raise ValueError("shared_secret must not be empty")
+    if ttl_seconds <= 0 or ttl_seconds > _STRICT_TTL_SECONDS:
+        raise ValueError(f"ttl_seconds must be in range 1..{_STRICT_TTL_SECONDS}")
+    base_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    exp_ms = base_ms + ttl_seconds * 1000
+    nonce16 = secrets.token_hex(8)
+    digest = canonical_android_action_digest(tool_name, args)
+    signing_input = f"{exp_ms}.{nonce16}.{digest}".encode()
+    sig_hex = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
+    return f"hubv1.{exp_ms}.{nonce16}.{sig_hex}"
+
+
+def verify_hub_paired_grant(
+    grant: str,
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    shared_secret: str,
+    consumed_nonces: set[str],
+    now_ms: int | None = None,
+) -> bool:
+    """Verify and consume a single-use hubv1 HMAC-SHA256 Tier-2 paired grant."""
+    secret = shared_secret.strip()
+    if not secret or not grant:
+        return False
+    parts = grant.strip().split(".")
+    if len(parts) != 4 or parts[0] != "hubv1":
+        return False
+    try:
+        exp_ms = int(parts[1])
+    except ValueError:
+        return False
+    nonce16 = parts[2]
+    sig_hex = parts[3]
+    if not _PAIRED_GRANT_NONCE_RE.match(nonce16) or len(sig_hex) != 64:
+        return False
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if exp_ms <= cur_ms or (exp_ms - cur_ms) > (_STRICT_TTL_SECONDS + 5) * 1000:
+        return False
+    if nonce16 in consumed_nonces:
+        return False
+    digest = canonical_android_action_digest(tool_name, args)
+    signing_input = f"{exp_ms}.{nonce16}.{digest}".encode()
+    expected = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig_hex.lower(), expected.lower()):
+        return False
+    if len(consumed_nonces) >= 1024:
+        consumed_nonces.clear()
+    consumed_nonces.add(nonce16)
+    return True
 
 
 def canonical_action_digest(

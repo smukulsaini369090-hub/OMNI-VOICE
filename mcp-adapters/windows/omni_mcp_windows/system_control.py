@@ -18,7 +18,13 @@ from typing import Any
 
 import psutil  # type: ignore[import-untyped]
 import structlog
-from security_policy import PathGuard, PathSecurityError, quarantine_untrusted_text, redact_secrets
+from security_policy import (
+    PathGuard,
+    PathSecurityError,
+    quarantine_untrusted_text,
+    redact_secrets,
+    unwrap_untrusted_clipboard_text,
+)
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.tool_schemas import (
     AllowedShellCommandId,
@@ -482,8 +488,9 @@ class WindowsSystemController:
                     ToolErrorCode.VALIDATION_ERROR,
                     "clipboard.manage action='write' requires non-null 'text'",
                 )
-            await asyncio.to_thread(self._clipboard_writer, params.text)
-            redacted = redact_secrets(params.text)
+            clean_text = unwrap_untrusted_clipboard_text(params.text)
+            await asyncio.to_thread(self._clipboard_writer, clean_text)
+            redacted = redact_secrets(clean_text)
             truncated = len(redacted) > _MAX_OUTPUT_CHARS
             return ClipboardManageOutput(
                 action=params.action.value,

@@ -173,18 +173,15 @@ def _extract_envelope_from_mcp_result(
     default_sched = spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
     default_tier = spec.security_tier if spec else SecurityTier.TIER_1
 
-    structured_candidate: Any = None
-    if result.structured_content is not None:
-        sc = result.structured_content
-        structured_candidate = sc.get("toolResult", sc) if isinstance(sc, dict) else sc
-        if isinstance(structured_candidate, dict):
-            try:
-                return ToolResultEnvelope.model_validate(structured_candidate)
-            except ValidationError as exc:
-                _LOGGER.debug("mcp_router.structured_envelope_fallback", error=str(exc))
+    quarantined_hint = (
+        isinstance(result.structured_content, dict)
+        and result.structured_content.get("quarantined") is True
+    )
 
+    text_chunks: list[str] = []
     for item in result.content:
         if isinstance(item, mcp_types.TextContent):
+            text_chunks.append(item.text)
             try:
                 parsed = json.loads(item.text)
             except json.JSONDecodeError:
@@ -193,15 +190,30 @@ def _extract_envelope_from_mcp_result(
                 parsed.get("toolResult", parsed) if isinstance(parsed, dict) else parsed
             )
             if isinstance(text_candidate, dict):
+                if text_candidate.get("quarantined") is True:
+                    quarantined_hint = True
                 try:
-                    return ToolResultEnvelope.model_validate(text_candidate)
+                    env = ToolResultEnvelope.model_validate(text_candidate)
+                    if quarantined_hint and not env.quarantined:
+                        env = env.model_copy(update={"quarantined": True})
+                    return env
                 except ValidationError as exc:
                     _LOGGER.debug("mcp_router.text_envelope_fallback", error=str(exc))
 
+    if result.structured_content is not None:
+        sc = result.structured_content
+        structured_candidate = sc.get("toolResult", sc) if isinstance(sc, dict) else sc
+        if isinstance(structured_candidate, dict):
+            try:
+                env = ToolResultEnvelope.model_validate(structured_candidate)
+                if quarantined_hint and not env.quarantined:
+                    env = env.model_copy(update={"quarantined": True})
+                return env
+            except ValidationError as exc:
+                _LOGGER.debug("mcp_router.structured_envelope_fallback", error=str(exc))
+
+    text_msg = "; ".join(t for t in text_chunks if t.strip())
     if result.is_error:
-        text_msg = "; ".join(
-            item.text for item in result.content if isinstance(item, mcp_types.TextContent)
-        )
         return _error_envelope(
             tool_name=tool_name,
             platform=platform,
@@ -213,16 +225,20 @@ def _extract_envelope_from_mcp_result(
             security_tier=default_tier,
         )
 
-    data_payload = structured_candidate if isinstance(structured_candidate, dict) else {}
-    return ToolResultEnvelope(
-        ok=True,
+    _LOGGER.warning(
+        "mcp_router.invalid_envelope_fail_closed",
+        tool=tool_name,
+        platform=platform.value,
+    )
+    return _error_envelope(
         tool_name=tool_name,
         platform=platform,
-        security_tier=default_tier,
-        scheduling=default_sched,
+        code=ToolErrorCode.INTERNAL_ERROR,
+        message="Remote MCP spoke returned an invalid or unvalidated response payload.",
+        retryable=False,
         latency_ms=latency_ms,
-        quarantined=tool_name in _QUARANTINED_TOOLS,
-        data=data_payload,
+        scheduling=default_sched,
+        security_tier=default_tier,
     )
 
 

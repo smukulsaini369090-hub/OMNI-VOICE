@@ -28,7 +28,14 @@ from security_policy.engine import (
     validate_launch_arg_safety,
     validate_youtube_url,
 )
-from security_policy.nonce_manager import NonceManager, canonical_action_digest
+from security_policy.nonce_manager import (
+    NonceManager,
+    canonical_action_digest,
+    canonical_android_action_digest,
+    issue_hub_paired_grant,
+    unwrap_untrusted_clipboard_text,
+    verify_hub_paired_grant,
+)
 from security_policy.path_guard import (
     INDEX_ALLOWED_EXTS,
     INDEX_BLOCKED_DIRS,
@@ -76,19 +83,23 @@ __all__ = [
     "TIER_3_UI_CLICK_RE",
     "UNSAVED_STATE_PROCESS_STEMS",
     "canonical_action_digest",
+    "canonical_android_action_digest",
     "check_dictation_target_safety",
     "check_scroll_target_safety",
     "check_shortcut_target_safety",
     "compute_entry_hash",
+    "issue_hub_paired_grant",
     "normalize_exec_stem",
     "quarantine_untrusted_text",
     "redact_secrets",
     "sanitize_dictation_text",
     "sanitize_plain_text",
     "target_may_have_unsaved_state",
+    "unwrap_untrusted_clipboard_text",
     "validate_custom_privacy_rule",
     "validate_custom_tier1_app_name",
     "validate_launch_arg_safety",
     "validate_youtube_url",
     "verify_chain",
+    "verify_hub_paired_grant",
 ]

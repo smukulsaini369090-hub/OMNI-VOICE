@@ -375,7 +375,13 @@ class VoiceForegroundService : Service() {
                 audioWsClient?.sendUplinkPcm(pcmFrame640)
             }
         }
-        toolRegistry = ToolRegistry(RealAndroidPlatformBridge(applicationContext))
+        toolRegistry = ToolRegistry(
+            bridge = RealAndroidPlatformBridge(applicationContext),
+            hubSharedSecretProvider = {
+                activeBearerToken.get()?.takeIf { it.isNotBlank() }
+                    ?: readEncryptedHubConfig().bearerToken
+            },
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -502,6 +508,9 @@ class VoiceForegroundService : Service() {
     ) {
         activeBaseUrl.set(LanHubDiscoveryManager.normalizeCandidateBaseUrl(endpointUrl) ?: endpointUrl.trim())
         activeBearerToken.set(bearerToken)
+        if (::toolRegistry.isInitialized) {
+            toolRegistry.updateHubSharedSecret(bearerToken)
+        }
         activePairedCaPem.set(pairedCaPem)
         activeCaSha256.set(caSha256Fingerprint)
         val mcpUrl = deriveMcpEndpointUrl(endpointUrl)

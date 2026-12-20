@@ -15,7 +15,7 @@ import time as _stdlib_time
 import uuid
 from array import array
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,7 +50,9 @@ from security_policy import (
     PathGuard,
     PolicyEngine,
     canonical_action_digest,
+    issue_hub_paired_grant,
     quarantine_untrusted_text,
+    unwrap_untrusted_clipboard_text,
 )
 from shared_contracts import (
     TOOL_REGISTRY,
@@ -263,6 +265,7 @@ _FOREGROUND_SENSITIVE_TOOLS: frozenset[str] = frozenset(
         "input.dictate",
         "input.shortcut",
         "input.scroll",
+        "clipboard.manage",
     }
 )
 
@@ -3236,10 +3239,21 @@ class OmniOrchestrator:
         elif proc_changed:
             self._target_may_have_unsaved_state = False
 
-    async def _refresh_foreground_metadata_if_needed(self, tool_name: str) -> None:
+    async def _refresh_foreground_metadata_if_needed(
+        self,
+        tool_name: str,
+        *,
+        platform: OsPlatform | None = None,
+        args: Mapping[str, Any] | None = None,
+    ) -> None:
         """Probe active foreground window metadata lazily before screen/UI/input calls."""
         if tool_name not in _FOREGROUND_SENSITIVE_TOOLS:
             return
+        if tool_name == "clipboard.manage":
+            if platform == OsPlatform.ANDROID:
+                return
+            if args is not None and str(args.get("action") or "").strip().lower() != "read":
+                return
         uninitialized = (
             self._foreground_process is None and self._foreground_window_title is None
         )
@@ -3915,6 +3929,11 @@ class OmniOrchestrator:
                 return False
 
             approved_args = dict(pending.args)
+            if (
+                pending.tool_name == "clipboard.manage"
+                and isinstance(approved_args.get("text"), str)
+            ):
+                approved_args["text"] = unwrap_untrusted_clipboard_text(approved_args["text"])
             approved_args.pop("confirmation_nonce", None)
             approved_args["confirmationNonce"] = pending.challenge.nonce
             decision = self._policy_engine.evaluate(
@@ -3945,11 +3964,19 @@ class OmniOrchestrator:
                 self.emit_state_snapshot()
                 return False
 
+        dispatch_args = dict(approved_args)
+        if pending.platform == OsPlatform.ANDROID and self._settings.streamable_http_bearer_token:
+            dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
+                pending.tool_name,
+                dispatch_args,
+                shared_secret=self._settings.streamable_http_bearer_token,
+            )
+
         envelope = await self._mcp_router.dispatch(
             call_id=f"{pending.call_id}_confirmed",
             platform=pending.platform,
             tool_name=pending.tool_name,
-            arguments=approved_args,
+            arguments=dispatch_args,
             scheduling=SchedulingPolicy.WHEN_IDLE,
         )
         self._emit_ui_event(
@@ -4145,6 +4172,22 @@ class OmniOrchestrator:
                 }
             )
             return err_env
+
+        if tool_name == "clipboard.manage" and isinstance(clean_args.get("text"), str):
+            clean_args["text"] = unwrap_untrusted_clipboard_text(clean_args["text"])
+
+        if (
+            tool_name == "clipboard.manage"
+            and target_platform != OsPlatform.ANDROID
+            and str(clean_args.get("action") or "").strip().lower() == "read"
+            and foreground_process is None
+            and foreground_window_title is None
+        ):
+            await self._refresh_foreground_metadata_if_needed(
+                tool_name,
+                platform=target_platform,
+                args=clean_args,
+            )
 
         fg_proc = (
             foreground_process if foreground_process is not None else self._foreground_process
@@ -4348,11 +4391,22 @@ class OmniOrchestrator:
             return err_env
 
         spec = TOOL_REGISTRY.get(tool_name)
+        dispatch_args = dict(clean_args)
+        if (
+            target_platform == OsPlatform.ANDROID
+            and effective_nonce is not None
+            and self._settings.streamable_http_bearer_token
+        ):
+            dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
+                tool_name,
+                dispatch_args,
+                shared_secret=self._settings.streamable_http_bearer_token,
+            )
         envelope = await self._mcp_router.dispatch(
             call_id=effective_call_id,
             platform=target_platform,
             tool_name=tool_name,
-            arguments=clean_args,
+            arguments=dispatch_args,
             scheduling=spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE,
         )
         if (
