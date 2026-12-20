@@ -267,7 +267,7 @@ namespace OmniVoiceLauncher
                 }
             }
             catch { }
-            return "v2.10.0";
+            return "v2.10.1";
         }
 
         private static string QuoteArg(string value)
@@ -1071,7 +1071,7 @@ namespace OmniVoiceLauncher
                 }
             }
             catch { }
-            return "v2.10.0";
+            return "v2.10.1";
         }
 
         private void OnOpenLogsClick(object sender, EventArgs e)

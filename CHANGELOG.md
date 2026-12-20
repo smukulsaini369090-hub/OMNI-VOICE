@@ -5,6 +5,18 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.1] - 2026-12-20
+
+### Fixed
+- **Clean Single-Folder Windows Installer & Portable ZIP (`installer/omni-voice-setup.iss`, `.github/workflows/release.yml`):**
+  - Added `AppendDefaultDirName=yes`, explicit `UsePreviousAppDir=yes`, plain-English `[Messages]`, and Pascal `[Code]` guards (`EndsWithOmniFolder`, `EnsureOmniFolder`, `InitializeWizard`, `NextButtonClick`) so setup never dumps files loose into `Downloads\`, `Desktop\`, `Documents\`, or drive roots — everything always stays inside one `OMNI-VOICE\` folder (and resets previously polluted install paths back to `%LOCALAPPDATA%\OMNI-VOICE` interactively).
+  - Organized release markdown/text docs (`README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `LICENSE`, `SECURITY.md`, `SECURITY_MATRIX.md`, and plain `How to Start.txt`) inside `Docs\` with a simple root `Start Here.txt` folder guide.
+  - Wrapped `omni-voice-windows-portable-2.10.1.zip` in a single top-level `OMNI-VOICE\` directory so "Extract Here" never scatters loose files.
+- **Portable Auto-Updater Wrapper Unwrap (`core-hub/core_hub/updater.py`):**
+  - Added `_resolve_extracted_staging_root()` so portable ZIP self-updates cleanly unwrap a single top-level `OMNI-VOICE\` wrapper folder before invoking `scripts/apply_portable_update.ps1`.
+- **Android Release Build Reliability (`.github/workflows/release.yml`):**
+  - Enabled `cache: gradle` on `actions/setup-java` to avoid transient cold Maven Central fetch failures during release packaging.
+
 ## [2.10.0] - 2026-12-19
 
 ### Added

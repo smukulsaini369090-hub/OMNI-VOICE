@@ -2,7 +2,7 @@
 ; Compiles cleanly without administrator privileges and bootstraps uv + Python 3.12 + ONNX voice models.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.10.0"
+  #define MyAppVersion "2.10.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\portable-stage"
@@ -27,6 +27,8 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppRepoURL}/issues
 AppUpdatesURL={#MyAppRepoURL}/releases
 DefaultDirName={localappdata}\OMNI-VOICE
+UsePreviousAppDir=yes
+AppendDefaultDirName=yes
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 DisableDirPage=no
@@ -36,7 +38,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
-LicenseFile={#StageDir}\LICENSE
+LicenseFile={#StageDir}\Docs\LICENSE
 SetupIconFile={#StageDir}\assets\omni_voice.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -48,6 +50,11 @@ WizardStyle=modern
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SelectDirDesc=Where should OMNI-VOICE keep its files?
+SelectDirLabel3=Setup will place OMNI-VOICE inside one clean folder named OMNI-VOICE.
+SelectDirBrowseLabel=Choose any folder or drive, then click Next. All app files stay neatly inside an OMNI-VOICE folder.
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional icons:"
@@ -76,3 +83,52 @@ Type: filesandordirs; Name: "{app}\.venv"
 Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\__pycache__"
+
+[Code]
+function EndsWithOmniFolder(const RawDir: String): Boolean;
+var
+  CleanDir: String;
+  Leaf: String;
+begin
+  CleanDir := RemoveBackslashUnlessRoot(Trim(RawDir));
+  Leaf := ExtractFileName(CleanDir);
+  Result := (CompareText(Leaf, 'OMNI-VOICE') = 0) or (CompareText(Leaf, 'OmniVoice') = 0);
+end;
+
+function EnsureOmniFolder(const RawDir: String): String;
+var
+  CleanDir: String;
+begin
+  CleanDir := Trim(RawDir);
+  if CleanDir = '' then
+  begin
+    Result := ExpandConstant('{localappdata}\OMNI-VOICE');
+    Exit;
+  end;
+  if EndsWithOmniFolder(CleanDir) then
+    Result := RemoveBackslashUnlessRoot(CleanDir)
+  else
+    Result := AddBackslash(RemoveBackslashUnlessRoot(CleanDir)) + 'OMNI-VOICE';
+end;
+
+procedure InitializeWizard();
+var
+  CurrentDir: String;
+begin
+  CurrentDir := WizardForm.DirEdit.Text;
+  if (not WizardSilent) and (not EndsWithOmniFolder(CurrentDir)) then
+    WizardForm.DirEdit.Text := ExpandConstant('{localappdata}\OMNI-VOICE');
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  SelectedDir: String;
+begin
+  Result := True;
+  if (CurPageID = wpSelectDir) and (not WizardSilent) then
+  begin
+    SelectedDir := WizardForm.DirEdit.Text;
+    if not EndsWithOmniFolder(SelectedDir) then
+      WizardForm.DirEdit.Text := EnsureOmniFolder(SelectedDir);
+  end;
+end;

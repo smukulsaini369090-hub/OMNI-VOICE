@@ -61,6 +61,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
       - name: Decode optional Android release keystore
         id: keystore
@@ -207,39 +208,68 @@ jobs:
             "pyproject.toml",
             "uv.lock",
             ".env.example",
-            "README.md",
-            "ARCHITECTURE.md",
-            "CHANGELOG.md",
-            "LICENSE",
-            "SCHEMAS.json",
-            "SECURITY.md",
-            "SECURITY_MATRIX.md"
+            "SCHEMAS.json"
           )
           foreach ($f in $files) {
             Copy-Item -Path (Join-Path $PWD.Path $f) -Destination (Join-Path $stage $f) -Force
           }
 
+          $docsDir = Join-Path $stage "Docs"
+          New-Item -ItemType Directory -Path $docsDir -Force | Out-Null
+          $docFiles = @(
+            "README.md",
+            "ARCHITECTURE.md",
+            "CHANGELOG.md",
+            "LICENSE",
+            "SECURITY.md",
+            "SECURITY_MATRIX.md"
+          )
+          foreach ($df in $docFiles) {
+            Copy-Item -Path (Join-Path $PWD.Path $df) -Destination (Join-Path $docsDir $df) -Force
+          }
+
           $installNotes = @(
-            "OMNI-VOICE Windows Bundle (v$env:RELEASE_VERSION)",
-            "=========================================",
-            "Quickest 1-Step Bootstrap (installs uv, Python 3.12, dependencies & voice models):",
+            "OMNI-VOICE for Windows (v$env:RELEASE_VERSION)",
+            "=====================================",
+            "Quick Start (sets up Python, voice files, and opens the app):",
             "  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_windows_install.ps1",
             "",
             "Manual Setup:",
             "1. Install uv once (https://docs.astral.sh/uv/) and Python 3.12.",
-            "2. In this extracted folder run once:",
+            "2. Open a terminal inside this OMNI-VOICE folder and run:",
             "     uv sync --locked --no-dev",
             "     uv run --no-sync python scripts/setup_models.py",
             "3. Double-click OMNI-VOICE.exe (or run .\start_omni_voice.ps1 -Tray).",
-            "4. Complete API key & audio setup inside the Operator Console Setup Wizard."
+            "4. Follow the Setup Guide inside the app window."
           ) -join "`r`n"
-          [System.IO.File]::WriteAllText((Join-Path $stage "INSTALL_WINDOWS.txt"), $installNotes)
+          [System.IO.File]::WriteAllText((Join-Path $docsDir "How to Start.txt"), $installNotes)
+
+          $startHere = @(
+            "OMNI-VOICE (v$env:RELEASE_VERSION) - Folder Guide",
+            "=========================================",
+            "OMNI-VOICE.exe  -> Double-click this to open OMNI-VOICE.",
+            "Docs\           -> Guides, release notes, license, and security info.",
+            "models\         -> Downloaded voice & speech files (created on first run).",
+            "data\           -> Your saved settings, reminders, and notes (kept safe on updates).",
+            "logs\           -> Activity logs for troubleshooting.",
+            "certs\          -> Local connection certificate files.",
+            "assets\         -> App icons and visuals.",
+            "scripts\        -> Helper setup and repair scripts.",
+            "",
+            "Full guide: open Docs\How to Start.txt"
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $stage "Start Here.txt"), $startHere)
 
           $distDir = Join-Path $PWD.Path "dist"
           New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          $zipRoot = Join-Path $PWD.Path "portable-zip-root"
+          if (Test-Path -LiteralPath $zipRoot) { Remove-Item -Recurse -Force -LiteralPath $zipRoot }
+          $zipAppDir = Join-Path $zipRoot "OMNI-VOICE"
+          New-Item -ItemType Directory -Path $zipAppDir -Force | Out-Null
+          Copy-Item -Path (Join-Path $stage "*") -Destination $zipAppDir -Recurse -Force
           $zipPath = Join-Path $distDir "omni-voice-windows-portable-$env:RELEASE_VERSION.zip"
           if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force -LiteralPath $zipPath }
-          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+          Compress-Archive -Path $zipAppDir -DestinationPath $zipPath -CompressionLevel Optimal
 
           $setupExe = Join-Path $distDir "omni-voice-windows-setup-$env:RELEASE_VERSION.exe"
           if (Test-Path -LiteralPath $setupExe) { Remove-Item -Force -LiteralPath $setupExe }

@@ -250,6 +250,14 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
     return extracted
 
 
+def _resolve_extracted_staging_root(staging_dir: Path) -> Path:
+    """Unwrap a single top-level wrapper folder (e.g., OMNI-VOICE/) inside portable ZIPs."""
+    entries = list(staging_dir.iterdir())
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    return staging_dir
+
+
 def _default_spawn_detached(argv: list[str], cwd: Path) -> None:
     creation_flags = 0
     if sys.platform == "win32":
@@ -828,6 +836,7 @@ class AppUpdaterService:
                     if staging_dir.exists():
                         shutil.rmtree(staging_dir, ignore_errors=True)
                     safe_extract_zip(dest_file, staging_dir)
+                    effective_staging = _resolve_extracted_staging_root(staging_dir)
                     helper_ps1 = self._app_root / "scripts" / "apply_portable_update.ps1"
                     relaunch_exe = self._app_root / "OMNI-VOICE.exe"
                     ps_exe = shutil.which("powershell.exe") or "powershell.exe"
@@ -843,7 +852,7 @@ class AppUpdaterService:
                         "-InstallDir",
                         str(self._app_root),
                         "-StagingDir",
-                        str(staging_dir),
+                        str(effective_staging),
                         "-RelaunchExe",
                         str(relaunch_exe),
                     ]

@@ -236,6 +236,84 @@ async def test_updater_git_dev_checkout_refuses_binary_overwrite(tmp_path: Path)
     assert res.errorCode == "DEV_CHECKOUT_READONLY"
 
 
+async def test_updater_portable_zip_unwraps_single_top_level_folder(tmp_path: Path) -> None:
+    app_dir = tmp_path / "portable_install"
+    data_dir = tmp_path / "data"
+    app_dir.mkdir()
+    data_dir.mkdir()
+    (app_dir / "OMNI-VOICE.exe").write_bytes(b"mz")
+
+    zip_path = tmp_path / "portable.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("OMNI-VOICE/OMNI-VOICE.exe", b"new-exe")
+        zf.writestr("OMNI-VOICE/Start Here.txt", "Open OMNI-VOICE.exe to start.\n")
+        zf.writestr("OMNI-VOICE/Docs/How to Start.txt", "Simple guide.\n")
+    zip_bytes = zip_path.read_bytes()
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+
+    release_json = {
+        "tag_name": "v2.10.1",
+        "name": "OMNI-VOICE v2.10.1",
+        "body": "Clean single OMNI-VOICE folder layout.",
+        "html_url": "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/tag/v2.10.1",
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "name": "omni-voice-windows-portable-2.10.1.zip",
+                "size": len(zip_bytes),
+                "browser_download_url": (
+                    "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/"
+                    "download/v2.10.1/omni-voice-windows-portable-2.10.1.zip"
+                ),
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "size": 100,
+                "browser_download_url": (
+                    "https://github.com/smukulsaini369090-hub/OMNI-VOICE/releases/"
+                    "download/v2.10.1/SHA256SUMS.txt"
+                ),
+            },
+        ],
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/releases/latest"):
+            return httpx.Response(200, json=release_json)
+        if url.endswith("SHA256SUMS.txt"):
+            return httpx.Response(
+                200, text=f"{zip_sha}  omni-voice-windows-portable-2.10.1.zip\n"
+            )
+        if url.endswith(".zip"):
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404)
+
+    launched: list[tuple[list[str], Path]] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), follow_redirects=False
+    ) as client:
+        svc = AppUpdaterService(
+            current_version="2.10.0",
+            app_root=app_dir,
+            data_dir=data_dir,
+            http_client=client,
+            platform_name="win32",
+            launcher_fn=lambda argv, cwd: launched.append((list(argv), cwd)),
+        )
+        status = await svc.check_for_updates(force=True)
+        assert status.updateAvailable is True
+        res = await svc.run_install_pipeline()
+        assert res.state == "applying"
+        assert len(launched) == 1
+        argv, _cwd = launched[0]
+        staging_arg = argv[argv.index("-StagingDir") + 1]
+        assert Path(staging_arg).name == "OMNI-VOICE"
+        assert (Path(staging_arg) / "Start Here.txt").is_file()
+        assert (Path(staging_arg) / "Docs" / "How to Start.txt").is_file()
+
+
 def test_apply_portable_update_ps1_parses_and_preserves_user_data() -> None:
     ps1_path = REPO_ROOT / "scripts" / "apply_portable_update.ps1"
     assert ps1_path.is_file(), "scripts/apply_portable_update.ps1 must exist"

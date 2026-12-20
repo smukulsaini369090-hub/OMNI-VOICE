@@ -334,7 +334,7 @@ def _assert_ps1_parse_file_clean(ps1_path: Path) -> None:
 def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
     tmp_path: Path,
 ) -> None:
-    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.10.0."""
+    """start_omni_voice.ps1 avoids ephemeral token minting, logs -Tray stderr, and syncs 2.10.1."""
     ps1_path = REPO_ROOT / "start_omni_voice.ps1"
     raw_bytes = ps1_path.read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf"), "start_omni_voice.ps1 must not have UTF-8 BOM"
@@ -353,7 +353,7 @@ def test_start_omni_voice_ps1_tray_logging_token_safety_and_tray_fallback(
     tray_mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = tray_mod
     spec.loader.exec_module(tray_mod)
-    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.10.0"
+    assert tray_mod.resolve_local_tray_version(tmp_path / "missing_pyproject.toml") == "2.10.1"
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if sys.platform == "win32" and ps_exe is not None:
@@ -501,6 +501,15 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
     for required_directive in (
         "PrivilegesRequired=lowest",
         "RedirectionGuard=no",
+        "AppendDefaultDirName=yes",
+        "DefaultDirName={localappdata}\\OMNI-VOICE",
+        "LicenseFile={#StageDir}\\Docs\\LICENSE",
+        "[Messages]",
+        "[Code]",
+        "function EndsWithOmniFolder",
+        "function EnsureOmniFolder",
+        "procedure InitializeWizard",
+        "function NextButtonClick",
         "x64compatible",
         "OutputBaseFilename=omni-voice-windows-setup-",
         "bootstrap_windows_install.ps1",
@@ -511,6 +520,17 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
         "[UninstallDelete]",
     ):
         assert required_directive in iss_text, f"Missing '{required_directive}' in .iss"
+
+    rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    for required_rel in (
+        "cache: gradle",
+        'Join-Path $stage "Docs"',
+        "How to Start.txt",
+        "Start Here.txt",
+        'Join-Path $zipRoot "OMNI-VOICE"',
+        "Compress-Archive -Path $zipAppDir",
+    ):
+        assert required_rel in rel_text, f"Missing '{required_rel}' in release.yml"
 
     raw_bytes = bootstrap_path.read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf"), (
