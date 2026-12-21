@@ -127,8 +127,7 @@ object AppUpdateManager {
                 ?: return@withContext UpdateCheckOutcome.Failed(
                     "Latest GitHub release does not publish an Android APK asset yet.",
                 )
-            val cmp = compareSemVer(parsed.versionName, installedVersionName)
-            if (cmp > 0) {
+            if (isNewerRelease(parsed.versionName, installedVersionName, installedVersionCode)) {
                 UpdateCheckOutcome.UpdateAvailable(
                     release = parsed,
                     installedVersionName = installedVersionName,
@@ -595,6 +594,17 @@ object AppUpdateManager {
         } else {
             cleaned
         }
+    }
+
+    fun isNewerRelease(
+        candidateVersionName: String,
+        installedVersionName: String = BuildConfig.VERSION_NAME,
+        installedVersionCode: Int = BuildConfig.VERSION_CODE,
+    ): Boolean {
+        val cmp = compareSemVer(candidateVersionName, installedVersionName)
+        if (cmp > 0) return true
+        if (cmp < 0) return false
+        return computeSemVerCode(candidateVersionName) > installedVersionCode
     }
 
     fun compareSemVer(candidate: String, current: String): Int {

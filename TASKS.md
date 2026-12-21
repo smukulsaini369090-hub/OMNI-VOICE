@@ -54,3 +54,25 @@
 - [x] **Task 12: Plain UI/Voice Error Translation, `v2.11.0` Version Parity & Launcher Rebuild**
   - **Targets:** `core-hub/core_hub/console.py`, `pyproject.toml`, `uv.lock`, `web/package.json`, `web/package-lock.json`, `web/src/data/omniData.ts`, `installer/omni-voice-setup.iss`, `mcp-adapters/android/app/build.gradle.kts`, `scripts/{tray_app.py,OmniVoiceLauncher.cs}`, `README.md`, `CHANGELOG.md`, `llms.txt`, `tests/unit/`
   - **Gate:** Full pytest, `ruff`, `mypy --strict` (Win+Linux), `check_zero_stubs.py`, `bandit -ll`, `gitleaks`, `npm --prefix web run test:e2e`, `./gradlew testDebugUnitTest`.
+
+## `v2.12.0` Cross-Device Continuity, Direct Reply, Enriched Briefing & Hardened Redaction
+
+- [x] **Task 13 (D1): Green CI Cache Fix, Windows Bundle Trim & Android OTA Cooldown/Warning**
+  - **Targets:** `.github/workflows/release.yml`, `tests/unit/test_ops_scripts.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{AppUpdateManager,UpdateBannerPolicy,MainActivity}.kt`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/{AppUpdateManagerTest,UpdateBannerPolicyTest}.kt`
+  - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_redteam_security_patches.py tests/unit/test_ops_scripts.py -v` and Android `testDebugUnitTest`
+
+- [ ] **Task 14 (D2): `PolicyEngine` Hub Routing, Tier-2 Confirmation Wiring & `num_ctx: 4096` Gating**
+  - **Targets:** `security-policy/security_policy/engine.py`, `core-hub/core_hub/{hub_tools,orchestrator,offline_fallback}.py`, `tests/unit/{test_hub_tools_reminders_knowledge,test_v2_memory_persona_reconnect,test_voice_routines,test_offline_speech_onnx,test_v212_continuity_and_reply}.py`
+  - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_hub_tools_reminders_knowledge.py tests/unit/test_v2_memory_persona_reconnect.py tests/unit/test_voice_routines.py tests/unit/test_offline_speech_onnx.py tests/unit/test_security_policy.py -v`
+
+- [ ] **Task 15 (D3): `device_telemetry`, Reliable `/ws/audio` `hubv1` Control, Instant `ring_phone` & Safe `send_url`/`send_clipboard`**
+  - **Targets:** `core-hub/core_hub/{app,orchestrator,hub_tools,mcp_router,offline_fallback,console,hud}.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{VoiceForegroundService,HubAudioWebSocketClient,ToolRegistry,MainActivity}.kt`, `tests/unit/test_v212_continuity_and_reply.py`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/`
+  - **Gate:** Python D3 TDD + Android `testDebugUnitTest`
+
+- [ ] **Task 16 (D4): Tier-2 Direct Android Notification Reply (`notifications.reply`) & Hinglish Confirmation**
+  - **Targets:** `core-hub/core_hub/{hub_tools,mcp_router,orchestrator,offline_fallback,console,hud}.py`, `scripts/floating_hud.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{OmniNotificationListener,VoiceForegroundService,MainActivity}.kt`, `tests/unit/test_v212_continuity_and_reply.py`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/`
+  - **Gate:** Python D4 TDD + Red-Team Tier-2 regression + Android `testDebugUnitTest`
+
+- [ ] **Task 17 (D5): Enriched `rtn_morning_briefing`, Luhn/PII Redaction, Memory Safety, Copy Polish & `v2.12.0` Release Parity**
+  - **Targets:** `security-policy/security_policy/sanitizer.py`, `core-hub/core_hub/{memory_store,routines,orchestrator,offline_fallback,console,hud}.py`, `scripts/floating_hud.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/MainActivity.kt`, version parity across `pyproject.toml`/`uv.lock`/`web/`/`installer/`/`android/`/`scripts/`/`README.md`/`CHANGELOG.md`/`llms.txt`/`tests/`
+  - **Gate:** Full `pytest`, `ruff`, `mypy --strict` (Win+Linux), `check_zero_stubs.py`, `bandit -ll`, `gitleaks`, `npm --prefix web run lint/test/build/test:e2e`, Android `testDebugUnitTest`, rebuilt `OMNI-VOICE.exe`.

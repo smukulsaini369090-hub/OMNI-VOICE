@@ -1555,7 +1555,18 @@ class MainActivity : AppCompatActivity() {
                         "New version ${outcome.release.tagName}$sizeMb is ready. Tap below to install in-place."
                     installUpdateButton.text = "Update to ${outcome.release.tagName}"
                     installUpdateButton.visibility = View.VISIBLE
-                    showUpdateAvailableDialog(outcome.release)
+                    val dismissedVer = prefs.getString(KEY_UPDATE_DISMISSED_VERSION, "").orEmpty()
+                    val dismissedAt = prefs.getLong(KEY_UPDATE_DISMISSED_AT_MS, 0L)
+                    if (
+                        UpdateBannerPolicy.shouldAutoShowModal(
+                            userTriggered = userTriggered,
+                            dismissedVersion = dismissedVer,
+                            dismissedAtEpochMs = dismissedAt,
+                            candidateVersion = outcome.release.versionName,
+                        )
+                    ) {
+                        showUpdateAvailableDialog(outcome.release)
+                    }
                 }
                 is UpdateCheckOutcome.UpToDate -> {
                     latestReleaseAvailable = null
@@ -1732,9 +1743,9 @@ class MainActivity : AppCompatActivity() {
                     is InstallPreparationResult.SignatureConflict -> {
                         progressBar.visibility = View.GONE
                         stepText.text =
-                            "Signing key changed (Installed: ${prep.installedCertSha256.take(14)}... vs New: ${prep.archiveCertSha256.take(14)}...). Android requires uninstalling the older debug build once so all future release builds can update seamlessly in-place."
+                            "This update uses a different app signature (for example, test vs official release). Android requires uninstalling the current app once before installing the update. Note: uninstalling clears saved PC QR pairing, so you'll scan the QR code once after reinstalling."
                         actionBtn.isEnabled = true
-                        actionBtn.text = "Open App Info to Uninstall Old Build"
+                        actionBtn.text = "Open App Info to Uninstall"
                         dismissBtn.text = "Close"
                         actionBtn.setOnClickListener {
                             val appInfo = Intent(
@@ -1756,6 +1767,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         dismissBtn.setOnClickListener {
+            prefs.edit()
+                .putString(KEY_UPDATE_DISMISSED_VERSION, release.versionName)
+                .putLong(KEY_UPDATE_DISMISSED_AT_MS, System.currentTimeMillis())
+                .apply()
             activeDownloadJob?.cancel()
             activeDownloadJob = null
             runCatching { activeDownloadCall?.cancel() }
@@ -1764,6 +1779,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         dialog.setOnCancelListener {
+            prefs.edit()
+                .putString(KEY_UPDATE_DISMISSED_VERSION, release.versionName)
+                .putLong(KEY_UPDATE_DISMISSED_AT_MS, System.currentTimeMillis())
+                .apply()
             activeDownloadJob?.cancel()
             activeDownloadJob = null
             runCatching { activeDownloadCall?.cancel() }
@@ -1812,6 +1831,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_PAIRED_CA_PEM = "paired_ca_pem"
         private const val KEY_CA_SHA256 = "ca_sha256_fingerprint"
         private const val KEY_SHIZUKU_OPT_IN = "shizuku_opt_in_enabled"
+        private const val KEY_UPDATE_DISMISSED_VERSION = "ota_dismissed_version"
+        private const val KEY_UPDATE_DISMISSED_AT_MS = "ota_dismissed_at_ms"
         private const val DEFAULT_HUB_URL = "https://127.0.0.1:8765"
 
         fun parseAndValidatePairingPayload(rawJson: String): PairingPayload {

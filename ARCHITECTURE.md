@@ -358,3 +358,30 @@ flowchart TD
 ### 9.2 Verification Gate (`v2.11.0`)
 - Red-Green-Refactor TDD across `tests/unit/test_v211_hardening_continuity.py` and `ToolRegistryTest.kt`.
 - Full Python gate (`pytest`, `ruff check .`, `mypy --strict` Win + Linux, `check_zero_stubs.py --strict-dirs`, `bandit -ll`), Android (`./gradlew testDebugUnitTest`), Next.js (`lint`, `test`, `build`, `test:e2e`), `gitleaks`, and rebuilt `OMNI-VOICE.exe`.
+
+---
+
+## 10. `v2.12.0` Cross-Device Continuity, Direct Reply, Enriched Briefing & Hardened Redaction
+
+### 10.1 Locked Multi-Agent Decision Summary (`D1–D5`)
+1. **D1 — Green CI, Windows Packaging Trim & Android OTA Polish:**
+   - Remove `cache: gradle` from `.github/workflows/release.yml` alongside updating `tests/unit/test_ops_scripts.py` atomically (`test_vuln04_github_workflows_harden_permissions_checkout_and_release_cache` green).
+   - Exclude `mcp-adapters/android/` from Windows `portable-stage` while retaining `windows/`, `macos/`, and `linux/` adapters.
+   - Add 24-hour auto-modal dismissal cooldown (`userTriggered == false`) in `MainActivity.kt` while keeping `UpdateBannerPolicy` (`"Update Available ($ver)"` + `"Update"`) and manual checks active; preserve fail-closed `SHA256SUMS.txt` & `SignatureConflict`, compare `versionCode` fallback when versions match, and warn clearly in `SignatureConflict` UI that uninstalling clears encrypted QR pairing data.
+2. **D2 — 21-Tool `SCHEMAS.json` Parity + `PolicyEngine` Hub Routing (`10` Hub Tools):**
+   - Preserve `SCHEMAS.json` at **21 universal OS tools** (`ToolParityTest` unchanged); add ONLY `device.handoff` and `notifications.reply` to `hub_tools.py` (`HUB_TOOL_SPECS`, 10 total).
+   - Evaluate `PolicyEngine.evaluate()` before executing ANY Hub tool in both `OmniOrchestrator.evaluate_and_dispatch()` and `OfflineCircuitBreaker.execute_offline_turn()`, routing confirmed Tier-2 Hub calls back to `execute_hub_tool()` with real `SecurityTier` & `nonce_id` auditing.
+   - Gate `device.handoff` and `notifications.reply` cleanly under narrow `_OLLAMA_*_INTENT_RE` triggers inside `OllamaLlmBackend._select_tools_for_utterance()` (`<= 2,200` tokens inside `num_ctx: 4096`).
+3. **D3 — Cross-Device Telemetry, Instant Ring & Smart URL/Clipboard Handoff:**
+   - Strict Pydantic `device_telemetry` (`batteryPercent` 0..100, `isCharging`, `networkType` `"wifi" | "cellular" | "none"` only — zero SSID/BSSID/location), sent on-change or `>= 60 s` by Android, rate-limited `>= 5 s` by Hub, purged immediately on disconnect, surfaced beside `#sb-spoke` (Console) and `.hud-meta-footer` (`/hud`).
+   - Reliable `/ws/audio` control channel (separate from drop-oldest `vision_control_queue`) with short-TTL single-use `hubv1` signed frames + `requestId` + `<= 3 s` correlated `control_ack` + per-spoke/nonce replay protection.
+   - **`device.handoff(action="ring_phone")`:** Tier-1 instant execution backed by `hubv1` downlink verification, `>= 15 s` cooldown (Hub & Android), `AtomicBoolean` single-ring lock, `<= 10 s` `AudioAttributes.USAGE_ALARM` chime (leaving `AudioStreamEngine.kt` on `USAGE_VOICE_COMMUNICATION`), `FLAG_IMMUTABLE` `"Stop Ringing"` action pre-mic, and clear copy noting OS DND/silent behavior when applicable.
+   - **`device.handoff(action="send_url" | "send_clipboard")`:** Strict `https://` + `validate_public_url` SSRF check (Hub + off-main-thread Android), Tier-2 confirmation on remote clipboard mutation, zero brittle `Ctrl+L` scraping, Android 14/15 `FLAG_IMMUTABLE` `"Open Link"` notification (`POST_NOTIFICATIONS` verified; direct `ACTION_VIEW` only if `MainActivity` is foregrounded), and plain EN/Hinglish disconnect/cooldown translations.
+4. **D4 — Tier-2 Direct Android Notification Reply (`notifications.reply`):**
+   - Separate bounded `NotificationReplyRegistry` (`<= 50` LRU, `30 m` TTL, survives transient `onListenerDisconnected`, updated on latest burst, cleared on `onNotificationRemoved`, skips `FLAG_GROUP_SUMMARY` unless `RemoteInput` present, blocks 2FA/banking packages via `PrivacyGuard`).
+   - Parity `TextQuarantineSanitizer` (Kotlin) + `redact_secrets()` inside `mcp_router.py:_quarantine_remote_envelope_if_needed`.
+   - Sender/group attribution fix (`MessagingStyle` sender / `EXTRA_CONVERSATION_TITLE` / `EXTRA_TITLE` over `EXTRA_SUB_TEXT`), internal `app + sender` lookup with 1-turn disambiguation (zero `sbn.key` leakage), `replyText <= 320` (`appName <= 48`, `sender <= 64`) fitting `ConfirmationChallenge.summary <= 512`, multi-line approval card in `floating_hud.py`, `!pendingIntent.isImmutable` + blank `Intent()` + `CanceledException -> TARGET_NOT_FOUND` translation, and pending-challenge word-boundary Hinglish `"bhejo"` confirmation respecting negative-word precedence.
+5. **D5 — Enriched Morning Briefing, Safe Screen Translation, Luhn/PII Redaction & Copy Polish:**
+   - Dynamically enrich `rtn_morning_briefing` inside `RoutineExecutor` / `run_saved_routine` (`<= 5 ms`, cached RSS + `<= 10` due reminders + live Android telemetry, zero blocking RSS fetch or `.md` disk dumps).
+   - Expand `security_policy/sanitizer.py:redact_secrets()` safely with Luhn-validated payment cards, labeled CVV/PAN/IFSC/SSN/Aadhaar/ID patterns, JWTs, and credentialed DB URIs without corrupting ordinary dates, phone numbers, budgets, or order IDs; enforce `redact_secrets()` inside `memory_store.upsert_memory()` + `<= 1,500`-char screen OCR/translation cap.
+   - Standardize friendly Tier-2 titles (`hud.py`, `floating_hud.py`, `console.py`), visible spoken confirm hint, `"Hey OMNI"`/`"Hey Jarvis"` fallback consistency, `"Use Offline Mode"` parity, and plain Android diagnostic labels.

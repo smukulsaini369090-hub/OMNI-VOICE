@@ -123,4 +123,29 @@ class AppUpdateManagerTest {
         assertNotNull(parsed)
         assertFalse(AppUpdateManager.hasRequiredIntegrityManifest(parsed!!))
     }
+
+    @Test
+    fun `isNewerRelease uses versionCode fallback when SemVer matches`() {
+        assertTrue(
+            AppUpdateManager.isNewerRelease(
+                candidateVersionName = "2.12.0",
+                installedVersionName = "2.11.0",
+                installedVersionCode = 21100,
+            ),
+        )
+        assertTrue(
+            AppUpdateManager.isNewerRelease(
+                candidateVersionName = "2.11.0",
+                installedVersionName = "2.11.0",
+                installedVersionCode = 21099,
+            ),
+        )
+        assertFalse(
+            AppUpdateManager.isNewerRelease(
+                candidateVersionName = "2.11.0",
+                installedVersionName = "2.11.0",
+                installedVersionCode = 21100,
+            ),
+        )
+    }
 }

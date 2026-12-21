@@ -522,8 +522,11 @@ def test_windows_setup_installer_iss_and_bootstrap_script_contract(tmp_path: Pat
         assert required_directive in iss_text, f"Missing '{required_directive}' in .iss"
 
     rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "cache: gradle" not in rel_text, "release.yml must keep gradle cache disabled (VULN-04)"
+    assert 'Remove-Item -Recurse -Force -LiteralPath (Join-Path $dst "android")' in rel_text, (
+        "Windows portable-stage must exclude mcp-adapters/android source tree"
+    )
     for required_rel in (
-        "cache: gradle",
         'Join-Path $stage "Docs"',
         "How to Start.txt",
         "Start Here.txt",

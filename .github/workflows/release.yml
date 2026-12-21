@@ -61,7 +61,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
       - name: Decode optional Android release keystore
         id: keystore
@@ -198,6 +197,9 @@ jobs:
           foreach ($d in $dirs) {
             $dst = Join-Path $stage $d
             Copy-Item -Path (Join-Path $PWD.Path $d) -Destination $dst -Recurse -Force
+            if ($d -eq "mcp-adapters") {
+              Remove-Item -Recurse -Force -LiteralPath (Join-Path $dst "android") -ErrorAction SilentlyContinue
+            }
             Get-ChildItem -Path $dst -Include "__pycache__",".gradle","build",".idea","local.properties" -Recurse -Force -ErrorAction SilentlyContinue |
               Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           }
