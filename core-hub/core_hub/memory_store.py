@@ -22,7 +22,11 @@ from audio_pipeline.hotkeys import HOTKEY_ACTION_DEFAULTS, validate_hotkey_map
 from numpy.typing import NDArray
 from security_policy.engine import validate_custom_tier1_app_name
 from security_policy.privacy_filter import PrivacyRuleKind, validate_custom_privacy_rule
-from security_policy.sanitizer import quarantine_untrusted_text, sanitize_plain_text
+from security_policy.sanitizer import (
+    quarantine_untrusted_text,
+    redact_secrets,
+    sanitize_plain_text,
+)
 from shared_contracts.tool_schemas import NewsCategory
 from workers.news_briefing import WeatherUnit, validate_custom_rss_feed_url
 
@@ -831,15 +835,21 @@ class AsyncSQLiteMemoryStore:
         quarantine: bool = True,
     ) -> UserMemoryRecord:
         """Create or update a persistent user memory entry in SQLite."""
-        clean_key = _sanitize_clean_memory_text(key, source="memory_key", max_chars=80).strip()
+        redacted_key_raw = redact_secrets(key)
+        redacted_val_raw = redact_secrets(value)
+        clean_key = _sanitize_clean_memory_text(
+            redacted_key_raw, source="memory_key", max_chars=80
+        ).strip()
         if not clean_key:
             raise ValueError("Memory key must not be blank")
         clean_cat = (
             _sanitize_clean_memory_text(category, source="memory_category", max_chars=40).strip()
             or "preference"
         )
-        clean_val = _sanitize_clean_memory_text(
-            value, source=f"memory:{clean_key}", max_chars=500
+        clean_val = redact_secrets(
+            _sanitize_clean_memory_text(
+                redacted_val_raw, source=f"memory:{clean_key}", max_chars=500
+            )
         )
         if not clean_val:
             raise ValueError("Memory value must not be blank")

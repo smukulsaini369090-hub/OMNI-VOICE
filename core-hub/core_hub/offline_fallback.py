@@ -153,7 +153,7 @@ def _build_offline_model_switch_reply(model_name: str) -> str:
     return (
         f"Abhi main Local Ollama ({active}) offline fallback mode mein hoon; voice se AI model "
         "switch nahi hota. Cloud Gemini Live aur Local Ollama ke beech switch karne ke liye "
-        "Operator Console ka AI engine toggle use karein."
+        "Operator Console mein Use Offline Mode / Switch to Cloud button dabayein."
     )
 
 
@@ -161,7 +161,9 @@ def _friendly_tool_phrase(tool_name: str) -> str:
     """Return a concise everyday spoken description for an internal tool identifier."""
     mapping = {
         "clipboard.manage": "your clipboard",
+        "device.handoff": "phone handoff",
         "news.briefing": "the news briefing",
+        "notifications.reply": "replying to that notification",
         "notifications.triage": "your notifications",
         "notifications.read": "your notifications",
         "system.volume_brightness": "volume or brightness",

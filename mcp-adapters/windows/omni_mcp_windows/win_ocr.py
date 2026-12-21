@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+from security_policy import PrivacyFilter, redact_secrets, sanitize_plain_text
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.tool_schemas import ScreenTextSource
 
@@ -475,3 +476,25 @@ async def run_winrt_ocr_on_image(image: Image.Image) -> OcrDocument:
             f"Windows WinRT OCR failed (rc={proc.returncode}): {err_msg[:200]}",
         )
     return parse_winrt_ocr_json(stdout_b.decode("utf-8"))
+
+
+MAX_SAFE_SCREEN_OCR_CHARS = 1500
+
+
+def extract_safe_screen_ocr_text(
+    raw_text: str,
+    *,
+    process_name: str | None = None,
+    window_title: str | None = None,
+    privacy_filter: PrivacyFilter | None = None,
+    max_chars: int = MAX_SAFE_SCREEN_OCR_CHARS,
+) -> tuple[str, str | None]:
+    """Enforce PrivacyFilter fail-closed window gate, secret redaction, and <=1500-char OCR cap."""
+    pf = privacy_filter or PrivacyFilter()
+    decision = pf.check_window(process_name, window_title)
+    if not decision.allowed:
+        return "", (decision.reason or "Foreground window blocked by PrivacyFilter.")
+    bounded = min(max(1, int(max_chars)), MAX_SAFE_SCREEN_OCR_CHARS)
+    redacted = redact_secrets(str(raw_text or ""))
+    safe = sanitize_plain_text(redacted, max_chars=bounded).strip()
+    return safe, None

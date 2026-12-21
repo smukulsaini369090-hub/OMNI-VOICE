@@ -87,6 +87,15 @@ def _friendly_tier2_title(tool_name: str) -> str:
     return "Approval Required"
 
 
+def _approval_voice_hint_text(approval: HudApprovalPrompt) -> str:
+    """Return concise spoken confirm/cancel guidance for expanded approval cards."""
+    if approval.kind == "tier2":
+        return "Say Yes/Haan or No/Nahi"
+    if approval.kind == "reminder":
+        return "Say Snooze or Dismiss"
+    return "Say Switch or Keep"
+
+
 def _layout_approval_summary_lines(
     text: str,
     *,
@@ -150,7 +159,7 @@ class HudState:
     connected: bool = False
     fsm_state: str = "IDLE_WAKEWORD"
     listening_mode: str = "wake_word"
-    wake_phrase: str = "Hey Jarvis"
+    wake_phrase: str = "Hey OMNI"
     muted: bool = False
     paused: bool = False
     local_only: bool = False
@@ -1189,6 +1198,10 @@ def render_hud_surface(
         fill=(255, 255, 255, 195),
     )
 
+    if geom.mode == "approval" and state.approval is not None and state.approval.kind == "tier2":
+        display_subline = _approval_voice_hint_text(state.approval)
+    else:
+        display_subline = subline
     f_title = _load_ui_font(
         round(13.5 * s),
         bold=True,
@@ -1197,7 +1210,7 @@ def render_hud_surface(
     f_sub = _load_ui_font(
         round(10.5 * s),
         bold=False,
-        indic=_contains_indic_script(subline),
+        indic=_contains_indic_script(display_subline),
     )
     f_badge = _load_ui_font(round(10 * s), bold=True)
     caption_has_indic = _contains_indic_script(state.subtitle_text)
@@ -1209,7 +1222,7 @@ def render_hud_surface(
 
     text_x = 52 * s
     draw.text((text_x, 12 * s), headline, font=f_title, fill=text_primary)
-    draw.text((text_x, 31 * s), subline[:26], font=f_sub, fill=text_muted)
+    draw.text((text_x, 31 * s), display_subline[:28], font=f_sub, fill=text_muted)
 
     # 9 smoothly interpolated rounded equalizer bars derived from 7-tuple state.bars
     header_buttons = [

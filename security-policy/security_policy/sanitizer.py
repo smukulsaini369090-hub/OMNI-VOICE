@@ -80,6 +80,56 @@ _OTP_BEFORE_LABEL_RE = re.compile(
     r"(?:otp|verification|security|2fa|mfa|login|one[- ]time)\s*(?:code|pin|passcode|password)?))"
 )
 _OTP_CODE_KV_RE = re.compile(r"(?i)\b(code\s*[:#-]\s*)(\d{4,8})\b")
+_DB_URI_RE = re.compile(
+    r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp|mssql|sqlite|"
+    r"jdbc:[a-z0-9+.-]+)://[^\s/:@]+:[^\s/@]+@[^\s\"']+"
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_LABELED_CVV_RE = re.compile(
+    r"(?i)\b(cvv2?|cvc2?|cid|card\s+security\s+code)(\s*[:=#-]?\s*)\d{3,4}\b"
+)
+_LABELED_PAN_RE = re.compile(
+    r"(?i)\b(pan(?:\s*(?:no|number|card|id))?)(\s*[:=#-]?\s*)[A-Z]{5}[0-9]{4}[A-Z]\b"
+)
+_LABELED_IFSC_RE = re.compile(
+    r"(?i)\b(ifsc(?:\s*code)?)(\s*[:=#-]?\s*)[A-Z]{4}0[A-Z0-9]{6}\b"
+)
+_LABELED_AADHAAR_RE = re.compile(
+    r"(?i)\b((?:aadhaar|aadhar|uidai)(?:\s*(?:no|number|id))?)(\s*[:=#-]?\s*)"
+    r"\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"
+)
+_LABELED_SSN_RE = re.compile(
+    r"(?i)\b(ssn(?:\s*(?:no|number|id))?)(\s*[:=#-]?\s*)"
+    r"(?!000|666|9\d{2})\d{3}[-\s]?(?!00)\d{2}[-\s]?(?!0000)\d{4}\b"
+)
+_SSN_HYPHEN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
+_CARD_CANDIDATE_RE = re.compile(
+    r"(?<![+\d.-])\b\d{4}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?\b(?![\d-])"
+)
+
+
+def _luhn_valid(digits: str) -> bool:
+    if len(digits) < 13 or len(digits) > 19 or not digits.isdigit():
+        return False
+    if len(set(digits)) <= 1:
+        return False
+    total = 0
+    alt = False
+    for ch in reversed(digits):
+        n = ord(ch) - 48
+        if alt:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+        alt = not alt
+    return total % 10 == 0
+
+
+def _mask_luhn_card(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    digits = re.sub(r"\D", "", raw)
+    return "[REDACTED_CARD]" if _luhn_valid(digits) else raw
 
 
 def _sanitize_source_label(source: str) -> str:
@@ -93,19 +143,28 @@ def _sanitize_source_label(source: str) -> str:
 
 
 def redact_secrets(text: str) -> str:
-    """Mask private keys, bearer tokens, AWS/API keys, and OTPs in external text."""
+    """Mask private keys, bearer tokens, JWTs, DB URIs, payment cards, PII, and OTPs."""
     if not text:
         return ""
-    masked = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    masked = _DB_URI_RE.sub("[REDACTED_DB_URI]", text)
+    masked = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", masked)
     masked = _PRIVATE_KEY_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", masked)
     masked = _BEARER_TOKEN_RE.sub("Bearer [REDACTED_TOKEN]", masked)
+    masked = _JWT_RE.sub("[REDACTED_JWT]", masked)
     masked = _AWS_KEY_ID_RE.sub("[REDACTED_AWS_KEY]", masked)
     masked = _AWS_SECRET_KV_RE.sub(r"\1\2[REDACTED_SECRET]", masked)
     masked = _KNOWN_API_KEY_RE.sub("[REDACTED_API_KEY]", masked)
     masked = _GENERIC_SECRET_KV_RE.sub(r"\1\2[REDACTED_SECRET]", masked)
+    masked = _LABELED_PAN_RE.sub(r"\1\2[REDACTED_PAN]", masked)
+    masked = _LABELED_IFSC_RE.sub(r"\1\2[REDACTED_IFSC]", masked)
+    masked = _LABELED_CVV_RE.sub(r"\1\2[REDACTED_CVV]", masked)
+    masked = _LABELED_AADHAAR_RE.sub(r"\1\2[REDACTED_AADHAAR]", masked)
+    masked = _LABELED_SSN_RE.sub(r"\1\2[REDACTED_SSN]", masked)
+    masked = _SSN_HYPHEN_RE.sub("[REDACTED_SSN]", masked)
     masked = _OTP_AFTER_LABEL_RE.sub(r"\1[REDACTED_OTP]", masked)
     masked = _OTP_BEFORE_LABEL_RE.sub("[REDACTED_OTP]", masked)
     masked = _OTP_CODE_KV_RE.sub(r"\1[REDACTED_OTP]", masked)
+    masked = _CARD_CANDIDATE_RE.sub(_mask_luhn_card, masked)
     return masked
 
 

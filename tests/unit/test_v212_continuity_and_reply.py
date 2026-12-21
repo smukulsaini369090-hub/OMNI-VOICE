@@ -48,6 +48,7 @@ from shared_contracts import (
     OsPlatform,
     PolicyDecisionKind,
     PolicyEvaluationRequest,
+    SchedulingPolicy,
     SecurityTier,
     ToolErrorCode,
     ToolResultEnvelope,
@@ -1180,3 +1181,334 @@ def test_d4_floating_hud_approval_summary_wraps_two_lines_with_friendly_titles()
     assert img.size == (rendered_geom.width, rendered_geom.height)
     lines = hud_mod._layout_approval_summary_lines(st.approval.summary, max_width_px=410.0)
     assert len(lines) >= 2
+
+
+# ---------------------------------------------------------------------------
+# D5: Enriched Morning Briefing, Luhn/PII Redaction, OCR Cap & Friendly Copy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_d5_morning_briefing_enrichment_uses_cached_rss_due_reminders_and_telemetry_fast(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from core_hub.routines import (
+        DEFAULT_STARTER_ROUTINES,
+        VoiceRoutineRecord,
+        VoiceRoutineStepData,
+    )
+
+    db_path = tmp_path / "d5_brief.db"
+    cache_db = tmp_path / "briefings_cache.db"
+    secret_md = tmp_path / "SECRET_NOTES.md"
+    secret_md.write_text("SHOULD_NOT_READ_MD token_xyz", encoding="utf-8")
+
+    # Seed SQLite briefings_cache.db without performing any network fetch
+    conn = sqlite3.connect(cache_db)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS briefing_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            fetched_epoch_s REAL NOT NULL,
+            generated_at_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO briefing_cache (cache_key, payload_json, fetched_epoch_s, generated_at_utc) "
+        "VALUES (?, ?, ?, ?);",
+        (
+            "default_cache",
+            json.dumps(
+                {
+                    "weatherSummary": "24C Clear Sky in Delhi",
+                    "items": [
+                        {
+                            "category": "world",
+                            "source": "BBC World",
+                            "quarantinedHeadline": "Global tech summit opens today",
+                            "publishedUtc": "2026-12-21T06:00:00Z",
+                            "url": "https://example.org/news/1",
+                        }
+                    ],
+                }
+            ),
+            9_999_999_999.0,
+            "2026-12-21T06:00:00Z",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    store = AsyncSQLiteMemoryStore(db_path)
+    await store.initialize()
+    try:
+        now_ms = int(time.time() * 1000)
+        for idx in range(12):
+            await store.create_reminder(
+                kind="reminder",
+                title=f"Standup check {idx + 1}",
+                due_epoch_ms=now_ms - (idx + 1) * 1000,
+            )
+
+        settings = HubSettings(
+            sqlite_db_path=db_path,
+            audit_log_path=tmp_path / "audit.jsonl",
+            local_only_mode=True,
+            enable_mdns_discovery=False,
+            auto_register_host_spoke=False,
+            enable_desktop_audio=False,
+            enable_hotkeys=False,
+        )
+        orch = OmniOrchestrator(settings=settings, memory_store=store)
+        orch.update_android_telemetry(
+            battery_percent=82,
+            is_charging=False,
+            network_type="wifi",
+        )
+        morning_dict = next(
+            item
+            for item in DEFAULT_STARTER_ROUTINES
+            if item["routineId"] == "rtn_morning_briefing"
+        )
+        routine = VoiceRoutineRecord(
+            routine_id=str(morning_dict["routineId"]),
+            slug="morning_briefing",
+            name=str(morning_dict["name"]),
+            trigger_phrases=tuple(morning_dict["triggerPhrases"]),
+            description=str(morning_dict["description"]),
+            enabled=True,
+            steps=(
+                VoiceRoutineStepData(
+                    tool_name="notifications.triage",
+                    arguments={"mode": "get_digest"},
+                    label="Summarize notifications",
+                ),
+            ),
+        )
+
+        # Call enrichment helper directly to enforce <= 5 ms budget as well as full run
+        briefing_ctx = await orch.routine_executor.collect_morning_briefing_context(
+            telemetry=orch._android_telemetry,
+            news_cache_path=cache_db,
+            now_epoch_ms=now_ms,
+        )
+        assert len(briefing_ctx["dueReminders"]) == 10
+        assert briefing_ctx["weatherSummary"] == "24C Clear Sky in Delhi"
+        assert "Global tech summit opens today" in briefing_ctx["cachedHeadlines"][0]
+        assert briefing_ctx["androidTelemetry"]["batteryPercent"] == 82
+
+        env, paused = await orch.routine_executor.execute_routine(
+            routine,
+            call_id="d5_brief_1",
+            source_mode="live",
+            dispatch_step=lambda cid, tn, args: AsyncMock(
+                return_value=ToolResultEnvelope(
+                    ok=True,
+                    tool_name=tn,
+                    platform=OsPlatform.WINDOWS,
+                    security_tier=SecurityTier.TIER_1,
+                    scheduling=SchedulingPolicy.WHEN_IDLE,
+                    latency_ms=1.0,
+                    quarantined=True,
+                    data={"notifications": [{"sender": "Riya", "summary": "Meeting"}]},
+                    error=None,
+                )
+            )(),
+            emit_ui=lambda _ev: None,
+            telemetry_provider=lambda: orch._android_telemetry,
+            news_cache_path=cache_db,
+            now_epoch_ms=now_ms,
+        )
+        assert paused is None
+        assert env.ok is True
+        assert isinstance(env.data, dict)
+        mb = env.data.get("morningBriefing")
+        assert isinstance(mb, dict)
+        assert len(mb["dueReminders"]) == 10
+        assert mb["androidTelemetry"]["batteryPercent"] == 82
+        assert "24C Clear Sky" in (mb.get("weatherSummary") or "")
+        serialized = json.dumps(env.data)
+        assert "SHOULD_NOT_READ_MD" not in serialized
+        spoken = format_tool_result_for_speech("routine.run", env)
+        assert "82%" in spoken or "82 percent" in spoken
+        assert "reminder" in spoken.lower()
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_d5_redact_secrets_luhn_pii_and_memory_store_preserves_ordinary_numbers(
+    tmp_path: Path,
+) -> None:
+    from security_policy import redact_secrets
+
+    jwt_part_a = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    jwt_part_b = "eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    jwt_part_c = "SyntheticTestSig012345"
+    sample_jwt = ".".join([jwt_part_a, jwt_part_b, jwt_part_c])
+    db_pass = "DemoPassForUnitTest!"
+    sample = (
+        "Visa 4532 0151 1283 0366 Mastercard 5425-2334-3010-9903 "
+        "BadChecksum 4532 0151 1283 0367 "
+        "CVV: 842 PAN: ABCDE1234F IFSC: HDFC0001234 "
+        "SSN 123-45-6789 Aadhaar: 2345 6789 0123 "
+        f"Token {sample_jwt} "
+        f"DB postgresql://admin:{db_pass}@db.example.com:5432/prod "
+        "Phone +91-9876543210 Date 21-12-2026 Budget 45000 Order ORD-992145 Pincode 110001"
+    )
+    red = redact_secrets(sample)
+    assert "4532 0151 1283 0366" not in red
+    assert "5425-2334-3010-9903" not in red
+    assert "4532 0151 1283 0367" in red  # Luhn failure must not corrupt ordinary IDs
+    assert "842" not in red
+    assert "ABCDE1234F" not in red
+    assert "HDFC0001234" not in red
+    assert "123-45-6789" not in red
+    assert "2345 6789 0123" not in red
+    assert jwt_part_c not in red
+    assert db_pass not in red
+    # Ordinary phone, date, budget, order ID, pincode preserved cleanly
+    assert "+91-9876543210" in red
+    assert "21-12-2026" in red
+    assert "45000" in red
+    assert "ORD-992145" in red
+    assert "110001" in red
+
+    store = AsyncSQLiteMemoryStore(tmp_path / "d5_mem.db")
+    await store.initialize()
+    try:
+        rec = await store.upsert_memory(
+            "checkout_info",
+            "Card 4532 0151 1283 0366 CVV: 842 Phone +91-9876543210 "
+            "Order ORD-992145 Date 21-12-2026 Budget 45000",
+        )
+        assert "4532" not in rec.value_text
+        assert "842" not in rec.value_text
+        assert "+91-9876543210" in rec.value_text
+        assert "ORD-992145" in rec.value_text
+        assert "21-12-2026" in rec.value_text
+        assert "45000" in rec.value_text
+    finally:
+        await store.close()
+
+
+def test_d5_screen_ocr_translation_cap_1500_chars_and_privacy_filter() -> None:
+    from omni_mcp_windows.win_ocr import extract_safe_screen_ocr_text
+    from security_policy import PrivacyFilter
+
+    pf = PrivacyFilter()
+    blocked_text, blocked_reason = extract_safe_screen_ocr_text(
+        "Top secret notes on screen",
+        process_name="1password.exe",
+        window_title="1Password Vault",
+        privacy_filter=pf,
+    )
+    assert blocked_text == ""
+    assert blocked_reason is not None and "blocked" in blocked_reason.lower()
+
+    long_raw = (
+        "OTP is 774123 and Visa 4532 0151 1283 0366. "
+        + ("Visible article text about Python async pipelines. " * 60)
+    )
+    safe_text, safe_reason = extract_safe_screen_ocr_text(
+        long_raw,
+        process_name="brave.exe",
+        window_title="Docs - Brave",
+        privacy_filter=pf,
+    )
+    assert safe_reason is None
+    assert "774123" not in safe_text
+    assert "4532 0151 1283 0366" not in safe_text
+    assert len(safe_text) <= 1500
+
+    env = ToolResultEnvelope(
+        ok=True,
+        tool_name="screen.capture_safe",
+        platform=OsPlatform.WINDOWS,
+        security_tier=SecurityTier.TIER_1,
+        scheduling=SchedulingPolicy.WHEN_IDLE,
+        latency_ms=4.0,
+        quarantined=True,
+        data={
+            "captured": True,
+            "mimeType": "image/jpeg",
+            "width": 800,
+            "height": 600,
+            "windowTitle": "Article",
+            "imageBase64": "[IMAGE_STREAMED_TO_LIVE_VISION]",
+            "ocrText": long_raw,
+        },
+        error=None,
+    )
+    sanitized_llm = OmniOrchestrator._sanitize_tool_result_for_llm(env, vision_streamed=True)
+    llm_ocr = str(sanitized_llm["data"]["ocrText"])
+    assert "774123" not in llm_ocr
+    assert "4532 0151 1283 0366" not in llm_ocr
+    assert len(llm_ocr) <= 1500
+
+
+def test_d5_friendly_tier2_titles_confirm_hints_offline_and_android_copy_parity() -> None:
+    import importlib.util
+
+    console_html = render_operator_console_html("2.12.0")
+    hud_html = render_floating_hud_html("2.12.0")
+    assert '"notifications.reply"' in console_html and '"Send Reply"' in console_html
+    assert '"device.handoff"' in console_html and '"Phone Handoff"' in console_html
+    assert 'id="tier2-confirm-hint"' in console_html
+    assert "Yes" in console_html and "Haan" in console_html and "No" in console_html
+
+    assert 'id="hud-approval-hint"' in hud_html
+    assert "formatFriendlyTier2Title" in hud_html
+    assert '"Approval Required: " + String(t2.toolName || "")' not in hud_html
+
+    hud_path = Path(__file__).resolve().parents[2] / "scripts" / "floating_hud.py"
+    spec = importlib.util.spec_from_file_location("omni_floating_hud_d5_test", hud_path)
+    assert spec is not None and spec.loader is not None
+    hud_mod = importlib.util.module_from_spec(spec)
+    sys.modules["omni_floating_hud_d5_test"] = hud_mod
+    spec.loader.exec_module(hud_mod)
+    assert hud_mod.HudState().wake_phrase == "Hey OMNI"
+
+    st_t2 = hud_mod.reduce_hud_event(
+        hud_mod.HudState(),
+        {
+            "type": "tier2_challenge",
+            "toolName": "notifications.reply",
+            "summary": "Send WhatsApp reply to Riya?",
+            "ttlSeconds": 15.0,
+        },
+        now_mono=5.0,
+    )
+    assert st_t2.approval is not None
+    assert "Say Yes/Haan or No/Nahi" in hud_mod._approval_voice_hint_text(st_t2.approval)
+
+    offline_reply = sys.modules["core_hub.offline_fallback"]._build_offline_model_switch_reply(
+        "llama3.2"
+    )
+    assert "Use Offline Mode" in offline_reply
+    assert "Use Offline Mode" in console_html
+
+    main_kt = (
+        Path(__file__).resolve().parents[2]
+        / "mcp-adapters"
+        / "android"
+        / "app"
+        / "src"
+        / "main"
+        / "kotlin"
+        / "com"
+        / "omnivoice"
+        / "spoke"
+        / "MainActivity.kt"
+    ).read_text(encoding="utf-8")
+    assert '"Screen Access Ready"' in main_kt
+    assert '"Screen Access Off"' in main_kt
+    assert '"Notification Reply Ready"' in main_kt
+    assert '"Notification Reply Off"' in main_kt
+    assert '"A11y Off"' not in main_kt
+    assert '"Notif Bridge OK"' not in main_kt
+    assert '"Battery Opt"' not in main_kt

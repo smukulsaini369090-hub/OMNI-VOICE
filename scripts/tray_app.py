@@ -62,7 +62,7 @@ def resolve_local_tray_version(pyproject_path: Path | None = None) -> str:
                 ver = project_tbl.get("version")
                 if isinstance(ver, str) and ver.strip():
                     return ver.strip().lstrip("vV")
-    return "2.11.0"
+    return "2.12.0"
 
 
 def parse_semver_tuple(raw: str) -> tuple[int, int, int]:

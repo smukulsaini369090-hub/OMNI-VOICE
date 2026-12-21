@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import re
+import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from security_policy import PolicyEngine
-from security_policy.sanitizer import quarantine_untrusted_text, sanitize_plain_text
+from security_policy.sanitizer import quarantine_untrusted_text, redact_secrets, sanitize_plain_text
 from shared_contracts import (
     TOOL_REGISTRY,
     ConfirmationChallenge,
@@ -647,6 +652,146 @@ class RoutineExecutor:
             f"{err_items[0].error_message or err_items[0].error_code or 'error'})."
         )
 
+    async def collect_morning_briefing_context(
+        self,
+        *,
+        telemetry: Mapping[str, Any] | None = None,
+        news_cache_path: Path | None = None,
+        now_epoch_ms: int | None = None,
+        step_results: Sequence[RoutineStepExecutionRecord] = (),
+    ) -> dict[str, Any]:
+        """Collect due reminders (<=10), cached RSS headlines, and telemetry with zero .md I/O."""
+        now_ms = int(now_epoch_ms if now_epoch_ms is not None else time.time() * 1000)
+        due_records = await self._memory_store.list_due_reminders(now_ms)
+        if len(due_records) < 10:
+            scheduled = await self._memory_store.list_reminders(
+                statuses=("scheduled", "snoozed"),
+                limit=20,
+            )
+            seen_ids = {r.reminder_id for r in due_records}
+            horizon_ms = now_ms + 86_400_000
+            for item in scheduled:
+                if item.reminder_id in seen_ids or item.due_epoch_ms > horizon_ms:
+                    continue
+                due_records.append(item)
+                seen_ids.add(item.reminder_id)
+                if len(due_records) >= 10:
+                    break
+        due_summaries = [
+            {
+                "reminderId": rec.reminder_id,
+                "kind": rec.kind,
+                "title": sanitize_plain_text(redact_secrets(rec.title), max_chars=80),
+                "dueEpochMs": rec.due_epoch_ms,
+            }
+            for rec in due_records[:10]
+        ]
+
+        weather_summary: str | None = None
+        headlines: list[str] = []
+        for step_rec in step_results:
+            if not step_rec.ok or not isinstance(step_rec.data, dict):
+                continue
+            raw_ws = step_rec.data.get("weatherSummary")
+            if isinstance(raw_ws, str) and raw_ws.strip() and weather_summary is None:
+                weather_summary = sanitize_plain_text(redact_secrets(raw_ws), max_chars=140)
+            raw_items = step_rec.data.get("items")
+            if isinstance(raw_items, list):
+                for entry in raw_items:
+                    if not isinstance(entry, dict):
+                        continue
+                    hl = (
+                        entry.get("quarantinedHeadline")
+                        or entry.get("headline")
+                        or ""
+                    )
+                    clean_hl = sanitize_plain_text(redact_secrets(str(hl)), max_chars=140).strip()
+                    if clean_hl and clean_hl not in headlines:
+                        headlines.append(clean_hl)
+                    if len(headlines) >= 3:
+                        break
+
+        cache_db = news_cache_path or (Path("logs") / "briefings_cache.db")
+        if (weather_summary is None or not headlines) and cache_db.is_file():
+            with contextlib.suppress(Exception):
+                conn = sqlite3.connect(f"file:{cache_db}?mode=ro", uri=True, timeout=0.05)
+                try:
+                    row = conn.execute(
+                        "SELECT payload_json FROM briefing_cache "
+                        "ORDER BY fetched_epoch_s DESC LIMIT 1"
+                    ).fetchone()
+                    if row and row[0]:
+                        parsed = json.loads(str(row[0]))
+                        raw_ws = parsed.get("weatherSummary")
+                        if weather_summary is None and isinstance(raw_ws, str):
+                            weather_summary = sanitize_plain_text(
+                                redact_secrets(str(parsed["weatherSummary"])),
+                                max_chars=140,
+                            )
+                        if not headlines and isinstance(parsed.get("items"), list):
+                            for entry in parsed["items"]:
+                                if not isinstance(entry, dict):
+                                    continue
+                                hl = (
+                                    entry.get("quarantinedHeadline")
+                                    or entry.get("headline")
+                                    or ""
+                                )
+                                clean_hl = sanitize_plain_text(
+                                    redact_secrets(str(hl)), max_chars=140
+                                ).strip()
+                                if clean_hl and clean_hl not in headlines:
+                                    headlines.append(clean_hl)
+                                if len(headlines) >= 3:
+                                    break
+                finally:
+                    conn.close()
+
+        tel_clean: dict[str, Any] | None = None
+        if isinstance(telemetry, Mapping) and telemetry.get("batteryPercent") is not None:
+            tel_clean = {
+                "batteryPercent": max(0, min(100, int(telemetry["batteryPercent"]))),
+                "isCharging": bool(telemetry.get("isCharging", False)),
+                "networkType": sanitize_plain_text(
+                    str(telemetry.get("networkType") or "none"), max_chars=16
+                ).lower(),
+            }
+
+        return {
+            "dueReminders": due_summaries,
+            "weatherSummary": weather_summary,
+            "cachedHeadlines": headlines[:3],
+            "androidTelemetry": tel_clean,
+        }
+
+    @staticmethod
+    def _format_morning_briefing_summary(
+        base_summary: str,
+        briefing_ctx: Mapping[str, Any],
+    ) -> str:
+        fragments: list[str] = []
+        weather = briefing_ctx.get("weatherSummary")
+        if isinstance(weather, str) and weather.strip():
+            fragments.append(f"Weather: {weather.strip()}")
+        headlines = briefing_ctx.get("cachedHeadlines")
+        if isinstance(headlines, list) and headlines:
+            fragments.append(f"Top headline: {str(headlines[0]).strip()}")
+        due = briefing_ctx.get("dueReminders")
+        if isinstance(due, list) and due:
+            first_title = str(due[0].get("title") or "reminder").strip()
+            fragments.append(
+                f"{len(due)} due reminder{'s' if len(due) != 1 else ''} (next: {first_title})"
+            )
+        tel = briefing_ctx.get("androidTelemetry")
+        if isinstance(tel, Mapping) and tel.get("batteryPercent") is not None:
+            pct = int(tel["batteryPercent"])
+            net = str(tel.get("networkType") or "offline")
+            chg = ", charging" if tel.get("isCharging") else ""
+            fragments.append(f"Phone at {pct}% battery ({net}{chg})")
+        if not fragments:
+            return base_summary
+        return "; ".join(fragments) + "."
+
     async def execute_routine(
         self,
         routine: VoiceRoutineRecord,
@@ -660,6 +805,9 @@ class RoutineExecutor:
         prior_results: Sequence[RoutineStepExecutionRecord] = (),
         platform: OsPlatform = OsPlatform.WINDOWS,
         unattended: bool = False,
+        telemetry_provider: Callable[[], Mapping[str, Any] | None] | None = None,
+        news_cache_path: Path | None = None,
+        now_epoch_ms: int | None = None,
     ) -> tuple[ToolResultEnvelope, PausedRoutineState | None]:
         """Run routine steps [start_index .. end], pausing on Tier-2 or aborting on barge-in."""
         total_steps = len(routine.steps)
@@ -888,6 +1036,16 @@ class RoutineExecutor:
             total_steps=total_steps,
             cancelled=cancelled,
         )
+        morning_briefing_ctx: dict[str, Any] | None = None
+        if not cancelled and routine.routine_id == "rtn_morning_briefing":
+            live_tel = telemetry_provider() if telemetry_provider is not None else None
+            morning_briefing_ctx = await self.collect_morning_briefing_context(
+                telemetry=live_tel,
+                news_cache_path=news_cache_path,
+                now_epoch_ms=now_epoch_ms,
+                step_results=results,
+            )
+            summary = self._format_morning_briefing_summary(summary, morning_briefing_ctx)
         emit_ui(
             {
                 "type": "routine_completed",
@@ -961,6 +1119,11 @@ class RoutineExecutor:
                         "partialSuccess": ok_count > 0,
                         "steps": step_payloads,
                         "summary": summary,
+                        **(
+                            {"morningBriefing": morning_briefing_ctx}
+                            if morning_briefing_ctx is not None
+                            else {}
+                        ),
                     },
                     error=(
                         None
@@ -996,6 +1159,11 @@ class RoutineExecutor:
                     "failedCount": 0,
                     "steps": step_payloads,
                     "summary": summary,
+                    **(
+                        {"morningBriefing": morning_briefing_ctx}
+                        if morning_briefing_ctx is not None
+                        else {}
+                    ),
                 },
                 error=None,
             ),

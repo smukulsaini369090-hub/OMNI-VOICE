@@ -471,6 +471,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
           <span class="hud-badge warn" id="hud-approval-timer">15.0s left</span>
         </div>
         <div class="hud-caption" id="hud-approval-summary"></div>
+        <div class="hud-model-sub" id="hud-approval-hint">Say Yes / Haan or No / Nahi</div>
         <div class="hud-approval-actions">
           <button class="hud-btn primary" id="hud-approve-btn" type="button">Approve Action</button>
           <button class="hud-btn danger" id="hud-cancel-btn" type="button">Cancel Action</button>
@@ -544,6 +545,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
       const appTitle = document.getElementById("hud-approval-title");
       const appTimer = document.getElementById("hud-approval-timer");
       const appSummary = document.getElementById("hud-approval-summary");
+      const appHint = document.getElementById("hud-approval-hint");
       const approveBtn = document.getElementById("hud-approve-btn");
       const cancelBtn = document.getElementById("hud-cancel-btn");
 
@@ -635,13 +637,56 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
         return best;
       }
 
+      function formatFriendlyToolLabel(toolName) {
+        const key = String(toolName || "").trim();
+        const labels = {
+          "clipboard.manage": "Clipboard Sync",
+          "device.handoff": "Phone Handoff",
+          "notifications.reply": "Send Reply",
+          "system.volume_brightness": "Volume & Brightness",
+          "system.control_center": "Quick Settings",
+          "system.power": "Device Power",
+          "app.launch": "Open App",
+          "app.focus": "Close App",
+          "input.dictate": "Voice Typing",
+          "input.shortcut": "Keyboard Action",
+          "ui.click": "Tap Click",
+          "screen.find_text": "Find on Screen",
+          "shell.safe_run": "System Diagnostics"
+        };
+        if (labels[key]) return labels[key];
+        if (!key) return "Action";
+        return key.split(".").pop().replace(/_/g, " ");
+      }
+
+      function formatFriendlyTier2Title(t2) {
+        const toolName = String((t2 && t2.toolName) || "").trim();
+        const summary = String((t2 && t2.summary) || "").trim();
+        if (toolName === "clipboard.manage") {
+          const onPhone = /phone|android/i.test(summary);
+          return onPhone ? "Phone Clipboard Approval" : "PC Clipboard Approval";
+        }
+        if (toolName === "notifications.reply") return "Send Reply Approval";
+        if (toolName === "device.handoff") return "Phone Handoff Approval";
+        if (toolName === "system.power") return "Device Power Approval";
+        if (toolName === "app.focus") return "Close App Approval";
+        if (toolName === "input.dictate" || toolName === "input.shortcut") {
+          return "Keyboard Action Approval";
+        }
+        if (toolName === "ui.click" || toolName === "screen.find_text") {
+          return "Sensitive Click Approval";
+        }
+        return "Confirm " + formatFriendlyToolLabel(toolName);
+      }
+
       function renderApproval() {
         const now = performance.now();
         if (tier2DeadlineMs > now && latestState && latestState.pendingTier2) {
           const t2 = latestState.pendingTier2;
           appCard.className = "hud-approval visible";
-          appTitle.textContent = "Approval Required: " + String(t2.toolName || "");
+          appTitle.textContent = formatFriendlyTier2Title(t2);
           appSummary.textContent = String(t2.summary || "");
+          if (appHint) appHint.textContent = "Say Yes / Haan or No / Nahi";
           approveBtn.textContent = "Approve Action";
           cancelBtn.textContent = "Cancel Action";
           const t2Left = Math.max(0, (tier2DeadlineMs - now) / 1000).toFixed(1);
@@ -655,6 +700,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
           appTitle.textContent =
             kindLabel.charAt(0).toUpperCase() + kindLabel.slice(1) + " Ringing";
           appSummary.textContent = String(rr.title || "Reminder");
+          if (appHint) appHint.textContent = "Say Snooze or Dismiss";
           approveBtn.textContent = "Snooze 5m";
           cancelBtn.textContent = "Dismiss";
           appTimer.textContent = "Ringing";
@@ -666,6 +712,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
           appCard.className = "hud-approval headphone visible";
           appTitle.textContent = "Headphones Connected";
           appSummary.textContent = String(hp.prompt || ("Switch audio to " + devName + "?"));
+          if (appHint) appHint.textContent = "Say Yes / Haan to switch";
           approveBtn.textContent = "Switch to Headphones";
           cancelBtn.textContent = "Keep Speakers";
           const hpLeft = Math.max(0, (headphoneDeadlineMs - now) / 1000).toFixed(1);

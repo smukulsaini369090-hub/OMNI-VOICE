@@ -275,7 +275,7 @@ def test_accessibility_settings_api_hot_reload_and_readback(
 
 
 def test_release_and_ci_workflows_valid_yaml_and_version_sync() -> None:
-    """Verify .github/workflows/release.yml, ci.yml, and 2.11.0 single-source version parity."""
+    """Verify .github/workflows/release.yml, ci.yml, and 2.12.0 single-source version parity."""
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     rel_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
     assert ci_path.is_file()
@@ -298,6 +298,6 @@ def test_release_and_ci_workflows_valid_yaml_and_version_sync() -> None:
     assert "publish-release" in rel_doc["jobs"]
 
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert str(pyproject_data["project"]["version"]) == "2.11.0"
-    assert resolve_app_version(REPO_ROOT / "pyproject.toml") == "2.11.0"
-    assert "v2.11.0" in render_operator_console_html("2.11.0")
+    assert str(pyproject_data["project"]["version"]) == "2.12.0"
+    assert resolve_app_version(REPO_ROOT / "pyproject.toml") == "2.12.0"
+    assert "v2.12.0" in render_operator_console_html("2.12.0")

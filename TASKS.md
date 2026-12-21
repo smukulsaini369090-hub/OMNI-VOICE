@@ -73,6 +73,6 @@
   - **Targets:** `core-hub/core_hub/{hub_tools,mcp_router,orchestrator,offline_fallback,console,hud}.py`, `scripts/floating_hud.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{OmniNotificationListener,VoiceForegroundService,MainActivity}.kt`, `tests/unit/test_v212_continuity_and_reply.py`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/`
   - **Gate:** Python D4 TDD + Red-Team Tier-2 regression + Android `testDebugUnitTest`
 
-- [ ] **Task 17 (D5): Enriched `rtn_morning_briefing`, Luhn/PII Redaction, Memory Safety, Copy Polish & `v2.12.0` Release Parity**
+- [x] **Task 17 (D5): Enriched `rtn_morning_briefing`, Luhn/PII Redaction, Memory Safety, Copy Polish & `v2.12.0` Release Parity**
   - **Targets:** `security-policy/security_policy/sanitizer.py`, `core-hub/core_hub/{memory_store,routines,orchestrator,offline_fallback,console,hud}.py`, `scripts/floating_hud.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/MainActivity.kt`, version parity across `pyproject.toml`/`uv.lock`/`web/`/`installer/`/`android/`/`scripts/`/`README.md`/`CHANGELOG.md`/`llms.txt`/`tests/`
   - **Gate:** Full `pytest`, `ruff`, `mypy --strict` (Win+Linux), `check_zero_stubs.py`, `bandit -ll`, `gitleaks`, `npm --prefix web run lint/test/build/test:e2e`, Android `testDebugUnitTest`, rebuilt `OMNI-VOICE.exe`.

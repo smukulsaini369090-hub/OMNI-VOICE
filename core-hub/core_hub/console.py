@@ -1607,6 +1607,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           <span class="badge warn mono" id="tier2-countdown">15.0s remaining</span>
         </div>
         <div class="tier2-summary" id="tier2-summary">Review this action before your assistant runs it.</div>
+        <div class="panel-sub" id="tier2-confirm-hint">Say &quot;Yes&quot; / &quot;Haan&quot; to approve, or &quot;No&quot; / &quot;Nahi&quot; to cancel.</div>
         <div class="actions">
           <button class="btn btn-primary" id="tier2-confirm-btn" type="button">Approve Action</button>
           <button class="btn btn-danger" id="tier2-cancel-btn" type="button">Cancel Action</button>
@@ -2510,6 +2511,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         const key = String(toolName || "").trim();
         const labels = {
           "clipboard.manage": "Clipboard Sync",
+          "device.handoff": "Phone Handoff",
           "news.briefing": "News & Weather",
           "system.volume_brightness": "Volume & Brightness",
           "system.media": "Media Playback",
@@ -2526,6 +2528,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           "ui.click": "Tap or Click",
           "ui.search": "In-App Search",
           "notifications.read": "Read Notifications",
+          "notifications.reply": "Send Reply",
           "notifications.triage": "Notification Summary",
           "browser.control": "Browser Control",
           "filesystem.search": "Find Files",
@@ -2576,6 +2579,8 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
           const onPhone = /phone|android/i.test(summary);
           return onPhone ? "Phone Clipboard Approval" : "PC Clipboard Approval";
         }
+        if (toolName === "notifications.reply") return "Send Reply Approval";
+        if (toolName === "device.handoff") return "Phone Handoff Approval";
         if (toolName === "system.power") return "Device Power Approval";
         if (toolName === "app.focus") return "Close App Approval";
         if (toolName === "input.dictate" || toolName === "input.shortcut") return "Keyboard Action Approval";

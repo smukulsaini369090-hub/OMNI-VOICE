@@ -5,6 +5,15 @@ All notable changes to **OMNI-VOICE** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.0] - 2026-12-21
+
+### Cross-Device Continuity, Direct Reply, Enriched Briefing & Hardened Redaction
+- **Release & Android Updater Hardening:** Removed brittle Gradle wrapper caching from GitHub Release packaging, trimmed duplicate Android sources out of Windows portable bundles while keeping desktop adapters intact, added a 24-hour dismissal cooldown to automatic Android OTA modals (manual checks remain instant), and clarified signature-conflict uninstall guidance.
+- **`PolicyEngine` Hub Routing & Compact Offline Context:** Preserved `SCHEMAS.json` at 21 universal OS tools while registering `device.handoff` and `notifications.reply` (`10` built-in Hub tools total), enforced `PolicyEngine` evaluation before every Hub tool execution across live and offline loops, and gated Handoff/Reply Ollama schemas behind narrow intent regexes inside `num_ctx: 4096`.
+- **Cross-Device Telemetry, Instant Phone Ring & URL/Clipboard Handoff:** Added privacy-safe `device_telemetry` badges (battery %, charging state, Wi-Fi/cellular/offline only) on `/ws/audio` purged on disconnect, reliable `hubv1`-signed `hub_control` downlink frames with replay protection, 15s-cooldown `ring_phone` (`USAGE_ALARM` + `"Stop Ringing"` action), and SSRF-checked `send_url` / Tier-2 `send_clipboard` handoffs.
+- **Tier-2 Direct Android Notification Reply (`notifications.reply`):** Added a bounded `NotificationReplyRegistry` (`<= 50` LRU, 30m TTL, 2FA/banking guard, `MessagingStyle` sender priority), NFKC + secret-redaction parity across Kotlin & `mcp_router.py`, opaque 1-turn sender disambiguation without `sbn.key` exposure, word-boundary Hinglish `"bhejo"` confirmation respecting negative phrases (`"bhejo mat"`), and friendly 2-line wrapped approval summaries across HUDs.
+- **Enriched Morning Briefing, Luhn/PII Redaction & Friendly Copy:** Enriched `rtn_morning_briefing` in `< 5 ms` with due reminders (`<= 10`), cached RSS headlines/weather, and live Android telemetry; expanded `redact_secrets()` (Luhn-validated cards, labeled CVV/PAN/IFSC/SSN/Aadhaar, JWTs, DB URIs) without corrupting plain phone numbers, dates, budgets, or order IDs; enforced `redact_secrets()` in `memory_store.upsert_memory()` and capped screen OCR/translation at `<= 1,500` chars under `PrivacyFilter`; and aligned friendly Tier-2 titles, spoken `"Say Yes/Haan or No/Nahi"` hints, and plain Android readiness chips.
+
 ## [2.11.0] - 2026-12-20
 
 ### Reliability, Offline Fast-Path & Cross-Device Continuity

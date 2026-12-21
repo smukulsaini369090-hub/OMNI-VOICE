@@ -653,9 +653,9 @@ class MainActivity : AppCompatActivity() {
             chipSpacingVertical = dp(6)
         }
         micReadyChip = createStatusPillChip("Mic", "neutral")
-        a11yReadyChip = createStatusPillChip("Accessibility", "neutral")
-        notifReadyChip = createStatusPillChip("Notifications", "neutral")
-        batteryReadyChip = createStatusPillChip("Battery", "neutral")
+        a11yReadyChip = createStatusPillChip("Screen Access", "neutral")
+        notifReadyChip = createStatusPillChip("Notification Reply", "neutral")
+        batteryReadyChip = createStatusPillChip("Background Run", "neutral")
         readyGroup.addView(micReadyChip)
         readyGroup.addView(a11yReadyChip)
         readyGroup.addView(notifReadyChip)
@@ -1343,20 +1343,20 @@ class MainActivity : AppCompatActivity() {
         val a11yOk = isAccessibilityEnabled()
         val notifOk = isNotificationListenerEnabled()
         val battOk = isBatteryUnrestricted()
-        applyStatusChipStyle(micReadyChip, if (micOk) "Mic OK" else "Mic Needed", if (micOk) "ok" else "warn")
+        applyStatusChipStyle(micReadyChip, if (micOk) "Mic Ready" else "Mic Needed", if (micOk) "ok" else "warn")
         applyStatusChipStyle(
             a11yReadyChip,
-            if (a11yOk) "Accessibility OK" else "A11y Off",
+            if (a11yOk) "Screen Access Ready" else "Screen Access Off",
             if (a11yOk) "ok" else "warn",
         )
         applyStatusChipStyle(
             notifReadyChip,
-            if (notifOk) "Notif Bridge OK" else "Notif Off",
+            if (notifOk) "Notification Reply Ready" else "Notification Reply Off",
             if (notifOk) "ok" else "warn",
         )
         applyStatusChipStyle(
             batteryReadyChip,
-            if (battOk) "Battery Unrestricted" else "Battery Opt",
+            if (battOk) "Background Run Ready" else "Battery Saver On",
             if (battOk) "ok" else "neutral",
         )
         refreshSetupGuide()

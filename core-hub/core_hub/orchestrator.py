@@ -52,6 +52,8 @@ from security_policy import (
     canonical_action_digest,
     issue_hub_paired_grant,
     quarantine_untrusted_text,
+    redact_secrets,
+    sanitize_plain_text,
     unwrap_untrusted_clipboard_text,
 )
 from shared_contracts import (
@@ -3498,6 +3500,8 @@ class OmniOrchestrator:
                 self._routine_cancelled or eff_call_id in self._cancelled_call_ids
             ),
             platform=self._settings.host_platform,
+            telemetry_provider=lambda: self._android_telemetry,
+            news_cache_path=self._settings.audit_log_path.parent / "briefings_cache.db",
         )
         if paused_state is not None:
             self._paused_routine = paused_state
@@ -3562,6 +3566,8 @@ class OmniOrchestrator:
             start_index=next_start,
             prior_results=prior,
             platform=self._settings.host_platform,
+            telemetry_provider=lambda: self._android_telemetry,
+            news_cache_path=self._settings.audit_log_path.parent / "briefings_cache.db",
         )
         if next_paused is not None:
             self._paused_routine = next_paused
@@ -4692,6 +4698,14 @@ class OmniOrchestrator:
                 data_obj["visionStreamed"] = vision_streamed
                 if vision_error:
                     data_obj["visionError"] = vision_error
+        data_any = payload.get("data")
+        if isinstance(data_any, dict):
+            for text_key in ("ocrText", "translatedText", "screenText"):
+                raw_txt = data_any.get(text_key)
+                if isinstance(raw_txt, str):
+                    data_any[text_key] = sanitize_plain_text(
+                        redact_secrets(raw_txt), max_chars=1500
+                    ).strip()
         return payload
 
     def _per_tool_lock(self, tool_name: str) -> asyncio.Lock:
