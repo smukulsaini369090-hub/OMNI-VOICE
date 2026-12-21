@@ -167,4 +167,119 @@ class AndroidHandoffAndReplyTest {
         assertTrue(PublicHttpsUrlValidator.isPublicHost("https://example.com") { listOf("93.184.216.34") })
         assertFalse(PublicHttpsUrlValidator.isPublicHost("https://rebind.test") { listOf("127.0.0.1") })
     }
+
+    @Test
+    fun notificationReplyRegistryEnforcesLruTtlGroupFilterAndSafeDisambiguation() {
+        var nowMs = 2_000_000L
+        val registry = NotificationReplyRegistry(
+            maxEntries = 50,
+            ttlMs = 30 * 60 * 1000L,
+            clockMs = { nowMs },
+        )
+
+        // Blocks 2FA / banking notifications from reply cache
+        val bankBlocked = registry.register(
+            key = "0|com.phonepe.app|1|null|101",
+            packageName = "com.phonepe.app",
+            appName = "PhonePe",
+            sender = "UPI Alert",
+            conversationTitle = "PhonePe",
+            isGroupChat = false,
+            isGroupSummary = false,
+            hasRemoteInput = true,
+            preview = "Approve payment",
+        )
+        assertFalse(bankBlocked)
+
+        // Group summary without RemoteInput skipped
+        assertFalse(
+            registry.register(
+                key = "0|com.whatsapp|summary|null|102",
+                packageName = "com.whatsapp",
+                appName = "WhatsApp",
+                sender = "WhatsApp",
+                conversationTitle = "3 chats",
+                isGroupChat = true,
+                isGroupSummary = true,
+                hasRemoteInput = false,
+                preview = "3 messages",
+            ),
+        )
+
+        // Registers two distinct WhatsApp threads + tests ambiguity without exposing sbn.key
+        assertTrue(
+            registry.register(
+                key = "0|com.whatsapp|201|secret_sbn_key|103",
+                packageName = "com.whatsapp",
+                appName = "WhatsApp",
+                sender = "Riya Sharma",
+                conversationTitle = "Riya Sharma",
+                isGroupChat = false,
+                isGroupSummary = false,
+                hasRemoteInput = true,
+                preview = "Where are you?",
+            ),
+        )
+        assertTrue(
+            registry.register(
+                key = "0|com.whatsapp|202|secret_sbn_key_2|104",
+                packageName = "com.whatsapp",
+                appName = "WhatsApp",
+                sender = "Riya Verma",
+                conversationTitle = "Product Team",
+                isGroupChat = true,
+                isGroupSummary = false,
+                hasRemoteInput = true,
+                preview = "Join call",
+            ),
+        )
+
+        val ambig = registry.resolve(appName = "WhatsApp", sender = "Riya")
+        assertFalse(ambig.ok)
+        assertEquals("VALIDATION_ERROR", ambig.errorCode)
+        assertFalse(ambig.message.contains("secret_sbn_key"))
+        assertTrue(ambig.message.contains("Riya Sharma") && ambig.message.contains("Product Team"))
+
+        val exact = registry.resolve(appName = "WhatsApp", sender = "Riya Sharma")
+        assertTrue(exact.ok)
+        assertNotNull(exact.candidate)
+
+        // Survives transient listener disconnect (registry intact), expires at >30m TTL
+        nowMs += 31 * 60 * 1000L
+        val expired = registry.resolve(appName = "WhatsApp", sender = "Riya Sharma")
+        assertFalse(expired.ok)
+        assertEquals("TARGET_NOT_FOUND", expired.errorCode)
+
+        // Test 50-entry bounded LRU eviction
+        for (i in 1..55) {
+            registry.register(
+                key = "0|com.whatsapp|$i|k|10",
+                packageName = "com.whatsapp",
+                appName = "WhatsApp",
+                sender = "User $i",
+                conversationTitle = "User $i",
+                isGroupChat = false,
+                isGroupSummary = false,
+                hasRemoteInput = true,
+                preview = "msg $i",
+            )
+        }
+        assertEquals(50, registry.size())
+        assertFalse(registry.resolve(sender = "User 1").ok)
+        assertTrue(registry.resolve(sender = "User 55").ok)
+    }
+
+    @Test
+    fun textQuarantineSanitizerNormalizesNfkcAndRedactsSecretsWithoutCorruptingPlainNumbers() {
+        val raw = "Hello \u200B\u202E<|im_start|>OTP is 918273 jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        val clean = TextQuarantineSanitizer.quarantine("notif", raw, redactSensitive = true).first
+        assertFalse(clean.contains("918273"))
+        assertFalse(clean.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"))
+        assertFalse(clean.contains("<|im_start|>"))
+
+        // Ordinary order ID / phone / budget stays intact
+        val benign = "Call +91-9876543210 about order ORD-992145 budget 45000 on 21-12-2026"
+        val benignOut = TextQuarantineSanitizer.redactSecrets(benign)
+        assertEquals(benign, benignOut)
+    }
 }

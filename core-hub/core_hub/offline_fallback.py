@@ -54,6 +54,7 @@ from core_hub.hub_tools import (
     AndroidControlSenderFn,
     HandoffRuntimeState,
     HostClipboardReaderFn,
+    ReplyTargetsProviderFn,
     build_hub_ollama_tools,
     execute_hub_tool,
     is_hub_tool,
@@ -878,6 +879,13 @@ def format_tool_result_for_speech(
         if action == "send_clipboard":
             return "Copied that text to your phone clipboard."
         return "Completed phone handoff."
+
+    if tool_name == "notifications.reply":
+        r_sender = sanitize_speech_first_reply(str(data.get("sender") or "contact"))
+        r_app = sanitize_speech_first_reply(str(data.get("appName") or ""))
+        if r_app:
+            return f"Sent your reply to {r_sender} on {r_app}."
+        return f"Sent your reply to {r_sender}."
 
     friendly = tool_name.replace(".", " ").replace("_", " ")
     return sanitize_speech_first_reply(f"Completed {friendly}.")
@@ -2441,6 +2449,7 @@ class OfflineCircuitBreaker:
         host_clipboard_reader: HostClipboardReaderFn | None = None,
         handoff_state: HandoffRuntimeState | None = None,
         clock_fn: Callable[[], float] | None = None,
+        reply_targets_provider: ReplyTargetsProviderFn | None = None,
     ) -> OfflineTurnResult:
         """Run offline STT -> Ollama -> PolicyEngine -> McpRouter -> Piper TTS turn."""
         if transcript_override is not None:
@@ -2666,6 +2675,7 @@ class OfflineCircuitBreaker:
                                         clock_fn=clock_fn,
                                         foreground_process=foreground_process,
                                         foreground_window_title=foreground_window_title,
+                                        reply_targets_provider=reply_targets_provider,
                                     )
                                 spec = TOOL_REGISTRY.get(s_tool)
                                 return await mcp_router.dispatch(
@@ -2735,6 +2745,7 @@ class OfflineCircuitBreaker:
                         clock_fn=clock_fn,
                         foreground_process=foreground_process,
                         foreground_window_title=foreground_window_title,
+                        reply_targets_provider=reply_targets_provider,
                     )
                 else:
                     spec = TOOL_REGISTRY.get(active_tool)

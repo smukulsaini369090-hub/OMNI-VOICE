@@ -890,3 +890,293 @@ def test_d3_console_and_hud_telemetry_elements_and_strict_csp_preserved() -> Non
     assert "navigator.clipboard" not in FLOATING_HUD_HTML
     assert re.search(r"androidTelemetry", OPERATOR_CONSOLE_HTML) is not None
     assert re.search(r"androidTelemetry", FLOATING_HUD_HTML) is not None
+
+
+# ---------------------------------------------------------------------------
+# D4: Tier-2 Direct Android Notification Reply, Hinglish "bhejo", Redaction & HUD
+# ---------------------------------------------------------------------------
+
+
+def test_d4_mcp_router_redacts_secrets_and_otps_during_remote_quarantine() -> None:
+    import mcp.types as mtypes
+    from core_hub.mcp_router import (
+        _extract_envelope_from_mcp_result,
+        _quarantine_remote_envelope_if_needed,
+    )
+
+    raw_env = {
+        "ok": True,
+        "toolName": "notifications.read",
+        "platform": "android",
+        "securityTier": "TIER_1",
+        "scheduling": "WHEN_IDLE",
+        "latencyMs": 3.0,
+        "quarantined": False,
+        "data": {
+            "listenerState": "active_native",
+            "notifications": [
+                {
+                    "id": "opaque_1",
+                    "appName": "Messages",
+                    "sender": "Bank Alert",
+                    "body": "Your OTP is 492813 and token Bearer abcdefghij1234567890",
+                }
+            ],
+        },
+        "error": None,
+    }
+    res = _extract_envelope_from_mcp_result(
+        mtypes.CallToolResult(
+            content=[mtypes.TextContent(type="text", text=json.dumps(raw_env))],
+            isError=False,
+        ),
+        tool_name="notifications.read",
+        platform=OsPlatform.ANDROID,
+        latency_ms=3.0,
+    )
+    quarantined = _quarantine_remote_envelope_if_needed(
+        res, tool_name="notifications.read", platform=OsPlatform.ANDROID
+    )
+    serialized = json.dumps(quarantined.data)
+    assert "492813" not in serialized
+    assert "abcdefghij1234567890" not in serialized
+    assert "[REDACTED_" in serialized
+
+
+@pytest.mark.asyncio
+async def test_d4_notifications_reply_tier2_hinglish_bhejo_disambiguation_and_ws_sync(
+    tmp_path: Path,
+) -> None:
+    token = "-".join(["unit", "test", "d4", "reply", "bearer"])
+    store = AsyncSQLiteMemoryStore(tmp_path / "d4_reply.db")
+    await store.initialize()
+    try:
+        settings = HubSettings(
+            sqlite_db_path=tmp_path / "d4_reply.db",
+            audit_log_path=tmp_path / "d4_reply.jsonl",
+            local_only_mode=True,
+            enable_mdns_discovery=False,
+            auto_register_host_spoke=False,
+            enable_desktop_audio=False,
+            enable_hotkeys=False,
+            streamable_http_bearer_token=token,
+        )
+        orch = OmniOrchestrator(settings=settings, memory_store=store)
+
+        # 1. Hinglish "bhejo" MUST do nothing when NO Tier-2 challenge is pending
+        assert (
+            await orch.handle_user_transcript("bhejo", origin=ConfirmationOrigin.USER_MIC)
+            is False
+        )
+
+        # Sync notification reply metadata over /ws/audio and ensure sbn.key never leaks
+        app = create_app(settings, orchestrator=orch)
+        with TestClient(app) as client, client.websocket_connect(
+            "/ws/audio",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "notification_targets_sync",
+                        "targets": [
+                            {
+                                "refId": "nref_1",
+                                "appName": "WhatsApp",
+                                "sender": "Riya Sharma",
+                                "conversationTitle": "Riya Sharma",
+                                "isGroupChat": False,
+                                "preview": "See you soon",
+                                "updatedMs": 1_700_000_000_000,
+                            },
+                            {
+                                "refId": "nref_2",
+                                "appName": "WhatsApp",
+                                "sender": "Riya Verma",
+                                "conversationTitle": "Product Team",
+                                "isGroupChat": True,
+                                "preview": "Standup at 10",
+                                "updatedMs": 1_700_000_001_000,
+                            },
+                        ],
+                    }
+                )
+            )
+            sync_ack = json.loads(ws.receive_text())
+            assert sync_ack["type"] == "notification_targets_sync_ack"
+            assert sync_ack["ok"] is True
+            assert sync_ack["count"] == 2
+
+        # Disconnected purge leaves targets cleared; test local reply target flow via orchestrator
+        orch.update_android_reply_targets(
+            [
+                {
+                    "refId": "nref_1",
+                    "appName": "WhatsApp",
+                    "sender": "Riya Sharma",
+                    "conversationTitle": "Riya Sharma",
+                    "isGroupChat": False,
+                    "preview": "See you soon",
+                    "updatedMs": 1_700_000_000_000,
+                },
+                {
+                    "refId": "nref_2",
+                    "appName": "WhatsApp",
+                    "sender": "Riya Verma",
+                    "conversationTitle": "Product Team",
+                    "isGroupChat": True,
+                    "preview": "Standup at 10",
+                    "updatedMs": 1_700_000_001_000,
+                },
+            ]
+        )
+
+        dispatched_ctrl: list[dict[str, Any]] = []
+
+        async def _fake_ctrl(
+            action: str, payload: dict[str, Any], timeout_s: float = 3.0
+        ) -> dict[str, Any]:
+            _ = timeout_s
+            dispatched_ctrl.append({"action": action, "payload": dict(payload)})
+            if payload.get("sender") == "Ghost":
+                return {
+                    "ok": False,
+                    "errorCode": "TARGET_NOT_FOUND",
+                    "message": "Notification was dismissed or expired before sending.",
+                }
+            return {
+                "ok": True,
+                "data": {
+                    "action": "notifications_reply",
+                    "appName": payload.get("appName") or "WhatsApp",
+                    "sender": payload.get("sender") or "Riya Sharma",
+                },
+                "message": "Reply sent.",
+            }
+
+        orch.register_android_control_sender(_fake_ctrl)
+
+        # 2. Ambiguous "Riya" asks 1-turn disambiguation before Tier-2 prompt / dispatch
+        ambig_req = await orch.evaluate_and_dispatch(
+            tool_name="notifications.reply",
+            args={"appName": "WhatsApp", "sender": "Riya", "replyText": "On my way"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert ambig_req.ok is False
+        assert ambig_req.error is not None
+        assert "Riya Sharma" in ambig_req.error.message
+        assert "nref_" not in ambig_req.error.message
+        bhejo_blocked = await orch.handle_user_transcript(
+            "bhejo", origin=ConfirmationOrigin.USER_MIC
+        )
+        assert bhejo_blocked is False
+        assert dispatched_ctrl == []
+
+        # Also verify direct execute_hub_tool rejects ambiguous target even with execute-time nonce
+        from core_hub.hub_tools import execute_hub_tool
+
+        exec_ambig = await execute_hub_tool(
+            "notifications.reply",
+            {"appName": "WhatsApp", "sender": "Riya", "replyText": "On my way"},
+            platform=OsPlatform.ANDROID,
+            memory_store=store,
+            android_control_sender=_fake_ctrl,
+            reply_targets_provider=orch.android_reply_targets,
+        )
+        assert exec_ambig.ok is False
+        assert exec_ambig.error is not None
+        assert exec_ambig.error.code == ToolErrorCode.VALIDATION_ERROR
+        assert "Riya Verma" in exec_ambig.error.message
+        assert dispatched_ctrl == []
+
+        # 3. Specific target approved via Hinglish "bhejo" executes reliably
+        ok_req = await orch.evaluate_and_dispatch(
+            tool_name="notifications.reply",
+            args={"sender": "Riya Sharma", "replyText": "Reached safely"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert ok_req.confirmation_challenge is not None
+        assert "WhatsApp" in ok_req.confirmation_challenge.summary
+        assert "nref_" not in ok_req.confirmation_challenge.summary
+
+        approved = await orch.handle_user_transcript(
+            "bhejo",
+            origin=ConfirmationOrigin.USER_MIC,
+        )
+        assert approved is True
+        assert len(dispatched_ctrl) == 1
+        assert dispatched_ctrl[0] == {
+            "action": "notifications_reply",
+            "payload": {
+                "appName": "WhatsApp",
+                "sender": "Riya Sharma",
+                "replyText": "Reached safely",
+            },
+        }
+        spoken = format_tool_result_for_speech(
+            "notifications.reply",
+            ToolResultEnvelope(
+                ok=True,
+                toolName="notifications.reply",
+                platform=OsPlatform.ANDROID.value,
+                securityTier=SecurityTier.TIER_2.value,
+                scheduling="WHEN_IDLE",
+                latencyMs=2.0,
+                quarantined=True,
+                data={"appName": "WhatsApp", "sender": "Riya Sharma"},
+                error=None,
+            ),
+        )
+        assert "Riya Sharma" in spoken and "WhatsApp" in spoken
+
+        # 4. Negative precedence MUST beat "bhejo" across all word-order variants
+        for neg_phrase in ("bhejo mat", "mat bhejo", "nahi mat bhejo"):
+            neg_req = await orch.evaluate_and_dispatch(
+                tool_name="notifications.reply",
+                args={"appName": "WhatsApp", "sender": "Riya Sharma", "replyText": neg_phrase},
+                platform=OsPlatform.ANDROID,
+            )
+            assert neg_req.confirmation_challenge is not None
+            res_neg = await orch.handle_user_transcript(
+                neg_phrase,
+                origin=ConfirmationOrigin.USER_MIC,
+            )
+            assert res_neg is False, f"{neg_phrase!r} must cancel instead of sending!"
+            assert orch.pending_challenge is None
+        assert len(dispatched_ctrl) == 1
+    finally:
+        await store.close()
+
+
+def test_d4_floating_hud_approval_summary_wraps_two_lines_with_friendly_titles() -> None:
+    import importlib.util
+
+    hud_path = Path(__file__).resolve().parents[2] / "scripts" / "floating_hud.py"
+    spec = importlib.util.spec_from_file_location("omni_floating_hud_d4_test", hud_path)
+    assert spec is not None and spec.loader is not None
+    hud_mod = importlib.util.module_from_spec(spec)
+    sys.modules["omni_floating_hud_d4_test"] = hud_mod
+    spec.loader.exec_module(hud_mod)
+
+    st = hud_mod.reduce_hud_event(
+        hud_mod.HudState(),
+        {
+            "type": "tier2_challenge",
+            "toolName": "notifications.reply",
+            "summary": (
+                "Send reply to Riya Sharma on WhatsApp: "
+                "'Hey I am stuck in traffic, reaching in about twenty minutes'?"
+            ),
+            "ttlSeconds": 15.0,
+        },
+        now_mono=10.0,
+    )
+    assert st.approval is not None
+    assert "notifications.reply" not in st.approval.title
+    assert "Reply" in st.approval.title or "Approval" in st.approval.title
+    geom = hud_mod.compute_hud_geometry(st)
+    assert (geom.width, geom.height) == (468, 156)
+    img, rendered_geom = hud_mod.render_hud_surface(st, now_mono=10.0, scale=2)
+    assert img.size == (rendered_geom.width, rendered_geom.height)
+    lines = hud_mod._layout_approval_summary_lines(st.approval.summary, max_width_px=410.0)
+    assert len(lines) >= 2

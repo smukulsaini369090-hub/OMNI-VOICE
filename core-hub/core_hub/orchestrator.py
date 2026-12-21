@@ -15,7 +15,7 @@ import time as _stdlib_time
 import uuid
 from array import array
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -86,6 +86,7 @@ from core_hub.hub_tools import (
     execute_hub_tool,
     is_hub_tool,
     register_hub_policies,
+    resolve_reply_target_metadata,
     serialize_reminder_record,
 )
 from core_hub.key_manager import ApiKeyManager, KeyHealthSnapshot
@@ -153,12 +154,12 @@ _AFFIRMATIVE_CONFIRM_RE = re.compile(
 )
 _HINGLISH_AFFIRMATIVE_CONFIRM_RE = re.compile(
     rf"(?i){_BOUNDARY_PREFIX}(?:haan(?:\s+(?:ji|bhej|kar|daba)\s*(?:do|de)?)?|haanji|"
-    rf"ha+\s*ji|ha|han|kar\s+do|kar\s+de|bhej\s+do|bhej\s+de|daba\s+do|"
+    rf"ha+\s*ji|ha|han|kar\s+do|kar\s+de|bhej\s+do|bhej\s+de|bhejo|daba\s+do|"
     rf"enter\s+kar(?:\s*(?:do|de))?|send\s+kar(?:\s*(?:do|de))?|confirm\s+karo|"
     rf"confirm\s+kar\s+do|theek\s+hai|thik\s+hai|bilkul|"
     rf"हाँ(?:\s+(?:जी|भेज\s+दो|कर\s+दो|दबा\s+दो))?|"
     rf"हां(?:\s+(?:जी|भेज\s+दो|कर\s+दो|दबा\s+दो))?|"
-    rf"कर\s+दो|भेज\s+दो|दबा\s+दो|ठीक\s+है|बिल्कुल){_BOUNDARY_SUFFIX}"
+    rf"कर\s+दो|भेज\s+दो|भेजो|दबा\s+दो|ठीक\s+है|बिल्कुल){_BOUNDARY_SUFFIX}"
 )
 _NEGATIVE_CANCEL_RE = re.compile(
     rf"(?i){_BOUNDARY_PREFIX}(?:no|nope|cancel|abort|stop|deny|never\s+mind|"
@@ -587,6 +588,7 @@ class OmniOrchestrator:
         self._handoff_runtime_state = HandoffRuntimeState()
         self._android_telemetry: dict[str, Any] | None = None
         self._last_android_telemetry_mono: float = -1e9
+        self._android_reply_targets: list[dict[str, Any]] = []
         self._screen_frame_provider: ScreenFrameProvider = (
             screen_frame_provider or DesktopScreenGrabber()
         )
@@ -847,8 +849,45 @@ class OmniOrchestrator:
         had_data = self._android_telemetry is not None
         self._android_telemetry = None
         self._last_android_telemetry_mono = -1e9
+        self._android_reply_targets = []
         if had_data:
             self.emit_state_snapshot()
+
+    def android_reply_targets(self) -> list[dict[str, Any]]:
+        """Return currently synced non-sensitive Android reply target metadata."""
+        return [dict(item) for item in self._android_reply_targets]
+
+    def update_android_reply_targets(self, targets: Sequence[Mapping[str, Any]]) -> int:
+        """Replace synced replyable Android target summaries (zero raw sbn.key values)."""
+        from security_policy import redact_secrets, sanitize_plain_text
+
+        cleaned: list[dict[str, Any]] = []
+        for item in list(targets)[:50]:
+            app_name = sanitize_plain_text(
+                redact_secrets(str(item.get("appName") or "")), max_chars=48
+            )
+            sender = sanitize_plain_text(
+                redact_secrets(str(item.get("sender") or "")), max_chars=64
+            )
+            conv_title = sanitize_plain_text(
+                redact_secrets(str(item.get("conversationTitle") or sender)), max_chars=64
+            )
+            preview = sanitize_plain_text(
+                redact_secrets(str(item.get("preview") or "")), max_chars=120
+            )
+            cleaned.append(
+                {
+                    "refId": sanitize_plain_text(str(item.get("refId") or ""), max_chars=32),
+                    "appName": app_name,
+                    "sender": sender,
+                    "conversationTitle": conv_title,
+                    "isGroupChat": bool(item.get("isGroupChat", False)),
+                    "preview": preview,
+                    "updatedMs": int(item.get("updatedMs") or 0),
+                }
+            )
+        self._android_reply_targets = cleaned
+        return len(cleaned)
 
     def register_android_control_sender(
         self,
@@ -4247,6 +4286,7 @@ class OmniOrchestrator:
             clock_fn=self._now_monotonic,
             foreground_process=foreground_process,
             foreground_window_title=foreground_window_title,
+            reply_targets_provider=self.android_reply_targets,
         )
         if hub_env.ok and tool_name == "memory.remember":
             self._emit_ui_event({"type": "memories_updated"})
@@ -4366,6 +4406,28 @@ class OmniOrchestrator:
         )
 
         register_hub_policies(self._policy_engine)
+
+        if tool_name == "notifications.reply" and self._android_reply_targets:
+            enriched_reply_args, ambig_msg = resolve_reply_target_metadata(
+                clean_args, self._android_reply_targets
+            )
+            if ambig_msg is not None and confirmation_nonce is None:
+                return ToolResultEnvelope(
+                    ok=False,
+                    tool_name=tool_name,
+                    platform=target_platform,
+                    security_tier=SecurityTier.TIER_2,
+                    scheduling=SchedulingPolicy.INTERRUPT,
+                    latency_ms=0.0,
+                    quarantined=False,
+                    data=None,
+                    error=ToolError(
+                        code=ToolErrorCode.VALIDATION_ERROR,
+                        message=ambig_msg,
+                        retryable=False,
+                    ),
+                )
+            clean_args = enriched_reply_args
 
         raw_arg_nonce = clean_args.get("confirmationNonce") or clean_args.get(
             "confirmation_nonce"
@@ -5103,6 +5165,8 @@ class OmniOrchestrator:
                 off_kwargs["handoff_state"] = self._handoff_runtime_state
             if "clock_fn" in cb_sig.parameters or cb_var_kw:
                 off_kwargs["clock_fn"] = self._now_monotonic
+            if "reply_targets_provider" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["reply_targets_provider"] = self.android_reply_targets
             result = await self._circuit_breaker.execute_offline_turn(**off_kwargs)
         except (ValueError, TypeError):
             result = await self._circuit_breaker.execute_offline_turn(

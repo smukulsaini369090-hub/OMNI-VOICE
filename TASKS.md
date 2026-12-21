@@ -69,7 +69,7 @@
   - **Targets:** `core-hub/core_hub/{app,orchestrator,hub_tools,mcp_router,offline_fallback,console,hud}.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{VoiceForegroundService,HubAudioWebSocketClient,ToolRegistry,MainActivity}.kt`, `tests/unit/test_v212_continuity_and_reply.py`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/`
   - **Gate:** Python D3 TDD + Android `testDebugUnitTest`
 
-- [ ] **Task 16 (D4): Tier-2 Direct Android Notification Reply (`notifications.reply`) & Hinglish Confirmation**
+- [x] **Task 16 (D4): Tier-2 Direct Android Notification Reply (`notifications.reply`) & Hinglish Confirmation**
   - **Targets:** `core-hub/core_hub/{hub_tools,mcp_router,orchestrator,offline_fallback,console,hud}.py`, `scripts/floating_hud.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{OmniNotificationListener,VoiceForegroundService,MainActivity}.kt`, `tests/unit/test_v212_continuity_and_reply.py`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/`
   - **Gate:** Python D4 TDD + Red-Team Tier-2 regression + Android `testDebugUnitTest`
 

@@ -23,7 +23,7 @@ import structlog
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
-from security_policy.sanitizer import quarantine_untrusted_text
+from security_policy.sanitizer import quarantine_untrusted_text, redact_secrets
 from shared_contracts import (
     MCP_PROTOCOL_VERSION,
     TOOL_REGISTRY,
@@ -124,9 +124,12 @@ def _quarantine_remote_node(
         return node
     if isinstance(node, str):
         if key_name in _QUARANTINED_TEXT_FIELDS and node.strip():
-            if node.startswith("<untrusted_os_data ") and node.endswith("</untrusted_os_data>"):
-                return node
-            return quarantine_untrusted_text(source, node)
+            redacted = redact_secrets(node)
+            if redacted.startswith("<untrusted_os_data ") and redacted.endswith(
+                "</untrusted_os_data>"
+            ):
+                return redacted
+            return quarantine_untrusted_text(source, redacted)
         return node
     if isinstance(node, Mapping):
         return {

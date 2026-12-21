@@ -65,6 +65,63 @@ _TONE_ACCENTS: dict[HudTone, tuple[int, int, int]] = {
 }
 
 _BAR_WEIGHTS: tuple[float, ...] = (0.42, 0.72, 1.0, 0.85, 0.96, 0.65, 0.38)
+_FRIENDLY_TIER2_TITLES: dict[str, str] = {
+    "notifications.reply": "Send Reply",
+    "device.handoff": "Phone Handoff",
+    "system.power": "Power Action",
+    "clipboard.manage": "Clipboard Action",
+    "input.dictate": "Send Dictation",
+    "input.shortcut": "Keyboard Action",
+    "ui.click": "Approve Click",
+    "screen.find_text": "Approve Click",
+    "system.control_center": "Quick Setting",
+    "app.launch": "Open App",
+    "app.focus": "Close App",
+}
+
+
+def _friendly_tier2_title(tool_name: str) -> str:
+    label = _FRIENDLY_TIER2_TITLES.get(tool_name)
+    if label:
+        return f"Approval Required: {label}"
+    return "Approval Required"
+
+
+def _layout_approval_summary_lines(
+    text: str,
+    *,
+    max_width_px: float,
+    font: Any | None = None,
+    max_lines: int = 2,
+) -> list[str]:
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return []
+    if font is None:
+        chars_per_line = max(24, int(max_width_px // 6.6))
+        words = clean.split(" ")
+        lines: list[str] = []
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip() if current else word
+            if len(candidate) <= chars_per_line:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current)
+                    current = word
+                else:
+                    lines.append(word[: chars_per_line - 1] + "…")
+                    current = ""
+            if len(lines) >= max_lines:
+                return lines[:max_lines]
+        if current and len(lines) < max_lines:
+            lines.append(current)
+        return lines[:max_lines]
+    from PIL import Image, ImageDraw
+
+    dummy_draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    return _wrap_caption_lines(dummy_draw, clean, font, int(max_width_px), max_lines=max_lines)
 _SUBTITLE_TTL_S = 7.5
 _COMPACT_W = 368
 _COMPACT_H = 58
@@ -343,13 +400,13 @@ def reduce_hud_event(
     if ev_type == "tier2_challenge":
         ttl = max(1.0, float(payload.get("ttlSeconds") or 15.0))
         tool = str(payload.get("toolName") or "action")
-        summary = str(payload.get("summary") or f"Approve {tool}?")
+        summary = str(payload.get("summary") or "Confirm this action?")
         return replace(
             state,
             connected=True,
             approval=HudApprovalPrompt(
                 kind="tier2",
-                title=f"Approval Required: {tool}",
+                title=_friendly_tier2_title(tool),
                 summary=summary,
                 request_id=None,
                 expires_at_mono=now + ttl,
@@ -460,8 +517,8 @@ def reduce_hud_event(
                 next_state,
                 approval=HudApprovalPrompt(
                     kind="tier2",
-                    title=f"Approval Required: {tool}",
-                    summary=str(t2.get("summary") or f"Approve {tool}?"),
+                    title=_friendly_tier2_title(tool),
+                    summary=str(t2.get("summary") or "Confirm action?"),
                     request_id=None,
                     expires_at_mono=now + ttl,
                     ttl_seconds=ttl,
@@ -1310,7 +1367,7 @@ def render_hud_surface(
         is_rem = ap.kind == "reminder"
         ap_accent = (251, 191, 36) if (is_t2 or is_rem) else (56, 189, 248)
         ap_bg = (34, 25, 12, 232) if (is_t2 or is_rem) else (13, 25, 43, 232)
-        cx0, cy0, cx1, cy1 = 12 * s, 58 * s, w_px - 12 * s, h_px - 8 * s
+        cx0, cy0, cx1, cy1 = 12 * s, 56 * s, w_px - 12 * s, h_px - 8 * s
         overlay_draw.rounded_rectangle(
             [cx0, cy0, cx1, cy1],
             radius=16 * s,
@@ -1321,24 +1378,24 @@ def render_hud_surface(
         rem = max(0.0, ap.expires_at_mono - now)
         timer_txt = "Ringing" if is_rem else f"{rem:.1f}s left"
         ap_title_font = _load_ui_font(
-            round(13.5 * s),
+            round(13.0 * s),
             bold=True,
             indic=_contains_indic_script(ap.title),
         )
         ap_sum_font = _load_ui_font(
-            round(12 * s),
+            round(10.8 * s),
             bold=False,
             indic=_contains_indic_script(ap.summary),
         )
         draw.text(
-            (cx0 + 10 * s, cy0 + 8 * s),
+            (cx0 + 10 * s, cy0 + 6 * s),
             ap.title[:34],
             font=ap_title_font,
             fill=(*ap_accent, 255),
         )
         t_w = draw.textlength(timer_txt, font=f_badge)
         draw.text(
-            (cx1 - t_w - 12 * s, cy0 + 9 * s),
+            (cx1 - t_w - 12 * s, cy0 + 7 * s),
             timer_txt,
             font=f_badge,
             fill=(*ap_accent, 255),
@@ -1348,12 +1405,12 @@ def render_hud_surface(
             ap.summary,
             ap_sum_font,
             cx1 - cx0 - 22 * s,
-            max_lines=1,
+            max_lines=2,
         )
-        if sum_lines:
+        for line_idx, sum_line in enumerate(sum_lines):
             draw.text(
-                (cx0 + 10 * s, cy0 + 27 * s),
-                sum_lines[0],
+                (cx0 + 10 * s, cy0 + (22 + line_idx * 13) * s),
+                sum_line,
                 font=ap_sum_font,
                 fill=text_primary,
             )

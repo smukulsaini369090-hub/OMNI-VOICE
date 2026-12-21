@@ -836,6 +836,7 @@ RoutineRunnerFn = Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]]
 SpokesProviderFn = Callable[[], Sequence[Mapping[str, Any]]]
 AndroidControlSenderFn = Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]]
 HostClipboardReaderFn = Callable[[], Awaitable[ToolResultEnvelope]]
+ReplyTargetsProviderFn = Callable[[], Sequence[Mapping[str, Any]]]
 
 _HANDOFF_RING_COOLDOWN_S = 15.0
 _PUBLIC_HTTPS_INLINE_RE = re.compile(r"https://[^\s<>\"'\]\)]+")
@@ -890,6 +891,64 @@ async def _validate_handoff_https_url_with_dns(raw_url: str) -> str:
         if is_forbidden_ip(ip_obj):
             raise ValueError(f"Blocked private or non-public destination IP for {host!r}")
     return cleaned
+
+
+def resolve_reply_target_metadata(
+    arguments: Mapping[str, Any],
+    targets: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], str | None]:
+    """Match optional appName/sender against safe synced Android reply targets.
+
+    Returns (enriched_args, disambiguation_error_message). Never includes raw notification keys.
+    """
+    enriched = dict(arguments)
+    if not targets:
+        return enriched, None
+    app_q = str(enriched.get("appName") or enriched.get("app_name") or "").strip().lower()
+    sender_q = str(enriched.get("sender") or "").strip().lower()
+    matched: list[Mapping[str, Any]] = []
+    for item in targets:
+        app_val = sanitize_plain_text(str(item.get("appName") or ""), max_chars=48)
+        sender_val = sanitize_plain_text(str(item.get("sender") or ""), max_chars=64)
+        conv_val = sanitize_plain_text(
+            str(item.get("conversationTitle") or sender_val), max_chars=64
+        )
+        if app_q and app_q not in app_val.lower():
+            continue
+        if sender_q and sender_q not in sender_val.lower() and sender_q not in conv_val.lower():
+            continue
+        matched.append(item)
+
+    if len(matched) == 1:
+        only = matched[0]
+        app_clean = sanitize_plain_text(str(only.get("appName") or ""), max_chars=48)
+        sender_clean = sanitize_plain_text(
+            str(only.get("sender") or only.get("conversationTitle") or ""), max_chars=64
+        )
+        if app_clean and not enriched.get("appName") and not enriched.get("app_name"):
+            enriched["appName"] = app_clean
+        if sender_clean and not enriched.get("sender"):
+            enriched["sender"] = sender_clean
+        return enriched, None
+
+    if len(matched) > 1:
+        labels: list[str] = []
+        for item in matched[:4]:
+            s_lbl = sanitize_plain_text(str(item.get("sender") or "Unknown"), max_chars=40)
+            a_lbl = sanitize_plain_text(str(item.get("appName") or "App"), max_chars=32)
+            conv_lbl = sanitize_plain_text(
+                str(item.get("conversationTitle") or ""), max_chars=40
+            )
+            if bool(item.get("isGroupChat")) and conv_lbl and conv_lbl.lower() != s_lbl.lower():
+                labels.append(f"{s_lbl} in {conv_lbl} on {a_lbl}")
+            else:
+                labels.append(f"{s_lbl} on {a_lbl}")
+        choices = ", ".join(labels)
+        return enriched, (
+            f"I found {len(matched)} matching conversations ({choices}). "
+            "Which one would you like to reply to?"
+        )
+    return enriched, None
 
 
 def _extract_clipboard_text(env: ToolResultEnvelope) -> str:
@@ -956,6 +1015,7 @@ async def execute_hub_tool(
     clock_fn: Callable[[], float] | None = None,
     foreground_process: str | None = None,
     foreground_window_title: str | None = None,
+    reply_targets_provider: ReplyTargetsProviderFn | None = None,
 ) -> ToolResultEnvelope:
     """Validate, audit, and execute a Hub-built-in tool cleanly."""
     t0 = time.perf_counter()
@@ -1320,8 +1380,112 @@ async def execute_hub_tool(
         )
 
     if isinstance(validated, NotificationsReplyInput):
+        if android_control_sender is None:
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            msg = (
+                "Android phone is not connected right now. "
+                "Pair or reconnect Android before replying to notifications."
+            )
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="EXECUTED_WITH_ERRORS",
+                decision_kind=effective_decision_kind,
+                latency_ms=lat,
+                security_tier=effective_tier,
+                nonce_id=effective_nonce_id,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=ToolErrorCode.TARGET_NOT_FOUND,
+                message=msg,
+                latency_ms=lat,
+                security_tier=effective_tier,
+            )
+
+        sync_targets = list(reply_targets_provider()) if reply_targets_provider else []
+        enriched_args, ambig_msg = resolve_reply_target_metadata(
+            {
+                "appName": validated.app_name,
+                "sender": validated.sender,
+            },
+            sync_targets,
+        )
+        if ambig_msg is not None:
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="VALIDATION_ERROR",
+                decision_kind="DENY_VALIDATION",
+                latency_ms=lat,
+                security_tier=effective_tier,
+                nonce_id=effective_nonce_id,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=ToolErrorCode.VALIDATION_ERROR,
+                message=ambig_msg,
+                latency_ms=lat,
+                security_tier=effective_tier,
+            )
+
+        reply_payload: dict[str, Any] = {
+            "replyText": sanitize_plain_text(validated.reply_text, max_chars=320),
+        }
+        resolved_app = sanitize_plain_text(str(enriched_args.get("appName") or ""), max_chars=48)
+        resolved_sender = sanitize_plain_text(str(enriched_args.get("sender") or ""), max_chars=64)
+        if resolved_app:
+            reply_payload["appName"] = resolved_app
+        if resolved_sender:
+            reply_payload["sender"] = resolved_sender
+
+        ack = await android_control_sender("notifications_reply", reply_payload, 3.0)
         lat = round((time.perf_counter() - t0) * 1000.0, 2)
-        msg = "No active replyable Android notification is cached right now."
+        if not bool(ack.get("ok", False)):
+            err_code = _map_android_control_error(ack.get("errorCode"))
+            err_msg = sanitize_plain_text(
+                str(ack.get("message") or "Could not send notification reply."),
+                max_chars=240,
+            )
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="EXECUTED_WITH_ERRORS",
+                decision_kind=effective_decision_kind,
+                latency_ms=lat,
+                security_tier=effective_tier,
+                nonce_id=effective_nonce_id,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=err_code,
+                message=err_msg,
+                latency_ms=lat,
+                security_tier=effective_tier,
+            )
+        ack_data = ack.get("data")
+        out_data = dict(ack_data) if isinstance(ack_data, dict) else {}
+        out_data.setdefault("action", "notifications_reply")
+        if resolved_app:
+            out_data.setdefault("appName", resolved_app)
+        if resolved_sender:
+            out_data.setdefault("sender", resolved_sender)
         _append_audit(
             audit_logger,
             tool_name=tool_name,
@@ -1329,19 +1493,22 @@ async def execute_hub_tool(
             platform=platform,
             actor=actor,
             session_id=session_id,
-            outcome="EXECUTED_WITH_ERRORS",
+            outcome="EXECUTED_ALLOWED",
             decision_kind=effective_decision_kind,
             latency_ms=lat,
             security_tier=effective_tier,
             nonce_id=effective_nonce_id,
         )
-        return _hub_error_envelope(
-            tool_name,
+        return ToolResultEnvelope(
+            ok=True,
+            tool_name=tool_name,
             platform=platform,
-            code=ToolErrorCode.TARGET_NOT_FOUND,
-            message=msg,
-            latency_ms=lat,
             security_tier=effective_tier,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latency_ms=lat,
+            quarantined=True,
+            data=out_data,
+            error=None,
         )
 
     if isinstance(validated, ListSpokesInput):

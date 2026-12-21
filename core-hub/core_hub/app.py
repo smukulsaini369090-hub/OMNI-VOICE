@@ -113,6 +113,27 @@ class _MemoryUpsertRequest(BaseModel):
     category: str = Field(default="preference", min_length=1, max_length=40)
 
 
+class _NotificationReplyTargetItem(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    ref_id: str = Field(alias="refId", min_length=1, max_length=32)
+    app_name: str = Field(alias="appName", min_length=1, max_length=48)
+    sender: str = Field(min_length=1, max_length=64)
+    conversation_title: str = Field(
+        default="", alias="conversationTitle", max_length=64
+    )
+    is_group_chat: bool = Field(default=False, alias="isGroupChat")
+    preview: str = Field(default="", max_length=160)
+    updated_ms: int = Field(default=0, alias="updatedMs", ge=0)
+
+
+class _NotificationTargetsSyncPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    type: Literal["notification_targets_sync"] = "notification_targets_sync"
+    targets: list[_NotificationReplyTargetItem] = Field(max_length=50)
+
+
 class _DeviceTelemetryPayload(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
 
@@ -4215,6 +4236,46 @@ def create_app(
                                                 "errorCode": event.get("errorCode"),
                                                 "message": str(event.get("message") or ""),
                                             }
+                                        )
+                                elif ev_type == "notification_targets_sync":
+                                    try:
+                                        sync_msg = _NotificationTargetsSyncPayload.model_validate(
+                                            event
+                                        )
+                                    except ValidationError:
+                                        await websocket.send_text(
+                                            json.dumps(
+                                                {
+                                                    "type": "notification_targets_sync_ack",
+                                                    "ok": False,
+                                                    "error": "Invalid notification targets payload",
+                                                }
+                                            )
+                                        )
+                                    else:
+                                        updater = getattr(
+                                            active_orchestrator,
+                                            "update_android_reply_targets",
+                                            None,
+                                        )
+                                        cnt = (
+                                            updater(
+                                                [
+                                                    item.model_dump(by_alias=True)
+                                                    for item in sync_msg.targets
+                                                ]
+                                            )
+                                            if callable(updater)
+                                            else 0
+                                        )
+                                        await websocket.send_text(
+                                            json.dumps(
+                                                {
+                                                    "type": "notification_targets_sync_ack",
+                                                    "ok": True,
+                                                    "count": cnt,
+                                                }
+                                            )
                                         )
                                 elif ev_type == "vision_control":
                                     req_mode = str(event.get("mode") or "off").strip().lower()

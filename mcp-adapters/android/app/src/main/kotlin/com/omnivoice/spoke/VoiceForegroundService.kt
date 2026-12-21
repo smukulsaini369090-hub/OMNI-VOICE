@@ -44,6 +44,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -81,6 +83,7 @@ internal interface ManagedAudioWsClient {
     fun sendVisionFrame(jpegBytes: ByteArray, facing: String): Boolean
     fun sendTelemetry(payloadJson: String): Boolean = false
     fun sendControlAck(payloadJson: String): Boolean = false
+    fun sendNotificationTargetsSync(payloadJson: String): Boolean = false
 }
 
 internal class HubConnectionCoordinator(
@@ -307,6 +310,7 @@ class VoiceForegroundService : Service() {
                         wsStatusState.value = state
                         if (state == WsConnectionState.CONNECTED) {
                             emitDeviceTelemetryNow()
+                            emitNotificationTargetsSyncNow()
                         } else if (state == WsConnectionState.DISCONNECTED || state == WsConnectionState.ERROR) {
                             telemetryTracker.reset()
                         }
@@ -341,6 +345,8 @@ class VoiceForegroundService : Service() {
                         realWs.sendTelemetry(payloadJson)
                     override fun sendControlAck(payloadJson: String) =
                         realWs.sendControlAck(payloadJson)
+                    override fun sendNotificationTargetsSync(payloadJson: String) =
+                        realWs.sendControlAck(payloadJson)
                 }
             },
             onTlsConfigError = {
@@ -367,6 +373,7 @@ class VoiceForegroundService : Service() {
         activeInstance = this
         createNotificationChannel()
         registerNetworkChangeCallback()
+        OmniNotificationListener.onReplyTargetsChanged = { emitNotificationTargetsSyncNow() }
         wakeWordBridge = WakeWordBridge()
         initializeWakeBackendAsync()
         audioStreamEngine = AudioStreamEngine { pcmFrame640 ->
@@ -696,6 +703,17 @@ class VoiceForegroundService : Service() {
         }
     }
 
+    private fun emitNotificationTargetsSyncNow() {
+        val ws = audioWsClient ?: return
+        if (!ws.isConnected()) return
+        val targets = OmniNotificationListener.sharedReplyRegistry.safeTargetSummaries()
+        val payload = buildJsonObject {
+            put("type", "notification_targets_sync")
+            put("targets", JsonArray(targets))
+        }
+        ws.sendNotificationTargetsSync(payload.toString())
+    }
+
     private fun emitDeviceTelemetryNow() {
         val ws = audioWsClient ?: return
         if (!ws.isConnected()) return
@@ -1004,6 +1022,24 @@ class VoiceForegroundService : Service() {
                     },
                 )
             }
+            "notifications_reply" -> {
+                val replyText = parsed.payload["replyText"]?.jsonPrimitive?.content.orEmpty()
+                val appFilter = parsed.payload["appName"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                val senderFilter = parsed.payload["sender"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                val outcome = OmniNotificationListener.sendReply(
+                    context = applicationContext,
+                    appName = appFilter,
+                    sender = senderFilter,
+                    replyText = replyText,
+                )
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = outcome.ok,
+                    errorCode = outcome.error?.code,
+                    message = outcome.error?.message ?: "Reply sent.",
+                    data = outcome.data,
+                )
+            }
             else -> {
                 sendControlAckFrame(
                     requestId = parsed.requestId,
@@ -1094,6 +1130,7 @@ class VoiceForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        OmniNotificationListener.onReplyTargetsChanged = null
         if (activeInstance === this) {
             activeInstance = null
         }
