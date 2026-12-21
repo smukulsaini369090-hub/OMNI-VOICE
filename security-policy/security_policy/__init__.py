@@ -18,6 +18,7 @@ from security_policy.engine import (
     TIER_2_UI_CLICK_RE,
     TIER_3_UI_CLICK_RE,
     UNSAVED_STATE_PROCESS_STEMS,
+    ExternalToolPolicySpec,
     PolicyEngine,
     check_dictation_target_safety,
     check_scroll_target_safety,
@@ -26,6 +27,7 @@ from security_policy.engine import (
     target_may_have_unsaved_state,
     validate_custom_tier1_app_name,
     validate_launch_arg_safety,
+    validate_public_https_url,
     validate_youtube_url,
 )
 from security_policy.nonce_manager import (
@@ -63,6 +65,7 @@ __all__ = [
     "BLOCKED_LAUNCH_TARGETS",
     "CustomPrivacyRule",
     "DICTATION_BLOCKED_PROCESS_STEMS",
+    "ExternalToolPolicySpec",
     "GENESIS_PREV_HASH",
     "HashChainedAuditLogger",
     "IMMUTABLE_TIER3_BLOCKED_APP_STEMS",
@@ -99,6 +102,7 @@ __all__ = [
     "validate_custom_privacy_rule",
     "validate_custom_tier1_app_name",
     "validate_launch_arg_safety",
+    "validate_public_https_url",
     "validate_youtube_url",
     "verify_chain",
     "verify_hub_paired_grant",

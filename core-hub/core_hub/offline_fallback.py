@@ -50,7 +50,12 @@ from shared_contracts import (
 )
 
 from core_hub.config import HubSettings
-from core_hub.hub_tools import build_hub_ollama_tools, execute_hub_tool, is_hub_tool
+from core_hub.hub_tools import (
+    build_hub_ollama_tools,
+    execute_hub_tool,
+    is_hub_tool,
+    register_hub_policies,
+)
 from core_hub.mcp_router import McpRouter
 from core_hub.routines import (
     PausedRoutineState,
@@ -108,9 +113,22 @@ _OLLAMA_VISION_INPUT_INTENT_RE = re.compile(
     r"(?is)\b(?:screen|dekh|read|click|type|likho|paste|copy|clipboard|scroll|snap|alt|enter|"
     r"window|search|dhundh|inspect|find)\b"
 )
-_OLLAMA_INFO_SPOKE_INTENT_RE = re.compile(
-    r"(?is)\b(?:news|weather|mausam|taaza|khabar|notif|message|whatsapp|phone|android|mobile|"
-    r"device|spoke|battery|power|wifi|bluetooth|airplane|hotspot|dnd|night light|dark)\b"
+_OLLAMA_BRIEFING_INTENT_RE = re.compile(
+    r"(?is)\b(?:news|weather|mausam|taaza|khabar)\b"
+)
+_OLLAMA_NOTIF_INTENT_RE = re.compile(
+    r"(?is)\b(?:notif\w*|messages?|whatsapp|telegram|sms)\b"
+)
+_OLLAMA_DEVICE_CTL_INTENT_RE = re.compile(
+    r"(?is)\b(?:spokes?|connected\s+devices?|battery|power|shutdown|restart|sleep)\b"
+)
+_OLLAMA_HANDOFF_INTENT_RE = re.compile(
+    r"(?is)(?:\b(?:ring|baja|bajao|baja\s*do|handoff)\b"
+    r"|\b(?:find|send|share|open|copy|bhej|khol)\b.{0,32}\b(?:phone|mobile|android)\b"
+    r"|\b(?:phone|mobile|android)\b.{0,24}\b(?:ring|bajao|link|url|clipboard)\b)"
+)
+_OLLAMA_REPLY_INTENT_RE = re.compile(
+    r"(?is)\b(?:reply|respond|jawab|message back|reply back|text back)\b"
 )
 
 
@@ -1403,16 +1421,16 @@ class OllamaLlmBackend:
                     "clipboard.manage",
                 }
             )
-        if _OLLAMA_INFO_SPOKE_INTENT_RE.search(cleaned):
-            selected_names.update(
-                {
-                    "news.briefing",
-                    "notifications.triage",
-                    "system.power",
-                    "system.control_center",
-                    "device.list_spokes",
-                }
-            )
+        if _OLLAMA_BRIEFING_INTENT_RE.search(cleaned):
+            selected_names.add("news.briefing")
+        if _OLLAMA_NOTIF_INTENT_RE.search(cleaned):
+            selected_names.add("notifications.triage")
+        if _OLLAMA_DEVICE_CTL_INTENT_RE.search(cleaned):
+            selected_names.update({"system.power", "device.list_spokes"})
+        if _OLLAMA_HANDOFF_INTENT_RE.search(cleaned):
+            selected_names.update({"device.handoff", "device.list_spokes"})
+        if _OLLAMA_REPLY_INTENT_RE.search(cleaned):
+            selected_names.update({"notifications.reply", "notifications.triage"})
 
         all_tools = cls._build_ollama_tools(include_target_platform=include_target_platform)
         compacted: list[dict[str, Any]] = []
@@ -2508,7 +2526,51 @@ class OfflineCircuitBreaker:
                     spoken_reply=decision.spoken_reply,
                     raw_response=decision.raw_response,
                 )
-                if is_hub_tool(active_tool):
+                register_hub_policies(policy_engine)
+                policy_req = PolicyEvaluationRequest(
+                    tool_name=active_tool,
+                    args=clean_args,
+                    platform=target_platform,
+                    session_id=session_id,
+                    actor=f"ollama:{model_actor}",
+                    confirmation_nonce=confirmation_nonce,
+                    confirmation_origin=confirmation_origin,
+                    foreground_process=foreground_process,
+                    foreground_window_title=foreground_window_title,
+                )
+                policy_decision = policy_engine.evaluate(policy_req)
+                if not policy_decision.allowed:
+                    err_code = ToolErrorCode(
+                        policy_decision.error_code
+                        or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
+                    )
+                    tool_result = ToolResultEnvelope(
+                        ok=False,
+                        tool_name=active_tool,
+                        platform=target_platform,
+                        security_tier=policy_decision.tier,
+                        scheduling=SchedulingPolicy.INTERRUPT,
+                        latency_ms=0.0,
+                        quarantined=False,
+                        data=None,
+                        error=ToolError(
+                            code=err_code,
+                            message=policy_decision.reason,
+                            retryable=policy_decision.challenge is not None,
+                        ),
+                        confirmation_challenge=policy_decision.challenge,
+                    )
+                    if policy_decision.challenge is not None:
+                        reply_text = reply_text or sanitize_speech_first_reply(
+                            policy_decision.reason
+                        )
+                    else:
+                        reply_text = reply_text or format_tool_error_for_speech(
+                            active_tool,
+                            policy_decision.reason,
+                            err_code,
+                        )
+                elif is_hub_tool(active_tool):
                     effective_routine_runner = routine_runner
                     if effective_routine_runner is None and memory_store is not None:
                         standalone_executor = RoutineExecutor(memory_store)
@@ -2524,6 +2586,7 @@ class OfflineCircuitBreaker:
                                     s_args,
                                     default_platform=platform,
                                 )
+                                register_hub_policies(policy_engine)
                                 p_req = PolicyEvaluationRequest(
                                     tool_name=s_tool,
                                     args=clean_step_args,
@@ -2556,6 +2619,22 @@ class OfflineCircuitBreaker:
                                             retryable=p_dec.challenge is not None,
                                         ),
                                         confirmation_challenge=p_dec.challenge,
+                                    )
+                                if is_hub_tool(s_tool):
+                                    return await execute_hub_tool(
+                                        s_tool,
+                                        clean_step_args,
+                                        platform=step_plat,
+                                        memory_store=memory_store,
+                                        audit_logger=policy_engine.audit_logger,
+                                        actor=f"ollama:{model_actor}",
+                                        session_id=session_id,
+                                        policy_engine=policy_engine,
+                                        spokes_provider=spokes_provider,
+                                        knowledge_store=knowledge_store,
+                                        reminder_scheduler=reminder_scheduler,
+                                        security_tier=p_dec.tier,
+                                        nonce_id=confirmation_nonce,
                                     )
                                 spec = TOOL_REGISTRY.get(s_tool)
                                 return await mcp_router.dispatch(
@@ -2617,74 +2696,32 @@ class OfflineCircuitBreaker:
                         spokes_provider=spokes_provider,
                         knowledge_store=knowledge_store,
                         reminder_scheduler=reminder_scheduler,
+                        security_tier=policy_decision.tier,
+                        nonce_id=confirmation_nonce,
                     )
                 else:
-                    policy_req = PolicyEvaluationRequest(
-                        tool_name=active_tool,
-                        args=clean_args,
+                    spec = TOOL_REGISTRY.get(active_tool)
+                    call_id = f"offline_{int(time.time() * 1000)}"
+                    dispatch_args = dict(clean_args)
+                    if (
+                        target_platform == OsPlatform.ANDROID
+                        and confirmation_nonce
+                        and self._settings.streamable_http_bearer_token
+                    ):
+                        dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
+                            active_tool,
+                            dispatch_args,
+                            shared_secret=self._settings.streamable_http_bearer_token,
+                        )
+                    tool_result = await mcp_router.dispatch(
+                        call_id=call_id,
                         platform=target_platform,
-                        session_id=session_id,
-                        actor=f"ollama:{model_actor}",
-                        confirmation_nonce=confirmation_nonce,
-                        confirmation_origin=confirmation_origin,
-                        foreground_process=foreground_process,
-                        foreground_window_title=foreground_window_title,
+                        tool_name=active_tool,
+                        arguments=dispatch_args,
+                        scheduling=(
+                            spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
+                        ),
                     )
-                    policy_decision = policy_engine.evaluate(policy_req)
-                    if not policy_decision.allowed:
-                        err_code = ToolErrorCode(
-                            policy_decision.error_code
-                            or ToolErrorCode.POLICY_TIER_3_BLOCKED.value
-                        )
-                        tool_result = ToolResultEnvelope(
-                            ok=False,
-                            tool_name=active_tool,
-                            platform=target_platform,
-                            security_tier=policy_decision.tier,
-                            scheduling=SchedulingPolicy.INTERRUPT,
-                            latency_ms=0.0,
-                            quarantined=False,
-                            data=None,
-                            error=ToolError(
-                                code=err_code,
-                                message=policy_decision.reason,
-                                retryable=policy_decision.challenge is not None,
-                            ),
-                            confirmation_challenge=policy_decision.challenge,
-                        )
-                        if policy_decision.challenge is not None:
-                            reply_text = reply_text or sanitize_speech_first_reply(
-                                policy_decision.reason
-                            )
-                        else:
-                            reply_text = reply_text or format_tool_error_for_speech(
-                                active_tool,
-                                policy_decision.reason,
-                                err_code,
-                            )
-                    else:
-                        spec = TOOL_REGISTRY.get(active_tool)
-                        call_id = f"offline_{int(time.time() * 1000)}"
-                        dispatch_args = dict(clean_args)
-                        if (
-                            target_platform == OsPlatform.ANDROID
-                            and confirmation_nonce
-                            and self._settings.streamable_http_bearer_token
-                        ):
-                            dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
-                                active_tool,
-                                dispatch_args,
-                                shared_secret=self._settings.streamable_http_bearer_token,
-                            )
-                        tool_result = await mcp_router.dispatch(
-                            call_id=call_id,
-                            platform=target_platform,
-                            tool_name=active_tool,
-                            arguments=dispatch_args,
-                            scheduling=(
-                                spec.default_scheduling if spec else SchedulingPolicy.WHEN_IDLE
-                            ),
-                        )
                 if tool_result is not None:
                     if (
                         tool_result.confirmation_challenge is not None

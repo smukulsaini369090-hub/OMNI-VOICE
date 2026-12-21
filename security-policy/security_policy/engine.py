@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
 import structlog
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from shared_contracts.mcp_types import ToolErrorCode
 from shared_contracts.security_types import (
     AuditRecordInput,
@@ -19,6 +21,7 @@ from shared_contracts.security_types import (
     PolicyDecision,
     PolicyDecisionKind,
     PolicyEvaluationRequest,
+    SchedulingPolicy,
     SecurityTier,
 )
 from shared_contracts.tool_schemas import (
@@ -39,6 +42,7 @@ from shared_contracts.tool_schemas import (
     ShortcutAction,
     SystemControlCenterInput,
     SystemPowerInput,
+    ToolSpec,
     UiClickInput,
     canonicalize_app_alias,
 )
@@ -620,6 +624,114 @@ def validate_youtube_url(raw_url: str) -> str:
     return cleaned
 
 
+_PUBLIC_HTTPS_BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+    }
+)
+_PUBLIC_HTTPS_BLOCKED_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".arpa",
+)
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_forbidden_ip(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None and _is_forbidden_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None and any(_is_forbidden_ip(ep) for ep in ip_obj.teredo):
+            return True
+        if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
+            embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            return _is_forbidden_ip(embedded)
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return True
+    return (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _try_parse_nonstandard_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host)
+        return ipaddress.IPv4Address(packed)
+    except OSError:
+        pass
+    if host.isdigit():
+        val = int(host)
+        if 0 <= val <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(val)
+    return None
+
+
+def validate_public_https_url(raw_url: str, *, max_length: int = 1024) -> str:
+    """Strictly validate a public HTTPS URL against HTTP, credentials, custom ports, and SSRF."""
+    if not isinstance(raw_url, str):
+        raise ValueError("Handoff URL must be a string")
+    cleaned = raw_url.strip()
+    if (
+        not cleaned
+        or len(cleaned) > max_length
+        or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError("Handoff URL contains invalid whitespace or control characters")
+    if _UNSAFE_LAUNCH_SCHEME_RE.search(cleaned) or _BROWSER_DANGEROUS_INTERNAL_RE.search(cleaned):
+        raise ValueError("Unsafe URL scheme or internal browser URI rejected")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        raise ValueError("Only public HTTPS URLs without embedded credentials are allowed")
+
+    netloc = parsed.netloc
+    if "%" in netloc:
+        raise ValueError("IPv6 zone identifiers are forbidden in handoff URLs")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Handoff URL is missing a valid hostname")
+    if "%" in host:
+        raise ValueError("IPv6 zone identifiers are forbidden in handoff URLs")
+    if host in _PUBLIC_HTTPS_BLOCKED_HOSTNAMES or any(
+        host.endswith(suffix) for suffix in _PUBLIC_HTTPS_BLOCKED_SUFFIXES
+    ):
+        raise ValueError(f"Blocked internal or local hostname: {host!r}")
+
+    ip_obj = _try_parse_nonstandard_ip(host)
+    if ip_obj is not None and _is_forbidden_ip(ip_obj):
+        raise ValueError(f"Blocked private, loopback, or reserved IP literal: {host!r}")
+
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid handoff URL port: {exc}") from exc
+    if parsed_port not in (None, 443):
+        raise ValueError("Non-standard ports are forbidden for public HTTPS handoff URLs")
+    if _SSRF_HOST_RE.search(cleaned):
+        raise ValueError("SSRF loopback/private host reference forbidden")
+    return cleaned
+
+
 SHORTCUT_EDIT_ACTIONS: frozenset[ShortcutAction] = frozenset(
     {
         ShortcutAction.COPY,
@@ -873,6 +985,24 @@ def target_may_have_unsaved_state(target_query: str) -> bool:
     return any(stem in lowered for stem in UNSAVED_STATE_PROCESS_STEMS if len(stem) >= 4)
 
 
+ExternalTier3Hook = Callable[[PolicyEvaluationRequest], str | None]
+ExternalTier2Hook = Callable[[PolicyEvaluationRequest, Any], tuple[bool, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalToolPolicySpec:
+    """Policy registration descriptor for Core Hub built-in tools outside TOOL_REGISTRY."""
+
+    name: str
+    input_model: type[BaseModel]
+    security_tier: SecurityTier = SecurityTier.TIER_1
+    default_scheduling: SchedulingPolicy = SchedulingPolicy.WHEN_IDLE
+    timeout_ms: int = 4000
+    idempotent: bool = False
+    tier3_hook: ExternalTier3Hook | None = None
+    tier2_hook: ExternalTier2Hook | None = None
+
+
 class PolicyEngine:
     """Evaluates every proposed MCP tool call against deterministic Tier 1/2/3 rules."""
 
@@ -884,6 +1014,7 @@ class PolicyEngine:
         path_guard: PathGuard | None = None,
         audit_logger: HashChainedAuditLogger | None = None,
         allow_safe_unlisted_app_launch: bool = False,
+        external_tool_specs: Sequence[ExternalToolPolicySpec] = (),
     ) -> None:
         self._nonce_manager = nonce_manager or NonceManager()
         self._privacy_filter = privacy_filter or PrivacyFilter()
@@ -891,6 +1022,25 @@ class PolicyEngine:
         self._audit_logger = audit_logger
         self._allow_safe_unlisted_app_launch = allow_safe_unlisted_app_launch
         self._custom_tier1_apps: frozenset[str] = frozenset()
+        self._external_tools: dict[str, ExternalToolPolicySpec] = {}
+        self.register_external_tool_policies(external_tool_specs)
+
+    def register_tool_spec(self, spec: ExternalToolPolicySpec) -> None:
+        """Register an external Hub tool policy spec without overriding universal OS tools."""
+        if spec.name in TOOL_REGISTRY:
+            raise ValueError(f"Cannot override built-in universal OS tool {spec.name!r}")
+        self._external_tools[spec.name] = spec
+
+    def register_external_tool_policies(
+        self, specs: Sequence[ExternalToolPolicySpec]
+    ) -> None:
+        """Idempotently register multiple external Hub tool policy specs."""
+        for spec in specs:
+            self.register_tool_spec(spec)
+
+    def resolve_tool_spec(self, tool_name: str) -> ToolSpec | ExternalToolPolicySpec | None:
+        """Resolve a tool spec from TOOL_REGISTRY or registered Hub extensions."""
+        return TOOL_REGISTRY.get(tool_name) or self._external_tools.get(tool_name)
 
     @staticmethod
     def get_built_in_tier1_apps() -> tuple[str, ...]:
@@ -1178,7 +1328,17 @@ class PolicyEngine:
                 ):
                     return "Blocked Tier-3 unsafe control_center arg or URI injection"
 
-        if tool_name not in TOOL_REGISTRY and _DANGEROUS_UNKNOWN_TOOL_RE.search(tool_name):
+        ext_spec = self._external_tools.get(tool_name)
+        if ext_spec is not None and ext_spec.tier3_hook is not None:
+            ext_reason = ext_spec.tier3_hook(request)
+            if ext_reason is not None:
+                return ext_reason
+
+        if (
+            tool_name not in TOOL_REGISTRY
+            and tool_name not in self._external_tools
+            and _DANGEROUS_UNKNOWN_TOOL_RE.search(tool_name)
+        ):
             return f"Blocked Tier-3 forbidden execution tool: {tool_name!r}"
 
         return None
@@ -1310,6 +1470,14 @@ class PolicyEngine:
                 return True, f"{verb.capitalize()} {label} (may disrupt connectivity or sensors)?"
             return False, ""
 
+        ext_spec = self._external_tools.get(tool_name)
+        if ext_spec is not None:
+            if ext_spec.tier2_hook is not None:
+                return ext_spec.tier2_hook(request, parsed_input)
+            if ext_spec.security_tier == SecurityTier.TIER_2:
+                return True, f"Confirm action '{tool_name}'?"
+            return False, ""
+
         return False, ""
 
     def _resolve_supplied_nonce(self, request: PolicyEvaluationRequest) -> tuple[str | None, bool]:
@@ -1354,7 +1522,7 @@ class PolicyEngine:
                 request, decision, args_hash, start_perf, outcome="TIER_3_BLOCKED"
             )
 
-        spec = TOOL_REGISTRY.get(request.tool_name)
+        spec = self.resolve_tool_spec(request.tool_name)
         if spec is None:
             decision = PolicyDecision(
                 kind=PolicyDecisionKind.DENY_VALIDATION,

@@ -84,6 +84,7 @@ from core_hub.hub_tools import (
     compile_hub_live_declarations,
     execute_hub_tool,
     is_hub_tool,
+    register_hub_policies,
     serialize_reminder_record,
 )
 from core_hub.key_manager import ApiKeyManager, KeyHealthSnapshot
@@ -447,6 +448,7 @@ class OmniOrchestrator:
             audit_logger=HashChainedAuditLogger(settings.audit_log_path),
             allow_safe_unlisted_app_launch=settings.allow_safe_unlisted_app_launch,
         )
+        register_hub_policies(self._policy_engine)
         self._ring_buffer = ring_buffer or RingBufferPCM(capacity_bytes=24000 * 2 * 30)
         self._fsm = fsm or BargeInFsm(
             followup_window_s=settings.followup_window_s,
@@ -3964,21 +3966,37 @@ class OmniOrchestrator:
                 self.emit_state_snapshot()
                 return False
 
-        dispatch_args = dict(approved_args)
-        if pending.platform == OsPlatform.ANDROID and self._settings.streamable_http_bearer_token:
-            dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
+        if is_hub_tool(pending.tool_name):
+            envelope = await self._dispatch_hub_tool(
                 pending.tool_name,
-                dispatch_args,
-                shared_secret=self._settings.streamable_http_bearer_token,
+                dict(pending.args),
+                platform=pending.platform,
+                actor=pending.actor,
+                session_id=self._session_id,
+                call_id=f"{pending.call_id}_confirmed",
+                source_mode=pending.source_mode,
+                security_tier=SecurityTier.TIER_2,
+                nonce_id=pending.challenge.nonce,
             )
+        else:
+            dispatch_args = dict(approved_args)
+            if (
+                pending.platform == OsPlatform.ANDROID
+                and self._settings.streamable_http_bearer_token
+            ):
+                dispatch_args["confirmationNonce"] = issue_hub_paired_grant(
+                    pending.tool_name,
+                    dispatch_args,
+                    shared_secret=self._settings.streamable_http_bearer_token,
+                )
 
-        envelope = await self._mcp_router.dispatch(
-            call_id=f"{pending.call_id}_confirmed",
-            platform=pending.platform,
-            tool_name=pending.tool_name,
-            arguments=dispatch_args,
-            scheduling=SchedulingPolicy.WHEN_IDLE,
-        )
+            envelope = await self._mcp_router.dispatch(
+                call_id=f"{pending.call_id}_confirmed",
+                platform=pending.platform,
+                tool_name=pending.tool_name,
+                arguments=dispatch_args,
+                scheduling=SchedulingPolicy.WHEN_IDLE,
+            )
         self._emit_ui_event(
             {
                 "type": "tool_event",
@@ -4114,6 +4132,67 @@ class OmniOrchestrator:
             "toolName": offline_res.tool_result.tool_name if offline_res.tool_result else None,
         }
 
+    async def _dispatch_hub_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        platform: OsPlatform,
+        actor: str,
+        session_id: str,
+        call_id: str,
+        source_mode: Literal["live", "offline", "ui"],
+        security_tier: SecurityTier = SecurityTier.TIER_1,
+        nonce_id: str | None = None,
+    ) -> ToolResultEnvelope:
+        hub_env = await execute_hub_tool(
+            tool_name,
+            arguments,
+            platform=platform,
+            memory_store=self._memory_store,
+            audit_logger=self._policy_engine.audit_logger,
+            actor=actor,
+            session_id=session_id,
+            policy_engine=self._policy_engine,
+            routine_runner=lambda rec: self.run_saved_routine(
+                rec,
+                call_id=call_id,
+                source_mode=source_mode,
+            ),
+            spokes_provider=self._mcp_router.spoke_metadata,
+            knowledge_store=self._knowledge_store,
+            reminder_scheduler=self._reminder_scheduler,
+            security_tier=security_tier,
+            nonce_id=nonce_id,
+        )
+        if hub_env.ok and tool_name == "memory.remember":
+            self._emit_ui_event({"type": "memories_updated"})
+            with contextlib.suppress(RuntimeError):
+                self._track_aux_awaitable(self.refresh_system_context())
+        elif (
+            hub_env.ok
+            and tool_name == "routine.manage"
+            and str(arguments.get("action") or "").strip().lower() != "list"
+        ):
+            self._emit_ui_event({"type": "routines_updated"})
+            with contextlib.suppress(RuntimeError):
+                self._track_aux_awaitable(self.refresh_system_context())
+        elif hub_env.ok and tool_name == "reminder.manage":
+            await self.refresh_reminders_cache()
+            self._emit_ui_event({"type": "reminders_updated"})
+            self.emit_state_snapshot()
+            with contextlib.suppress(RuntimeError):
+                self._track_aux_awaitable(self.refresh_system_context())
+        elif (
+            hub_env.ok
+            and tool_name == "knowledge.manage"
+            and str(arguments.get("action") or "").strip().lower() != "status"
+        ):
+            await self.refresh_knowledge_status_cache()
+            self._emit_ui_event({"type": "knowledge_updated"})
+            self.emit_state_snapshot()
+        return hub_env
+
     async def evaluate_and_dispatch(
         self,
         *,
@@ -4203,62 +4282,7 @@ class OmniOrchestrator:
             else self._resolved_target_label
         )
 
-        if is_hub_tool(tool_name):
-            hub_env = await execute_hub_tool(
-                tool_name,
-                clean_args,
-                platform=target_platform,
-                memory_store=self._memory_store,
-                audit_logger=self._policy_engine.audit_logger,
-                actor=effective_actor,
-                session_id=effective_session,
-                policy_engine=self._policy_engine,
-                routine_runner=lambda rec: self.run_saved_routine(
-                    rec,
-                    call_id=effective_call_id,
-                    source_mode=effective_source_mode,
-                ),
-                spokes_provider=self._mcp_router.spoke_metadata,
-                knowledge_store=self._knowledge_store,
-                reminder_scheduler=self._reminder_scheduler,
-            )
-            self._emit_ui_event(
-                {
-                    "type": "tool_event",
-                    "toolName": hub_env.tool_name,
-                    "securityTier": hub_env.security_tier.value,
-                    "latencyMs": round(hub_env.latency_ms, 2),
-                    "ok": hub_env.ok,
-                    "error": hub_env.error.message if hub_env.error else None,
-                }
-            )
-            if hub_env.ok and tool_name == "memory.remember":
-                self._emit_ui_event({"type": "memories_updated"})
-                with contextlib.suppress(RuntimeError):
-                    self._track_aux_awaitable(self.refresh_system_context())
-            elif (
-                hub_env.ok
-                and tool_name == "routine.manage"
-                and str(clean_args.get("action") or "").strip().lower() != "list"
-            ):
-                self._emit_ui_event({"type": "routines_updated"})
-                with contextlib.suppress(RuntimeError):
-                    self._track_aux_awaitable(self.refresh_system_context())
-            elif hub_env.ok and tool_name == "reminder.manage":
-                await self.refresh_reminders_cache()
-                self._emit_ui_event({"type": "reminders_updated"})
-                self.emit_state_snapshot()
-                with contextlib.suppress(RuntimeError):
-                    self._track_aux_awaitable(self.refresh_system_context())
-            elif (
-                hub_env.ok
-                and tool_name == "knowledge.manage"
-                and str(clean_args.get("action") or "").strip().lower() != "status"
-            ):
-                await self.refresh_knowledge_status_cache()
-                self._emit_ui_event({"type": "knowledge_updated"})
-                self.emit_state_snapshot()
-            return hub_env
+        register_hub_policies(self._policy_engine)
 
         raw_arg_nonce = clean_args.get("confirmationNonce") or clean_args.get(
             "confirmation_nonce"
@@ -4389,6 +4413,30 @@ class OmniOrchestrator:
                 }
             )
             return err_env
+
+        if is_hub_tool(tool_name):
+            envelope = await self._dispatch_hub_tool(
+                tool_name,
+                clean_args,
+                platform=target_platform,
+                actor=effective_actor,
+                session_id=effective_session,
+                call_id=effective_call_id,
+                source_mode=effective_source_mode,
+                security_tier=decision.tier,
+                nonce_id=effective_nonce,
+            )
+            self._emit_ui_event(
+                {
+                    "type": "tool_event",
+                    "toolName": envelope.tool_name,
+                    "securityTier": envelope.security_tier.value,
+                    "latencyMs": round(envelope.latency_ms, 2),
+                    "ok": envelope.ok,
+                    "error": envelope.error.message if envelope.error else None,
+                }
+            )
+            return envelope
 
         spec = TOOL_REGISTRY.get(tool_name)
         dispatch_args = dict(clean_args)

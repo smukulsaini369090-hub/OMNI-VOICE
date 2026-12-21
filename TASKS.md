@@ -61,7 +61,7 @@
   - **Targets:** `.github/workflows/release.yml`, `tests/unit/test_ops_scripts.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{AppUpdateManager,UpdateBannerPolicy,MainActivity}.kt`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/{AppUpdateManagerTest,UpdateBannerPolicyTest}.kt`
   - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_redteam_security_patches.py tests/unit/test_ops_scripts.py -v` and Android `testDebugUnitTest`
 
-- [ ] **Task 14 (D2): `PolicyEngine` Hub Routing, Tier-2 Confirmation Wiring & `num_ctx: 4096` Gating**
+- [x] **Task 14 (D2): `PolicyEngine` Hub Routing, Tier-2 Confirmation Wiring & `num_ctx: 4096` Gating**
   - **Targets:** `security-policy/security_policy/engine.py`, `core-hub/core_hub/{hub_tools,orchestrator,offline_fallback}.py`, `tests/unit/{test_hub_tools_reminders_knowledge,test_v2_memory_persona_reconnect,test_voice_routines,test_offline_speech_onnx,test_v212_continuity_and_reply}.py`
   - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_hub_tools_reminders_knowledge.py tests/unit/test_v2_memory_persona_reconnect.py tests/unit/test_voice_routines.py tests/unit/test_offline_speech_onnx.py tests/unit/test_security_policy.py -v`
 

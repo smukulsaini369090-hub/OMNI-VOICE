@@ -19,12 +19,20 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from security_policy import PolicyEngine, quarantine_untrusted_text, sanitize_plain_text
+from security_policy import (
+    ExternalToolPolicySpec,
+    PolicyEngine,
+    PrivacyFilter,
+    quarantine_untrusted_text,
+    sanitize_plain_text,
+    validate_public_https_url,
+)
 from security_policy.audit_log import HashChainedAuditLogger
 from security_policy.path_guard import PathSecurityError
 from shared_contracts import (
     AuditRecordInput,
     OsPlatform,
+    PolicyEvaluationRequest,
     SchedulingPolicy,
     SecurityTier,
     ToolError,
@@ -346,6 +354,67 @@ class ManageKnowledgeInput(BaseModel):
     )
 
 
+class DeviceHandoffInput(BaseModel):
+    """Strict schema for PC <-> Android handoff actions (ring phone, send URL, send clipboard)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    action: Literal["ring_phone", "stop_ringing", "send_url", "send_clipboard"] = Field(
+        description="Handoff action: 'ring_phone', 'stop_ringing', 'send_url', or 'send_clipboard'."
+    )
+    url: str | None = Field(
+        default=None,
+        max_length=1024,
+        description="Public HTTPS URL to hand off cleanly to Android when action='send_url'.",
+    )
+    text: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Text payload to copy onto Android clipboard when action='send_clipboard'.",
+    )
+    reason: str | None = Field(
+        default=None,
+        max_length=160,
+        description="Optional brief note describing why the handoff was initiated.",
+    )
+    confirmation_nonce: str | None = Field(
+        default=None,
+        alias="confirmationNonce",
+        max_length=160,
+        description="Single-use 15s Tier-2 confirmation nonce when action='send_clipboard'.",
+    )
+
+
+class NotificationsReplyInput(BaseModel):
+    """Strict schema for Tier-2 voice confirmation reply to a cached Android notification."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    reply_text: str = Field(
+        alias="replyText",
+        min_length=1,
+        max_length=320,
+        description="Exact message reply text (1-320 chars) to send back via Android notification.",
+    )
+    app_name: str | None = Field(
+        default=None,
+        alias="appName",
+        max_length=48,
+        description="Optional app name filter (e.g. 'WhatsApp', 'Telegram', 'Messages').",
+    )
+    sender: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Optional sender or conversation/group name to disambiguate the notification.",
+    )
+    confirmation_nonce: str | None = Field(
+        default=None,
+        alias="confirmationNonce",
+        max_length=160,
+        description="Single-use 15s Tier-2 confirmation nonce required before sending.",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HubToolSpec:
     """Specification for a Core Hub built-in memory or routine tool."""
@@ -423,9 +492,125 @@ HUB_TOOL_SPECS: dict[str, HubToolSpec] = {
         ),
         input_model=ManageKnowledgeInput,
     ),
+    "device.handoff": HubToolSpec(
+        name="device.handoff",
+        description=(
+            "Ring or silence your paired Android phone immediately (Tier-1) or hand off a public "
+            "HTTPS link (Tier-1) or clipboard text (Tier-2) between PC and Android."
+        ),
+        input_model=DeviceHandoffInput,
+    ),
+    "notifications.reply": HubToolSpec(
+        name="notifications.reply",
+        description=(
+            "Send a concise reply to an active Android messaging notification (strict Tier-2 "
+            "15s confirmation required before sending)."
+        ),
+        input_model=NotificationsReplyInput,
+        security_tier=SecurityTier.TIER_2,
+    ),
 }
 
 HUB_TOOL_NAMES: frozenset[str] = frozenset(HUB_TOOL_SPECS.keys())
+
+_PRIVACY_GUARD_SINGLETON = PrivacyFilter()
+
+
+def _device_handoff_tier3_hook(request: PolicyEvaluationRequest) -> str | None:
+    raw_action = str(request.args.get("action") or "").strip()
+    raw_url = request.args.get("url")
+    if isinstance(raw_url, str) and raw_url.strip():
+        try:
+            validate_public_https_url(raw_url)
+        except ValueError as exc:
+            return f"Blocked Tier-3 unsafe handoff URL: {exc}"
+    elif raw_action == "send_url" and raw_url is not None and not str(raw_url).strip():
+        return "Blocked Tier-3 empty handoff URL for send_url"
+    return None
+
+
+def _device_handoff_tier2_hook(
+    request: PolicyEvaluationRequest, parsed_input: Any
+) -> tuple[bool, str]:
+    _ = request
+    if isinstance(parsed_input, DeviceHandoffInput) and parsed_input.action == "send_clipboard":
+        preview = sanitize_plain_text(parsed_input.text or "", max_chars=80)
+        if preview:
+            return True, f"Copy '{preview}' to your Android phone clipboard?"
+        return True, "Copy current clipboard text to your Android phone?"
+    return False, ""
+
+
+def _notifications_reply_tier3_hook(request: PolicyEvaluationRequest) -> str | None:
+    raw_app = request.args.get("appName") or request.args.get("app_name")
+    raw_sender = request.args.get("sender")
+    for candidate in (raw_app, raw_sender):
+        if isinstance(candidate, str) and candidate.strip():
+            priv = _PRIVACY_GUARD_SINGLETON.check_partial_metadata(candidate, candidate)
+            if not priv.allowed:
+                return (
+                    "Blocked Tier-3 reply to sensitive authentication or banking app: "
+                    f"{priv.reason}"
+                )
+    return None
+
+
+def _notifications_reply_tier2_hook(
+    request: PolicyEvaluationRequest, parsed_input: Any
+) -> tuple[bool, str]:
+    _ = request
+    if not isinstance(parsed_input, NotificationsReplyInput):
+        return True, "Send notification reply?"
+    app_clean = sanitize_plain_text(parsed_input.app_name or "", max_chars=48)
+    sender_clean = sanitize_plain_text(parsed_input.sender or "", max_chars=64)
+    msg_clean = sanitize_plain_text(parsed_input.reply_text, max_chars=320)
+    if sender_clean and app_clean:
+        target_label = f"{sender_clean} on {app_clean}"
+    elif sender_clean:
+        target_label = sender_clean
+    elif app_clean:
+        target_label = f"notification on {app_clean}"
+    else:
+        target_label = "your active Android notification"
+    return True, f"Send reply to {target_label}: '{msg_clean}'?"[:512]
+
+
+def build_hub_policy_specs() -> tuple[ExternalToolPolicySpec, ...]:
+    """Build PolicyEngine descriptors for all Core Hub built-in tools."""
+    specs: list[ExternalToolPolicySpec] = []
+    for hub_spec in HUB_TOOL_SPECS.values():
+        tier3_hook = None
+        tier2_hook = None
+        if hub_spec.name == "device.handoff":
+            tier3_hook = _device_handoff_tier3_hook
+            tier2_hook = _device_handoff_tier2_hook
+        elif hub_spec.name == "notifications.reply":
+            tier3_hook = _notifications_reply_tier3_hook
+            tier2_hook = _notifications_reply_tier2_hook
+        specs.append(
+            ExternalToolPolicySpec(
+                name=hub_spec.name,
+                input_model=hub_spec.input_model,
+                security_tier=hub_spec.security_tier,
+                default_scheduling=hub_spec.default_scheduling,
+                timeout_ms=6000,
+                idempotent=hub_spec.name
+                in {"memory.recall", "device.list_spokes", "knowledge.query"},
+                tier3_hook=tier3_hook,
+                tier2_hook=tier2_hook,
+            )
+        )
+    return tuple(specs)
+
+
+def register_hub_policies(policy_engine: PolicyEngine | None) -> None:
+    """Idempotently register all Core Hub tool policies onto a PolicyEngine instance."""
+    if policy_engine is None:
+        return
+    resolver = getattr(policy_engine, "resolve_tool_spec", None)
+    if callable(resolver) and all(resolver(name) is not None for name in HUB_TOOL_NAMES):
+        return
+    policy_engine.register_external_tool_policies(build_hub_policy_specs())
 
 
 def is_hub_tool(tool_name: str) -> bool:
@@ -616,6 +801,8 @@ def _append_audit(
     outcome: str,
     decision_kind: str,
     latency_ms: float = 0.0,
+    security_tier: SecurityTier = SecurityTier.TIER_1,
+    nonce_id: str | None = None,
 ) -> None:
     if audit_logger is None:
         return
@@ -628,9 +815,9 @@ def _append_audit(
             platform=platform,
             tool_name=tool_name,
             args_hash=args_hash,
-            security_tier=SecurityTier.TIER_1,
+            security_tier=security_tier,
             decision=decision_kind,
-            nonce_id=None,
+            nonce_id=nonce_id,
             outcome=outcome,
             latency_ms=round(max(0.0, latency_ms), 3),
         )
@@ -681,9 +868,12 @@ async def execute_hub_tool(
     spokes_provider: SpokesProviderFn | None = None,
     knowledge_store: HybridKnowledgeStore | None = None,
     reminder_scheduler: Any | None = None,
+    security_tier: SecurityTier | None = None,
+    nonce_id: str | None = None,
 ) -> ToolResultEnvelope:
-    """Validate, audit, and execute a Hub-built-in memory or voice routine tool cleanly."""
+    """Validate, audit, and execute a Hub-built-in tool cleanly."""
     t0 = time.perf_counter()
+    register_hub_policies(policy_engine)
     spec = HUB_TOOL_SPECS.get(tool_name)
     if spec is None:
         return ToolResultEnvelope(
@@ -702,8 +892,20 @@ async def execute_hub_tool(
             ),
         )
 
+    validation_args = dict(arguments)
+    extracted_nonce = validation_args.pop("confirmationNonce", None) or validation_args.pop(
+        "confirmation_nonce", None
+    )
+    effective_nonce_id = nonce_id or (
+        str(extracted_nonce).strip()
+        if isinstance(extracted_nonce, str) and extracted_nonce.strip()
+        else None
+    )
+    if tool_name in {"device.handoff", "notifications.reply"} and effective_nonce_id is not None:
+        validation_args["confirmationNonce"] = effective_nonce_id
+
     try:
-        validated = spec.input_model.model_validate(arguments)
+        validated = spec.input_model.model_validate(validation_args)
     except ValidationError as exc:
         lat = (time.perf_counter() - t0) * 1000.0
         _append_audit(
@@ -716,12 +918,14 @@ async def execute_hub_tool(
             outcome="VALIDATION_ERROR",
             decision_kind="DENY_VALIDATION",
             latency_ms=lat,
+            security_tier=security_tier or spec.security_tier,
+            nonce_id=effective_nonce_id,
         )
         return ToolResultEnvelope(
             ok=False,
             tool_name=tool_name,
             platform=platform,
-            security_tier=SecurityTier.TIER_1,
+            security_tier=security_tier or spec.security_tier,
             scheduling=SchedulingPolicy.INTERRUPT,
             latency_ms=round(lat, 2),
             quarantined=False,
@@ -731,6 +935,66 @@ async def execute_hub_tool(
                 message=f"Invalid parameters for {tool_name}: {exc}",
                 retryable=False,
             ),
+        )
+
+    effective_tier = security_tier or (
+        SecurityTier.TIER_2
+        if isinstance(validated, DeviceHandoffInput) and validated.action == "send_clipboard"
+        else spec.security_tier
+    )
+    effective_decision_kind = "NONCE_CONSUMED_ALLOWED" if effective_nonce_id else "ALLOW"
+
+    if isinstance(validated, DeviceHandoffInput):
+        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+        msg = (
+            "Android phone is not connected right now. "
+            "Pair or reconnect Android before handing off."
+        )
+        _append_audit(
+            audit_logger,
+            tool_name=tool_name,
+            args=arguments,
+            platform=platform,
+            actor=actor,
+            session_id=session_id,
+            outcome="EXECUTED_WITH_ERRORS",
+            decision_kind=effective_decision_kind,
+            latency_ms=lat,
+            security_tier=effective_tier,
+            nonce_id=effective_nonce_id,
+        )
+        return _hub_error_envelope(
+            tool_name,
+            platform=platform,
+            code=ToolErrorCode.TARGET_NOT_FOUND,
+            message=msg,
+            latency_ms=lat,
+            security_tier=effective_tier,
+        )
+
+    if isinstance(validated, NotificationsReplyInput):
+        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+        msg = "No active replyable Android notification is cached right now."
+        _append_audit(
+            audit_logger,
+            tool_name=tool_name,
+            args=arguments,
+            platform=platform,
+            actor=actor,
+            session_id=session_id,
+            outcome="EXECUTED_WITH_ERRORS",
+            decision_kind=effective_decision_kind,
+            latency_ms=lat,
+            security_tier=effective_tier,
+            nonce_id=effective_nonce_id,
+        )
+        return _hub_error_envelope(
+            tool_name,
+            platform=platform,
+            code=ToolErrorCode.TARGET_NOT_FOUND,
+            message=msg,
+            latency_ms=lat,
+            security_tier=effective_tier,
         )
 
     if isinstance(validated, ListSpokesInput):
@@ -1402,14 +1666,16 @@ async def execute_hub_tool(
         actor=actor,
         session_id=session_id,
         outcome="EXECUTED_ALLOWED",
-        decision_kind="ALLOW",
+        decision_kind=effective_decision_kind,
         latency_ms=latency_ms,
+        security_tier=effective_tier,
+        nonce_id=effective_nonce_id,
     )
     return ToolResultEnvelope(
         ok=True,
         tool_name=tool_name,
         platform=platform,
-        security_tier=SecurityTier.TIER_1,
+        security_tier=effective_tier,
         scheduling=SchedulingPolicy.WHEN_IDLE,
         latency_ms=latency_ms,
         quarantined=True,

@@ -45,6 +45,8 @@ def test_hub_tool_schemas_compile_cleanly_preserving_21_os_tools_and_zero_bare_o
         "reminder.manage",
         "knowledge.query",
         "knowledge.manage",
+        "device.handoff",
+        "notifications.reply",
     }
     assert set(HUB_TOOL_SPECS.keys()) == expected
 

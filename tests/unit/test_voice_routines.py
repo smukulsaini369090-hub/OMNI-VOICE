@@ -247,6 +247,8 @@ def test_routine_schemas_live_declarations_parity_and_tier3_rejection() -> None:
         "reminder.manage",
         "knowledge.query",
         "knowledge.manage",
+        "device.handoff",
+        "notifications.reply",
     }
 
     def _assert_no_bare_object(node: Any) -> None:
@@ -280,6 +282,8 @@ def test_routine_schemas_live_declarations_parity_and_tier3_rejection() -> None:
         "reminder.manage",
         "knowledge.query",
         "knowledge.manage",
+        "device.handoff",
+        "notifications.reply",
     }
 
     # 3. Catalog defaults & starters pass strict PolicyEngine validation.
