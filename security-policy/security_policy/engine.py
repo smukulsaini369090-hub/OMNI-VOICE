@@ -644,17 +644,18 @@ _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 
-def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IP address belongs to loopback, private, link-local, or reserved space."""
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
-            return _is_forbidden_ip(ip_obj.ipv4_mapped)
-        if ip_obj.sixtofour is not None and _is_forbidden_ip(ip_obj.sixtofour):
+            return is_forbidden_ip(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None and is_forbidden_ip(ip_obj.sixtofour):
             return True
-        if ip_obj.teredo is not None and any(_is_forbidden_ip(ep) for ep in ip_obj.teredo):
+        if ip_obj.teredo is not None and any(is_forbidden_ip(ep) for ep in ip_obj.teredo):
             return True
         if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
             embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
-            return _is_forbidden_ip(embedded)
+            return is_forbidden_ip(embedded)
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
         return True
     return (
@@ -668,7 +669,10 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     )
 
 
-def _try_parse_nonstandard_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+_is_forbidden_ip = is_forbidden_ip
+
+
+def try_parse_nonstandard_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         return ipaddress.ip_address(host)
     except ValueError:
@@ -683,6 +687,9 @@ def _try_parse_nonstandard_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IP
         if 0 <= val <= 0xFFFFFFFF:
             return ipaddress.IPv4Address(val)
     return None
+
+
+_try_parse_nonstandard_ip = try_parse_nonstandard_ip
 
 
 def validate_public_https_url(raw_url: str, *, max_length: int = 1024) -> str:

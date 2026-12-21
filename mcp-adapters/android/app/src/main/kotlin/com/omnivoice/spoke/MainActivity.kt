@@ -809,9 +809,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForegrounded.set(true)
         refreshPermissionLabels(hasMicPermission())
         refreshReadinessChips()
         resumePendingApkInstallIfAllowed()
+    }
+
+    override fun onPause() {
+        isForegrounded.set(false)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -1834,6 +1840,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_UPDATE_DISMISSED_VERSION = "ota_dismissed_version"
         private const val KEY_UPDATE_DISMISSED_AT_MS = "ota_dismissed_at_ms"
         private const val DEFAULT_HUB_URL = "https://127.0.0.1:8765"
+        val isForegrounded = java.util.concurrent.atomic.AtomicBoolean(false)
 
         fun parseAndValidatePairingPayload(rawJson: String): PairingPayload {
             val trimmed = rawJson.trim()

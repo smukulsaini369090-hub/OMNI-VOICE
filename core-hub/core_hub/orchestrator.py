@@ -80,6 +80,7 @@ from core_hub.config import (
     ListeningMode,
 )
 from core_hub.hub_tools import (
+    HandoffRuntimeState,
     build_live_function_declaration,
     compile_hub_live_declarations,
     execute_hub_tool,
@@ -413,11 +414,13 @@ class OmniOrchestrator:
         path_guard: PathGuard | None = None,
         knowledge_store: HybridKnowledgeStore | None = None,
         reminder_scheduler: ReminderSchedulerWorker | None = None,
+        clock_fn: Callable[[], float] | None = None,
         triage_interval_s: float = 3.0,
         session_id: str = "default",
     ) -> None:
         self._settings = settings
         self._session_id = session_id
+        self._clock_fn: Callable[[], float] | None = clock_fn
         self._memory_store = memory_store or AsyncSQLiteMemoryStore(settings.sqlite_db_path)
         self._session_manager = session_manager or SessionResilienceManager(
             settings,
@@ -578,6 +581,12 @@ class OmniOrchestrator:
         self._vision_loop_task: asyncio.Task[None] | None = None
         self._vision_lock = asyncio.Lock()
         self._vision_downlink_subscribers: list[Callable[[str], None]] = []
+        self._android_control_sender: (
+            Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]] | None
+        ) = None
+        self._handoff_runtime_state = HandoffRuntimeState()
+        self._android_telemetry: dict[str, Any] | None = None
+        self._last_android_telemetry_mono: float = -1e9
         self._screen_frame_provider: ScreenFrameProvider = (
             screen_frame_provider or DesktopScreenGrabber()
         )
@@ -803,6 +812,58 @@ class OmniOrchestrator:
         for cb in list(self._vision_downlink_subscribers):
             with contextlib.suppress(Exception):
                 cb(payload_text)
+
+    @property
+    def android_telemetry(self) -> dict[str, Any] | None:
+        """Return latest ephemeral Android telemetry snapshot, if connected."""
+        return dict(self._android_telemetry) if self._android_telemetry is not None else None
+
+    def update_android_telemetry(
+        self,
+        *,
+        battery_percent: int,
+        is_charging: bool,
+        network_type: str,
+        min_interval_s: float = 5.0,
+    ) -> tuple[bool, bool]:
+        """Update ephemeral Android telemetry subject to >= 5s rate limiting."""
+        now_mono = self._now_monotonic()
+        if (
+            self._android_telemetry is not None
+            and (now_mono - self._last_android_telemetry_mono) < min_interval_s
+        ):
+            return False, True
+        self._last_android_telemetry_mono = now_mono
+        self._android_telemetry = {
+            "batteryPercent": max(0, min(100, int(battery_percent))),
+            "isCharging": bool(is_charging),
+            "networkType": network_type,
+        }
+        self.emit_state_snapshot()
+        return True, False
+
+    def clear_android_telemetry(self) -> None:
+        """Immediately purge ephemeral Android telemetry on /ws/audio disconnect."""
+        had_data = self._android_telemetry is not None
+        self._android_telemetry = None
+        self._last_android_telemetry_mono = -1e9
+        if had_data:
+            self.emit_state_snapshot()
+
+    def register_android_control_sender(
+        self,
+        sender: Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]],
+    ) -> None:
+        """Register the active reliable Hub -> Android /ws/audio control dispatcher."""
+        self._android_control_sender = sender
+
+    def unregister_android_control_sender(
+        self,
+        sender: Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Unregister the Android control dispatcher if it matches the active sender."""
+        if sender is None or self._android_control_sender is sender:
+            self._android_control_sender = None
 
     def vision_status_dict(self) -> dict[str, Any]:
         """Build structured live vision telemetry dictionary for UI/health responses."""
@@ -1161,6 +1222,8 @@ class OmniOrchestrator:
                 self._active_input_device_name = cur_in.strip()
 
     def _now_monotonic(self) -> float:
+        if self._clock_fn is not None:
+            return float(self._clock_fn())
         if time.monotonic is not _stdlib_time.monotonic:
             return float(time.monotonic())
         clock_fn = getattr(self._policy_engine.nonce_manager, "_clock", None)
@@ -1292,6 +1355,7 @@ class OmniOrchestrator:
             "paused": self._paused,
             "rms": round(self._last_input_rms, 1),
             "registeredSpokes": [p.value for p in self._mcp_router.registered_platforms()],
+            "androidTelemetry": self.android_telemetry,
             "toolCount": len(TOOL_REGISTRY),
             "pendingTier2": tier2_payload,
             "pendingHeadphoneSwitch": hp_payload,
@@ -3977,6 +4041,8 @@ class OmniOrchestrator:
                 source_mode=pending.source_mode,
                 security_tier=SecurityTier.TIER_2,
                 nonce_id=pending.challenge.nonce,
+                foreground_process=pending.foreground_process,
+                foreground_window_title=pending.foreground_window_title,
             )
         else:
             dispatch_args = dict(approved_args)
@@ -4132,6 +4198,15 @@ class OmniOrchestrator:
             "toolName": offline_res.tool_result.tool_name if offline_res.tool_result else None,
         }
 
+    async def _read_host_clipboard_for_hub(self) -> ToolResultEnvelope:
+        return await self._mcp_router.dispatch(
+            call_id=f"hub_clip_{uuid.uuid4().hex[:10]}",
+            platform=self._settings.host_platform,
+            tool_name="clipboard.manage",
+            arguments={"action": "read"},
+            scheduling=SchedulingPolicy.INTERRUPT,
+        )
+
     async def _dispatch_hub_tool(
         self,
         tool_name: str,
@@ -4144,6 +4219,8 @@ class OmniOrchestrator:
         source_mode: Literal["live", "offline", "ui"],
         security_tier: SecurityTier = SecurityTier.TIER_1,
         nonce_id: str | None = None,
+        foreground_process: str | None = None,
+        foreground_window_title: str | None = None,
     ) -> ToolResultEnvelope:
         hub_env = await execute_hub_tool(
             tool_name,
@@ -4164,6 +4241,12 @@ class OmniOrchestrator:
             reminder_scheduler=self._reminder_scheduler,
             security_tier=security_tier,
             nonce_id=nonce_id,
+            android_control_sender=self._android_control_sender,
+            host_clipboard_reader=self._read_host_clipboard_for_hub,
+            handoff_state=self._handoff_runtime_state,
+            clock_fn=self._now_monotonic,
+            foreground_process=foreground_process,
+            foreground_window_title=foreground_window_title,
         )
         if hub_env.ok and tool_name == "memory.remember":
             self._emit_ui_event({"type": "memories_updated"})
@@ -4425,6 +4508,8 @@ class OmniOrchestrator:
                 source_mode=effective_source_mode,
                 security_tier=decision.tier,
                 nonce_id=effective_nonce,
+                foreground_process=fg_proc,
+                foreground_window_title=fg_title,
             )
             self._emit_ui_event(
                 {
@@ -5010,6 +5095,14 @@ class OmniOrchestrator:
                 off_kwargs["knowledge_store"] = self._knowledge_store
             if "reminder_scheduler" in cb_sig.parameters or cb_var_kw:
                 off_kwargs["reminder_scheduler"] = self._reminder_scheduler
+            if "android_control_sender" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["android_control_sender"] = self._android_control_sender
+            if "host_clipboard_reader" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["host_clipboard_reader"] = self._read_host_clipboard_for_hub
+            if "handoff_state" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["handoff_state"] = self._handoff_runtime_state
+            if "clock_fn" in cb_sig.parameters or cb_var_kw:
+                off_kwargs["clock_fn"] = self._now_monotonic
             result = await self._circuit_breaker.execute_offline_turn(**off_kwargs)
         except (ValueError, TypeError):
             result = await self._circuit_breaker.execute_offline_turn(

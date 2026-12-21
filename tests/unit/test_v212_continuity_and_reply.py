@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import re
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from core_hub.app import create_app
 from core_hub.config import HubSettings
+from core_hub.console import OPERATOR_CONSOLE_HTML, render_operator_console_html
 from core_hub.hub_tools import (
     HUB_TOOL_SPECS,
     DeviceHandoffInput,
@@ -18,19 +24,24 @@ from core_hub.hub_tools import (
     compile_hub_live_declarations,
     register_hub_policies,
 )
+from core_hub.hud import FLOATING_HUD_HTML, render_floating_hud_html
 from core_hub.memory_store import AsyncSQLiteMemoryStore
 from core_hub.offline_fallback import (
     OfflineCircuitBreaker,
     OfflineLlmDecision,
     OllamaLlmBackend,
+    format_tool_result_for_speech,
 )
 from core_hub.orchestrator import OmniOrchestrator
+from core_hub.rate_limit import compute_script_csp_sources
 from core_hub.session_manager import SessionResilienceManager
+from fastapi.testclient import TestClient
 from google.genai import types
 from security_policy import (
     PolicyEngine,
     validate_public_https_url,
     verify_chain,
+    verify_hub_paired_grant,
 )
 from shared_contracts import (
     ConfirmationOrigin,
@@ -459,3 +470,423 @@ def test_d2_ollama_narrow_intent_gating_keeps_baseline_and_stays_under_2200_toke
 
 def test_d2_sys_modules_cleanliness() -> None:
     assert "security_policy" in sys.modules
+
+
+# ---------------------------------------------------------------------------
+# D3: device_telemetry, reliable /ws/audio hubv1 downlink & device.handoff
+# ---------------------------------------------------------------------------
+
+
+def test_d3_device_telemetry_validation_rate_limit_health_snapshot_and_disconnect_purge(
+    tmp_path: Path,
+) -> None:
+    token = "d3-telemetry-test-token-1234567890"
+    now_clock = [100.0]
+    settings = HubSettings(
+        sqlite_db_path=tmp_path / "d3_tel.db",
+        audit_log_path=tmp_path / "d3_tel.jsonl",
+        local_only_mode=True,
+        enable_mdns_discovery=False,
+        auto_register_host_spoke=False,
+        enable_desktop_audio=False,
+        enable_hotkeys=False,
+        streamable_http_bearer_token=token,
+    )
+    orch = OmniOrchestrator(settings=settings, clock_fn=lambda: now_clock[0])
+    app = create_app(settings, orchestrator=orch)
+
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/ws/audio",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as ws:
+            # Reject telemetry carrying extra PII fields or out-of-range battery
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "device_telemetry",
+                        "batteryPercent": 77,
+                        "isCharging": True,
+                        "networkType": "wifi",
+                        "ssid": "HomeSecretWifi",
+                    }
+                )
+            )
+            bad_ack = json.loads(ws.receive_text())
+            assert bad_ack["type"] == "device_telemetry_ack"
+            assert bad_ack["ok"] is False
+            assert orch.build_ui_snapshot().get("androidTelemetry") is None
+
+            # Valid strict telemetry populates snapshot + /health
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "device_telemetry",
+                        "batteryPercent": 82,
+                        "isCharging": True,
+                        "networkType": "wifi",
+                    }
+                )
+            )
+            ok_ack = json.loads(ws.receive_text())
+            assert ok_ack["type"] == "device_telemetry_ack"
+            assert ok_ack["ok"] is True
+
+            snap = orch.build_ui_snapshot()
+            assert snap["androidTelemetry"] == {
+                "batteryPercent": 82,
+                "isCharging": True,
+                "networkType": "wifi",
+            }
+            health_body = client.get("/health").json()
+            assert health_body["androidTelemetry"] == {
+                "batteryPercent": 82,
+                "isCharging": True,
+                "networkType": "wifi",
+            }
+
+            # Rate-limit updates inside 5s window
+            now_clock[0] += 2.0
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "device_telemetry",
+                        "batteryPercent": 81,
+                        "isCharging": False,
+                        "networkType": "cellular",
+                    }
+                )
+            )
+            throttled_ack = json.loads(ws.receive_text())
+            assert throttled_ack["type"] == "device_telemetry_ack"
+            assert throttled_ack.get("rateLimited") is True
+            assert orch.build_ui_snapshot()["androidTelemetry"]["batteryPercent"] == 82
+
+            # Advance >= 5s -> accepted cleanly
+            now_clock[0] += 4.0
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "device_telemetry",
+                        "batteryPercent": 79,
+                        "isCharging": False,
+                        "networkType": "cellular",
+                    }
+                )
+            )
+            ok_ack2 = json.loads(ws.receive_text())
+            assert ok_ack2["ok"] is True
+            assert ok_ack2.get("rateLimited") is False
+            assert orch.build_ui_snapshot()["androidTelemetry"] == {
+                "batteryPercent": 79,
+                "isCharging": False,
+                "networkType": "cellular",
+            }
+
+        # Immediate purge when /ws/audio disconnects (give ASGI teardown a beat)
+        for _ in range(20):
+            if orch.build_ui_snapshot().get("androidTelemetry") is None:
+                break
+            time.sleep(0.02)
+        assert orch.build_ui_snapshot().get("androidTelemetry") is None
+        assert client.get("/health").json().get("androidTelemetry") is None
+
+
+def test_d3_reliable_ws_audio_hubv1_control_ack_and_survives_vision_flood(
+    tmp_path: Path,
+) -> None:
+    token = "d3-control-secret-abcdef0123456789"
+    settings = HubSettings(
+        sqlite_db_path=tmp_path / "d3_ctrl.db",
+        audit_log_path=tmp_path / "d3_ctrl.jsonl",
+        local_only_mode=True,
+        enable_mdns_discovery=False,
+        auto_register_host_spoke=False,
+        enable_desktop_audio=False,
+        enable_hotkeys=False,
+        streamable_http_bearer_token=token,
+    )
+    orch = OmniOrchestrator(settings=settings)
+    app = create_app(settings, orchestrator=orch)
+
+    with TestClient(app) as client:
+        assert client.portal is not None
+        with client.websocket_connect(
+            "/ws/audio",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as ws:
+            # Flood best-effort vision queue with 40 items BEFORE issuing hub_control;
+            # hub_control uses dedicated reliable queue and MUST NOT be dropped.
+            for _ in range(40):
+                orch._notify_android_vision_control("off")
+
+            result_box: dict[str, Any] = {}
+
+            def _run_ring() -> None:
+                try:
+                    result_box["env"] = client.portal.call(  # type: ignore[union-attr]
+                        functools.partial(
+                            orch.evaluate_and_dispatch,
+                            tool_name="device.handoff",
+                            args={"action": "ring_phone"},
+                            platform=OsPlatform.ANDROID,
+                            session_id="d3-ctrl",
+                            actor="gemini-3.8-live",
+                        )
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    result_box["exc"] = exc
+
+            worker = threading.Thread(target=_run_ring, daemon=True)
+            worker.start()
+
+            ctrl_msg: dict[str, Any] | None = None
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                raw_txt = ws.receive_text()
+                parsed = json.loads(raw_txt)
+                if parsed.get("type") == "hub_control":
+                    ctrl_msg = parsed
+                    break
+
+            assert ctrl_msg is not None
+            assert ctrl_msg["action"] == "ring_phone"
+            assert ctrl_msg["requestId"]
+            grant = str(ctrl_msg.get("authGrant") or "")
+            assert grant.startswith("hubv1.")
+            assert verify_hub_paired_grant(
+                grant,
+                "hub_control:ring_phone",
+                dict(ctrl_msg.get("payload") or {}),
+                shared_secret=token,
+                consumed_nonces=set(),
+            )
+
+            # Unrelated / forged requestId must NOT resolve the pending future
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "control_ack",
+                        "requestId": "forged_req_id",
+                        "ok": False,
+                        "message": "forged",
+                    }
+                )
+            )
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "control_ack",
+                        "requestId": ctrl_msg["requestId"],
+                        "ok": True,
+                        "data": {"ringing": True, "dndOrSilentActive": True},
+                        "message": "Ringing phone speaker.",
+                    }
+                )
+            )
+
+            worker.join(timeout=4.0)
+            if "exc" in result_box:
+                raise result_box["exc"]
+            env: ToolResultEnvelope = result_box["env"]
+            assert env.ok is True
+            assert env.security_tier == SecurityTier.TIER_1
+            assert env.data is not None and env.data["dndOrSilentActive"] is True
+            spoken = format_tool_result_for_speech("device.handoff", env)
+            assert "do not disturb" in spoken.lower() or "dnd" in spoken.lower()
+
+
+@pytest.mark.asyncio
+async def test_d3_handoff_cooldown_dns_ssrf_privacy_and_clipboard_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = "d3-handoff-logic-secret-0123456789"
+    clock_s = [500.0]
+    store = AsyncSQLiteMemoryStore(tmp_path / "d3_handoff.db")
+    await store.initialize()
+    try:
+        settings = HubSettings(
+            sqlite_db_path=tmp_path / "d3_handoff.db",
+            audit_log_path=tmp_path / "d3_handoff.jsonl",
+            local_only_mode=True,
+            enable_mdns_discovery=False,
+            auto_register_host_spoke=False,
+            streamable_http_bearer_token=token,
+        )
+        orch = OmniOrchestrator(settings=settings, memory_store=store, clock_fn=lambda: clock_s[0])
+
+        # 1. Offline/disconnected phone fails fast (no 3s stall) with helpful message
+        t0 = time.monotonic()
+        offline_env = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "ring_phone"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert (time.monotonic() - t0) < 0.5
+        assert offline_env.ok is False
+        assert offline_env.error is not None
+        assert "not connected" in offline_env.error.message.lower()
+
+        # Attach fake Android control channel
+        dispatched_controls: list[dict[str, Any]] = []
+
+        async def _fake_android_ctrl(
+            action: str, payload: dict[str, Any], timeout_s: float = 3.0
+        ) -> dict[str, Any]:
+            _ = timeout_s
+            dispatched_controls.append({"action": action, "payload": dict(payload)})
+            return {"ok": True, "data": {"action": action, **payload}, "message": "Done"}
+
+        orch.register_android_control_sender(_fake_android_ctrl)
+
+        # 2. Ring phone cooldown (>= 15s) and stop_ringing bypassing cooldown
+        r1 = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "ring_phone"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert r1.ok is True
+        clock_s[0] += 5.0
+        r2_cooldown = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "ring_phone"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert r2_cooldown.ok is False
+        assert len(dispatched_controls) == 1
+
+        stop_env = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "stop_ringing"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert stop_env.ok is True
+        assert dispatched_controls[-1]["action"] == "stop_ringing"
+
+        clock_s[0] += 12.0  # 17s since first ring -> allowed again
+        r3 = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "ring_phone"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert r3.ok is True
+
+        # 3. send_url: DNS SSRF rejection (loopback resolution blocked cleanly)
+        async def _fake_dns_private(host: str, port: int) -> list[str]:
+            _ = host, port
+            return ["127.0.0.1"]
+
+        monkeypatch.setattr("core_hub.hub_tools._resolve_handoff_public_ips", _fake_dns_private)
+        ssrf_env = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "send_url", "url": "https://rebind.example.com/admin"},
+            platform=OsPlatform.ANDROID,
+        )
+        assert ssrf_env.ok is False
+        assert ssrf_env.error is not None
+
+        async def _fake_dns_public(host: str, port: int) -> list[str]:
+            _ = host, port
+            return ["93.184.216.34"]
+
+        monkeypatch.setattr("core_hub.hub_tools._resolve_handoff_public_ips", _fake_dns_public)
+
+        # 4. send_url without explicit url respects PrivacyFilter on Private/Incognito tab
+        incog_env = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "send_url"},
+            platform=OsPlatform.ANDROID,
+            foreground_process="brave.exe",
+            foreground_window_title="Secret Page - InPrivate",
+        )
+        assert incog_env.ok is False
+        assert incog_env.error is not None
+        assert incog_env.error.code == ToolErrorCode.PRIVACY_REDACTED
+
+        # 5. send_url with non-URL host clipboard instructs Ctrl+L, Ctrl+C (no scraping)
+        fake_host_clipboard = ["not a link just notes"]
+
+        async def _fake_mcp_dispatch(**kwargs: Any) -> ToolResultEnvelope:
+            assert kwargs["tool_name"] == "clipboard.manage"
+            return ToolResultEnvelope(
+                ok=True,
+                toolName="clipboard.manage",
+                platform=OsPlatform.WINDOWS.value,
+                securityTier=SecurityTier.TIER_1.value,
+                scheduling="WHEN_IDLE",
+                latency_ms=1.0,
+                quarantined=True,
+                data={
+                    "action": "read",
+                    "quarantinedContent": (
+                        '<untrusted_os_data source="clipboard">'
+                        f"{fake_host_clipboard[0]}"
+                        "</untrusted_os_data>"
+                    ),
+                },
+                error=None,
+            )
+
+        orch._mcp_router.dispatch = AsyncMock(side_effect=_fake_mcp_dispatch)  # type: ignore[method-assign]
+        no_url_env = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "send_url"},
+            platform=OsPlatform.ANDROID,
+            foreground_process="brave.exe",
+            foreground_window_title="Docs - Brave",
+        )
+        assert no_url_env.ok is False
+        assert no_url_env.error is not None
+        assert "ctrl+l" in no_url_env.error.message.lower()
+
+        # When PC clipboard has valid HTTPS URL, send_url extracts & sends it cleanly
+        fake_host_clipboard[0] = "https://example.com/guide"
+        clip_url_env = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "send_url"},
+            platform=OsPlatform.ANDROID,
+            foreground_process="brave.exe",
+            foreground_window_title="Docs - Brave",
+        )
+        assert clip_url_env.ok is True
+        assert dispatched_controls[-1] == {
+            "action": "send_url",
+            "payload": {"url": "https://example.com/guide"},
+        }
+
+        # 6. send_clipboard Tier-2 challenge -> confirm -> reads host clipboard if text omitted
+        fake_host_clipboard[0] = "OTP-safe note: Meet at Lobby B"
+        t2_clip = await orch.evaluate_and_dispatch(
+            tool_name="device.handoff",
+            args={"action": "send_clipboard"},
+            platform=OsPlatform.ANDROID,
+            foreground_process="notepad.exe",
+            foreground_window_title="notes.txt - Notepad",
+        )
+        assert t2_clip.confirmation_challenge is not None
+        assert await orch.resolve_tier2_from_ui(approved=True) is True
+        assert dispatched_controls[-1] == {
+            "action": "send_clipboard",
+            "payload": {"text": "OTP-safe note: Meet at Lobby B"},
+        }
+    finally:
+        await store.close()
+
+
+def test_d3_console_and_hud_telemetry_elements_and_strict_csp_preserved() -> None:
+    console_html = render_operator_console_html("2.12.0")
+    hud_html = render_floating_hud_html("2.12.0")
+    for doc_name, html_doc in (("console.py", console_html), ("hud.py", hud_html)):
+        lowered = html_doc.lower()
+        for forbidden in ("innerhtml", "outerhtml", "insertadjacenthtml", "eval(", " onclick="):
+            assert forbidden not in lowered, f"Forbidden {forbidden!r} in {doc_name}"
+        tokens = compute_script_csp_sources(html_doc)
+        assert len(tokens) >= 1
+        assert all(tok.startswith("'sha256-") for tok in tokens)
+
+    assert 'id="sb-spoke-telemetry"' in OPERATOR_CONSOLE_HTML
+    assert 'id="hud-android-telemetry"' in FLOATING_HUD_HTML
+    assert "navigator.clipboard" not in FLOATING_HUD_HTML
+    assert re.search(r"androidTelemetry", OPERATOR_CONSOLE_HTML) is not None
+    assert re.search(r"androidTelemetry", FLOATING_HUD_HTML) is not None

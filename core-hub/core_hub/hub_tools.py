@@ -8,14 +8,19 @@ to Gemini Live and local Ollama.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import json
 import math
+import re
+import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -23,8 +28,11 @@ from security_policy import (
     ExternalToolPolicySpec,
     PolicyEngine,
     PrivacyFilter,
+    is_forbidden_ip,
     quarantine_untrusted_text,
     sanitize_plain_text,
+    try_parse_nonstandard_ip,
+    unwrap_untrusted_clipboard_text,
     validate_public_https_url,
 )
 from security_policy.audit_log import HashChainedAuditLogger
@@ -826,6 +834,78 @@ def _append_audit(
 
 RoutineRunnerFn = Callable[[VoiceRoutineRecord], Awaitable[ToolResultEnvelope]]
 SpokesProviderFn = Callable[[], Sequence[Mapping[str, Any]]]
+AndroidControlSenderFn = Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]]
+HostClipboardReaderFn = Callable[[], Awaitable[ToolResultEnvelope]]
+
+_HANDOFF_RING_COOLDOWN_S = 15.0
+_PUBLIC_HTTPS_INLINE_RE = re.compile(r"https://[^\s<>\"'\]\)]+")
+
+
+@dataclass
+class HandoffRuntimeState:
+    """Tracks per-Hub phone ring cooldown across calls."""
+
+    last_ring_monotonic: float = -1e9
+    ring_active: bool = False
+
+
+async def _resolve_handoff_public_ips(host: str, port: int) -> list[str]:
+    loop = asyncio.get_running_loop()
+    try:
+        addr_info = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"DNS lookup failed for {host!r}: {exc}") from exc
+
+    resolved: list[str] = []
+    for item in addr_info:
+        sockaddr = item[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise ValueError(f"DNS returned invalid IP {ip_str!r}") from exc
+        if is_forbidden_ip(ip_obj):
+            raise ValueError(f"Blocked private or non-public destination IP for {host!r}")
+        if ip_str not in resolved:
+            resolved.append(ip_str)
+    if not resolved:
+        raise ValueError(f"No public IP addresses resolved for {host!r}")
+    return resolved
+
+
+async def _validate_handoff_https_url_with_dns(raw_url: str) -> str:
+    cleaned = validate_public_https_url(raw_url)
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    ip_lit = try_parse_nonstandard_ip(host)
+    if ip_lit is not None:
+        if is_forbidden_ip(ip_lit):
+            raise ValueError(f"Blocked non-public IP literal: {host!r}")
+        return cleaned
+    resolved_ips = await _resolve_handoff_public_ips(host, parsed.port or 443)
+    for resolved_ip in resolved_ips:
+        ip_obj = ipaddress.ip_address(resolved_ip.split("%", 1)[0])
+        if is_forbidden_ip(ip_obj):
+            raise ValueError(f"Blocked private or non-public destination IP for {host!r}")
+    return cleaned
+
+
+def _extract_clipboard_text(env: ToolResultEnvelope) -> str:
+    data = env.data if isinstance(env.data, dict) else {}
+    raw = str(data.get("quarantinedContent") or data.get("content") or "")
+    return unwrap_untrusted_clipboard_text(raw, max_chars=2000).strip()
+
+
+def _map_android_control_error(code_raw: Any) -> ToolErrorCode:
+    if isinstance(code_raw, str):
+        with_code = code_raw.strip().upper()
+        try:
+            return ToolErrorCode(with_code)
+        except ValueError:
+            pass
+    return ToolErrorCode.UNSUPPORTED_ON_PLATFORM
 
 
 def _hub_error_envelope(
@@ -870,6 +950,12 @@ async def execute_hub_tool(
     reminder_scheduler: Any | None = None,
     security_tier: SecurityTier | None = None,
     nonce_id: str | None = None,
+    android_control_sender: AndroidControlSenderFn | None = None,
+    host_clipboard_reader: HostClipboardReaderFn | None = None,
+    handoff_state: HandoffRuntimeState | None = None,
+    clock_fn: Callable[[], float] | None = None,
+    foreground_process: str | None = None,
+    foreground_window_title: str | None = None,
 ) -> ToolResultEnvelope:
     """Validate, audit, and execute a Hub-built-in tool cleanly."""
     t0 = time.perf_counter()
@@ -945,11 +1031,269 @@ async def execute_hub_tool(
     effective_decision_kind = "NONCE_CONSUMED_ALLOWED" if effective_nonce_id else "ALLOW"
 
     if isinstance(validated, DeviceHandoffInput):
+        now_fn = clock_fn or time.monotonic
+        runtime_handoff = handoff_state if handoff_state is not None else HandoffRuntimeState()
+        action = validated.action
+
+        if android_control_sender is None:
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            msg = (
+                "Android phone is not connected right now. "
+                "Pair or reconnect Android before handing off."
+            )
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="EXECUTED_WITH_ERRORS",
+                decision_kind=effective_decision_kind,
+                latency_ms=lat,
+                security_tier=effective_tier,
+                nonce_id=effective_nonce_id,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=ToolErrorCode.TARGET_NOT_FOUND,
+                message=msg,
+                latency_ms=lat,
+                security_tier=effective_tier,
+            )
+
+        control_payload: dict[str, Any] = {}
+        if action == "ring_phone":
+            now_mono = float(now_fn())
+            elapsed = now_mono - runtime_handoff.last_ring_monotonic
+            if elapsed < _HANDOFF_RING_COOLDOWN_S:
+                rem_s = max(1, math.ceil(_HANDOFF_RING_COOLDOWN_S - elapsed))
+                lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                msg = f"Phone ring is cooling down. Please wait {rem_s}s before ringing again."
+                _append_audit(
+                    audit_logger,
+                    tool_name=tool_name,
+                    args=arguments,
+                    platform=platform,
+                    actor=actor,
+                    session_id=session_id,
+                    outcome="RATE_LIMITED",
+                    decision_kind="ALLOW",
+                    latency_ms=lat,
+                    security_tier=effective_tier,
+                    nonce_id=effective_nonce_id,
+                )
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.VALIDATION_ERROR,
+                    message=msg,
+                    latency_ms=lat,
+                    security_tier=effective_tier,
+                )
+            if validated.reason:
+                control_payload["reason"] = sanitize_plain_text(validated.reason, max_chars=120)
+        elif action == "stop_ringing":
+            runtime_handoff.ring_active = False
+        elif action == "send_url":
+            candidate_url = (validated.url or "").strip()
+            if not candidate_url:
+                if foreground_process or foreground_window_title:
+                    priv = _PRIVACY_GUARD_SINGLETON.check_partial_metadata(
+                        foreground_process, foreground_window_title
+                    )
+                    if not priv.allowed:
+                        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                        _append_audit(
+                            audit_logger,
+                            tool_name=tool_name,
+                            args=arguments,
+                            platform=platform,
+                            actor=actor,
+                            session_id=session_id,
+                            outcome="PRIVACY_REDACTED",
+                            decision_kind="DENY_PRIVACY",
+                            latency_ms=lat,
+                            security_tier=SecurityTier.TIER_3,
+                            nonce_id=effective_nonce_id,
+                        )
+                        return _hub_error_envelope(
+                            tool_name,
+                            platform=platform,
+                            code=ToolErrorCode.PRIVACY_REDACTED,
+                            message=priv.reason,
+                            latency_ms=lat,
+                            security_tier=SecurityTier.TIER_3,
+                        )
+                clip_url = ""
+                if host_clipboard_reader is not None:
+                    clip_env = await host_clipboard_reader()
+                    if not clip_env.ok and clip_env.error is not None:
+                        if clip_env.error.code == ToolErrorCode.PRIVACY_REDACTED:
+                            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                            _append_audit(
+                                audit_logger,
+                                tool_name=tool_name,
+                                args=arguments,
+                                platform=platform,
+                                actor=actor,
+                                session_id=session_id,
+                                outcome="PRIVACY_REDACTED",
+                                decision_kind="DENY_PRIVACY",
+                                latency_ms=lat,
+                                security_tier=SecurityTier.TIER_3,
+                                nonce_id=effective_nonce_id,
+                            )
+                            return _hub_error_envelope(
+                                tool_name,
+                                platform=platform,
+                                code=ToolErrorCode.PRIVACY_REDACTED,
+                                message=clip_env.error.message,
+                                latency_ms=lat,
+                                security_tier=SecurityTier.TIER_3,
+                            )
+                    else:
+                        clip_text = _extract_clipboard_text(clip_env)
+                        m_url = _PUBLIC_HTTPS_INLINE_RE.search(clip_text)
+                        if m_url is not None:
+                            clip_url = m_url.group(0).rstrip(".,;)")
+                if not clip_url:
+                    lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                    msg = (
+                        "I did not find a link on your PC clipboard yet. "
+                        "Press Ctrl+L then Ctrl+C in your browser and try again, or say the link."
+                    )
+                    _append_audit(
+                        audit_logger,
+                        tool_name=tool_name,
+                        args=arguments,
+                        platform=platform,
+                        actor=actor,
+                        session_id=session_id,
+                        outcome="VALIDATION_ERROR",
+                        decision_kind="DENY_VALIDATION",
+                        latency_ms=lat,
+                        security_tier=effective_tier,
+                        nonce_id=effective_nonce_id,
+                    )
+                    return _hub_error_envelope(
+                        tool_name,
+                        platform=platform,
+                        code=ToolErrorCode.VALIDATION_ERROR,
+                        message=msg,
+                        latency_ms=lat,
+                        security_tier=effective_tier,
+                    )
+                candidate_url = clip_url
+            try:
+                safe_url = await _validate_handoff_https_url_with_dns(candidate_url)
+            except ValueError as exc:
+                lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                _append_audit(
+                    audit_logger,
+                    tool_name=tool_name,
+                    args=arguments,
+                    platform=platform,
+                    actor=actor,
+                    session_id=session_id,
+                    outcome="TIER_3_BLOCKED",
+                    decision_kind="DENY_TIER_3",
+                    latency_ms=lat,
+                    security_tier=SecurityTier.TIER_3,
+                    nonce_id=effective_nonce_id,
+                )
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.POLICY_TIER_3_BLOCKED,
+                    message=f"Blocked unsafe handoff URL: {exc}",
+                    latency_ms=lat,
+                    security_tier=SecurityTier.TIER_3,
+                )
+            control_payload["url"] = safe_url
+        elif action == "send_clipboard":
+            clip_payload = unwrap_untrusted_clipboard_text(validated.text or "", max_chars=1000)
+            clip_payload = clip_payload.strip()
+            if not clip_payload:
+                if foreground_process or foreground_window_title:
+                    priv = _PRIVACY_GUARD_SINGLETON.check_partial_metadata(
+                        foreground_process, foreground_window_title
+                    )
+                    if not priv.allowed:
+                        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                        return _hub_error_envelope(
+                            tool_name,
+                            platform=platform,
+                            code=ToolErrorCode.PRIVACY_REDACTED,
+                            message=priv.reason,
+                            latency_ms=lat,
+                            security_tier=SecurityTier.TIER_3,
+                        )
+                if host_clipboard_reader is not None:
+                    clip_env = await host_clipboard_reader()
+                    if not clip_env.ok and clip_env.error is not None:
+                        lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                        return _hub_error_envelope(
+                            tool_name,
+                            platform=platform,
+                            code=clip_env.error.code,
+                            message=clip_env.error.message,
+                            latency_ms=lat,
+                            security_tier=effective_tier,
+                        )
+                    clip_payload = _extract_clipboard_text(clip_env)
+            if not clip_payload:
+                lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                return _hub_error_envelope(
+                    tool_name,
+                    platform=platform,
+                    code=ToolErrorCode.VALIDATION_ERROR,
+                    message="Your PC clipboard is empty; copy text first before sending.",
+                    latency_ms=lat,
+                    security_tier=effective_tier,
+                )
+            control_payload["text"] = clip_payload
+
+        ack = await android_control_sender(action, control_payload, 3.0)
         lat = round((time.perf_counter() - t0) * 1000.0, 2)
-        msg = (
-            "Android phone is not connected right now. "
-            "Pair or reconnect Android before handing off."
-        )
+        if not bool(ack.get("ok", False)):
+            err_code = _map_android_control_error(ack.get("errorCode"))
+            err_msg = sanitize_plain_text(
+                str(ack.get("message") or "Android handoff action did not complete."),
+                max_chars=240,
+            )
+            _append_audit(
+                audit_logger,
+                tool_name=tool_name,
+                args=arguments,
+                platform=platform,
+                actor=actor,
+                session_id=session_id,
+                outcome="EXECUTED_WITH_ERRORS",
+                decision_kind=effective_decision_kind,
+                latency_ms=lat,
+                security_tier=effective_tier,
+                nonce_id=effective_nonce_id,
+            )
+            return _hub_error_envelope(
+                tool_name,
+                platform=platform,
+                code=err_code,
+                message=err_msg,
+                latency_ms=lat,
+                security_tier=effective_tier,
+            )
+
+        if action == "ring_phone":
+            runtime_handoff.last_ring_monotonic = float(now_fn())
+            runtime_handoff.ring_active = True
+
+        ack_data = ack.get("data")
+        out_data: dict[str, Any] = dict(ack_data) if isinstance(ack_data, dict) else {}
+        out_data.setdefault("action", action)
+        if "url" in control_payload:
+            out_data.setdefault("url", control_payload["url"])
         _append_audit(
             audit_logger,
             tool_name=tool_name,
@@ -957,19 +1301,22 @@ async def execute_hub_tool(
             platform=platform,
             actor=actor,
             session_id=session_id,
-            outcome="EXECUTED_WITH_ERRORS",
+            outcome="EXECUTED_ALLOWED",
             decision_kind=effective_decision_kind,
             latency_ms=lat,
             security_tier=effective_tier,
             nonce_id=effective_nonce_id,
         )
-        return _hub_error_envelope(
-            tool_name,
+        return ToolResultEnvelope(
+            ok=True,
+            tool_name=tool_name,
             platform=platform,
-            code=ToolErrorCode.TARGET_NOT_FOUND,
-            message=msg,
-            latency_ms=lat,
             security_tier=effective_tier,
+            scheduling=SchedulingPolicy.WHEN_IDLE,
+            latency_ms=lat,
+            quarantined=True,
+            data=out_data,
+            error=None,
         )
 
     if isinstance(validated, NotificationsReplyInput):

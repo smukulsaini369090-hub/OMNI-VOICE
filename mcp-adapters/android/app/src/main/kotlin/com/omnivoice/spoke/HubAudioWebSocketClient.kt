@@ -184,6 +184,18 @@ class HubAudioWebSocketClient(
         )
     }
 
+    fun sendTelemetry(payloadJson: String): Boolean {
+        val ws = activeSocket.get() ?: return false
+        if (!connected.get() || payloadJson.isBlank()) return false
+        return ws.send(payloadJson)
+    }
+
+    fun sendControlAck(payloadJson: String): Boolean {
+        val ws = activeSocket.get() ?: return false
+        if (!connected.get() || payloadJson.isBlank()) return false
+        return ws.send(payloadJson)
+    }
+
     fun close() {
         shouldReconnect.set(false)
         connecting.set(false)

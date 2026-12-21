@@ -480,6 +480,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
 
     <footer class="hud-meta-footer">
       <span id="hud-connection-note">Connecting to Core Hub live stream...</span>
+      <span class="hud-badge" id="hud-android-telemetry" hidden></span>
       <a class="hud-btn" href="/" style="min-height: 44px;">Open Full Console</a>
     </footer>
   </main>
@@ -521,6 +522,7 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
 
       const islandEl = document.getElementById("hud-island");
       const orbEl = document.getElementById("hud-orb");
+      const androidTelemetryEl = document.getElementById("hud-android-telemetry");
       const stateEl = document.getElementById("hud-state-label");
       const modelEl = document.getElementById("hud-model-label");
       const muteBtn = document.getElementById("hud-mute-btn");
@@ -795,6 +797,22 @@ FLOATING_HUD_HTML = """<!DOCTYPE html>
           setSubtitle(last.role || "assistant", last.text || "", last.source || "Live");
         }
         updateWaveform(latestState.rms || 0, fsm, muted);
+        if (androidTelemetryEl) {
+          const tel = latestState.androidTelemetry;
+          if (tel && typeof tel === "object" && typeof tel.batteryPercent === "number") {
+            const netLabel =
+              tel.networkType === "wifi"
+                ? "Wi-Fi"
+                : (tel.networkType === "cellular" ? "Cellular" : "Offline");
+            const chargeLabel = tel.isCharging ? " · Charging" : "";
+            const telText = "Phone " + String(tel.batteryPercent) + "% · " + netLabel + chargeLabel;
+            androidTelemetryEl.textContent = telText;
+            androidTelemetryEl.hidden = false;
+          } else {
+            androidTelemetryEl.textContent = "";
+            androidTelemetryEl.hidden = true;
+          }
+        }
         renderApproval();
       }
 

@@ -65,7 +65,7 @@
   - **Targets:** `security-policy/security_policy/engine.py`, `core-hub/core_hub/{hub_tools,orchestrator,offline_fallback}.py`, `tests/unit/{test_hub_tools_reminders_knowledge,test_v2_memory_persona_reconnect,test_voice_routines,test_offline_speech_onnx,test_v212_continuity_and_reply}.py`
   - **Gate:** `uv run --no-sync python -m pytest tests/unit/test_hub_tools_reminders_knowledge.py tests/unit/test_v2_memory_persona_reconnect.py tests/unit/test_voice_routines.py tests/unit/test_offline_speech_onnx.py tests/unit/test_security_policy.py -v`
 
-- [ ] **Task 15 (D3): `device_telemetry`, Reliable `/ws/audio` `hubv1` Control, Instant `ring_phone` & Safe `send_url`/`send_clipboard`**
+- [x] **Task 15 (D3): `device_telemetry`, Reliable `/ws/audio` `hubv1` Control, Instant `ring_phone` & Safe `send_url`/`send_clipboard`**
   - **Targets:** `core-hub/core_hub/{app,orchestrator,hub_tools,mcp_router,offline_fallback,console,hud}.py`, `mcp-adapters/android/app/src/main/kotlin/com/omnivoice/spoke/{VoiceForegroundService,HubAudioWebSocketClient,ToolRegistry,MainActivity}.kt`, `tests/unit/test_v212_continuity_and_reply.py`, `mcp-adapters/android/app/src/test/kotlin/com/omnivoice/spoke/`
   - **Gate:** Python D3 TDD + Android `testDebugUnitTest`
 

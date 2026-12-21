@@ -31,8 +31,9 @@ from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from security_policy import (
+    issue_hub_paired_grant,
     redact_secrets,
     sanitize_plain_text,
     validate_custom_privacy_rule,
@@ -110,6 +111,15 @@ class _MemoryUpsertRequest(BaseModel):
     key: str = Field(min_length=1, max_length=80)
     value: str = Field(min_length=1, max_length=500)
     category: str = Field(default="preference", min_length=1, max_length=40)
+
+
+class _DeviceTelemetryPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", populate_by_name=True)
+
+    type: Literal["device_telemetry"] = "device_telemetry"
+    battery_percent: int = Field(alias="batteryPercent", ge=0, le=100)
+    is_charging: bool = Field(alias="isCharging")
+    network_type: Literal["wifi", "cellular", "none"] = Field(alias="networkType")
 
 
 class _WeatherSettingsRequest(BaseModel):
@@ -1352,6 +1362,7 @@ def create_app(
             "registeredSpokes": [
                 p.value for p in active_orchestrator.mcp_router.registered_platforms()
             ],
+            "androidTelemetry": active_orchestrator.android_telemetry,
             "toolCount": len(TOOL_REGISTRY),
             "keys": [
                 {
@@ -1928,6 +1939,7 @@ def create_app(
                 "outputDevice": cfg.output_device,
             },
             "spokes": active_orchestrator.mcp_router.spoke_metadata(),
+            "androidTelemetry": active_orchestrator.android_telemetry,
             "runtime": {
                 "fsmState": active_orchestrator.fsm.state.value,
                 "circuitState": active_orchestrator.circuit_breaker.state.value,
@@ -3946,10 +3958,26 @@ def create_app(
 
         await websocket.accept()
         conn_id = f"android_ws_{secrets.token_hex(6)}"
+        ws_loop = asyncio.get_running_loop()
+        ws_shared_secret = token or cfg.streamable_http_bearer_token
         await _acquire_android_audio_route(conn_id)
         audio_remainder = b""
         output_ready_event = asyncio.Event()
         vision_control_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
+        hub_control_queue: asyncio.Queue[str] = asyncio.Queue()
+        pending_control_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        ws_closed = False
+
+        def _signal_downlink_ready() -> None:
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is ws_loop:
+                output_ready_event.set()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    ws_loop.call_soon_threadsafe(output_ready_event.set)
 
         def _enqueue_vision_cmd(cmd_text: str) -> None:
             if vision_control_queue.full():
@@ -3957,7 +3985,50 @@ def create_app(
                     vision_control_queue.get_nowait()
             with contextlib.suppress(asyncio.QueueFull):
                 vision_control_queue.put_nowait(cmd_text)
-            output_ready_event.set()
+            _signal_downlink_ready()
+
+        async def _ws_send_android_control(
+            action: str, payload: dict[str, Any], timeout_s: float = 3.0
+        ) -> dict[str, Any]:
+            if ws_closed:
+                return {
+                    "ok": False,
+                    "errorCode": "TARGET_NOT_FOUND",
+                    "message": "Android phone disconnected.",
+                }
+            req_id = f"ctrl_{secrets.token_hex(8)}"
+            frame: dict[str, Any] = {
+                "type": "hub_control",
+                "requestId": req_id,
+                "action": action,
+                "payload": payload,
+            }
+            if ws_shared_secret:
+                frame["authGrant"] = issue_hub_paired_grant(
+                    f"hub_control:{action}",
+                    payload,
+                    shared_secret=ws_shared_secret,
+                    ttl_seconds=15,
+                )
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            pending_control_futures[req_id] = fut
+            hub_control_queue.put_nowait(json.dumps(frame))
+            _signal_downlink_ready()
+            try:
+                return await asyncio.wait_for(fut, timeout=max(0.5, min(float(timeout_s), 3.0)))
+            except TimeoutError:
+                pending_control_futures.pop(req_id, None)
+                return {
+                    "ok": False,
+                    "errorCode": "TIMEOUT",
+                    "message": "Android phone did not confirm the action within 3 seconds.",
+                }
+
+        register_ctrl = getattr(active_orchestrator, "register_android_control_sender", None)
+        unregister_ctrl = getattr(active_orchestrator, "unregister_android_control_sender", None)
+        if callable(register_ctrl):
+            register_ctrl(_ws_send_android_control)
 
         register_waiter = getattr(active_orchestrator, "register_output_audio_waiter", None)
         unregister_waiter = getattr(active_orchestrator, "unregister_output_audio_waiter", None)
@@ -3992,6 +4063,10 @@ def create_app(
             subscribe_ui(_on_ws_audio_ui_event)
 
         async def _flush_ws_downlink(max_chunks: int | None = None) -> None:
+            while not hub_control_queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    hub_ctrl_text = hub_control_queue.get_nowait()
+                    await websocket.send_text(hub_ctrl_text)
             while not vision_control_queue.empty():
                 with contextlib.suppress(asyncio.QueueEmpty):
                     ctrl_text = vision_control_queue.get_nowait()
@@ -4094,6 +4169,53 @@ def create_app(
                                     await websocket.send_text(
                                         json.dumps({"type": "pong", "ts": time.time()})
                                     )
+                                elif ev_type == "device_telemetry":
+                                    try:
+                                        tel = _DeviceTelemetryPayload.model_validate(event)
+                                    except ValidationError:
+                                        await websocket.send_text(
+                                            json.dumps(
+                                                {
+                                                    "type": "device_telemetry_ack",
+                                                    "ok": False,
+                                                    "error": "Invalid telemetry payload",
+                                                }
+                                            )
+                                        )
+                                    else:
+                                        updater = getattr(
+                                            active_orchestrator, "update_android_telemetry", None
+                                        )
+                                        accepted, rate_limited = (
+                                            updater(
+                                                battery_percent=tel.battery_percent,
+                                                is_charging=tel.is_charging,
+                                                network_type=tel.network_type,
+                                            )
+                                            if callable(updater)
+                                            else (False, False)
+                                        )
+                                        await websocket.send_text(
+                                            json.dumps(
+                                                {
+                                                    "type": "device_telemetry_ack",
+                                                    "ok": accepted,
+                                                    "rateLimited": rate_limited,
+                                                }
+                                            )
+                                        )
+                                elif ev_type == "control_ack":
+                                    ack_req_id = str(event.get("requestId") or "").strip()
+                                    fut = pending_control_futures.pop(ack_req_id, None)
+                                    if fut is not None and not fut.done():
+                                        fut.set_result(
+                                            {
+                                                "ok": bool(event.get("ok", False)),
+                                                "data": event.get("data"),
+                                                "errorCode": event.get("errorCode"),
+                                                "message": str(event.get("message") or ""),
+                                            }
+                                        )
                                 elif ev_type == "vision_control":
                                     req_mode = str(event.get("mode") or "off").strip().lower()
                                     if req_mode not in {"camera", "off"}:
@@ -4176,6 +4298,19 @@ def create_app(
         except Exception as exc:
             _LOGGER.warning("ws_audio.error", error=str(exc))
         finally:
+            ws_closed = True
+            if callable(unregister_ctrl):
+                unregister_ctrl(_ws_send_android_control)
+            for req_id, fut in list(pending_control_futures.items()):
+                pending_control_futures.pop(req_id, None)
+                if not fut.done():
+                    fut.set_result(
+                        {
+                            "ok": False,
+                            "errorCode": "TARGET_NOT_FOUND",
+                            "message": "Android phone disconnected.",
+                        }
+                    )
             if callable(unsubscribe_ui):
                 unsubscribe_ui(_on_ws_audio_ui_event)
             if has_output_waiter and callable(unregister_waiter):
@@ -4188,6 +4323,10 @@ def create_app(
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await pending_task
             await _release_android_audio_route(conn_id)
+            if not active_android_audio_ids:
+                clear_tel = getattr(active_orchestrator, "clear_android_telemetry", None)
+                if callable(clear_tel):
+                    clear_tel()
             if (
                 not active_android_audio_ids
                 and getattr(active_orchestrator, "vision_mode", "off") == "camera"

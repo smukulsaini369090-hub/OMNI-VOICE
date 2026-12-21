@@ -1493,6 +1493,7 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
       <div class="sidebar-footer">
         <div><span>Protocol</span> <span class="mono" id="sb-proto">-</span></div>
         <div><span>Active Device</span> <span class="mono" id="sb-spoke">-</span></div>
+        <div id="sb-spoke-telemetry-row" hidden><span>Phone Status</span> <span class="mono" id="sb-spoke-telemetry">-</span></div>
         <div><span>Available Tools</span> <span class="mono" id="sb-tools">21</span></div>
         <div><span>Shortcuts</span> <span class="mono" id="sb-hotkeys">Ctrl+Shift+M / Space</span></div>
       </div>
@@ -2975,6 +2976,20 @@ OPERATOR_CONSOLE_HTML = """<!DOCTYPE html>
         document.getElementById("sb-proto").textContent = String(data.mcpProtocolVersion || "2025-03-26");
         const spokes = Array.isArray(data.registeredSpokes) ? data.registeredSpokes : [];
         document.getElementById("sb-spoke").textContent = spokes.length ? spokes.join(", ") : "None connected";
+        const telRow = document.getElementById("sb-spoke-telemetry-row");
+        const telEl = document.getElementById("sb-spoke-telemetry");
+        if (telRow && telEl) {
+          const tel = data.androidTelemetry;
+          if (tel && typeof tel === "object" && typeof tel.batteryPercent === "number") {
+            const netLabel = tel.networkType === "wifi" ? "Wi-Fi" : (tel.networkType === "cellular" ? "Cellular" : "Offline");
+            const chargeLabel = tel.isCharging ? " · Charging" : "";
+            telEl.textContent = String(tel.batteryPercent) + "% · " + netLabel + chargeLabel;
+            telRow.hidden = false;
+          } else {
+            telEl.textContent = "-";
+            telRow.hidden = true;
+          }
+        }
         if (data.toolCount !== undefined) {
           document.getElementById("sb-tools").textContent = String(data.toolCount);
         }

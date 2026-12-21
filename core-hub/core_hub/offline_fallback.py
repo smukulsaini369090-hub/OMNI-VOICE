@@ -51,6 +51,9 @@ from shared_contracts import (
 
 from core_hub.config import HubSettings
 from core_hub.hub_tools import (
+    AndroidControlSenderFn,
+    HandoffRuntimeState,
+    HostClipboardReaderFn,
     build_hub_ollama_tools,
     execute_hub_tool,
     is_hub_tool,
@@ -857,6 +860,24 @@ def format_tool_result_for_speech(
         if state in {"on", "off"}:
             return detail or f"{label} {state} kar diya."
         return detail or f"{label} update kar diya."
+
+    if tool_name == "device.handoff":
+        action = str(data.get("action") or "")
+        if action == "ring_phone":
+            dnd_note = (
+                " Note: Do Not Disturb or silent mode is enabled on your phone, "
+                "so volume may follow alarm settings."
+                if data.get("dndOrSilentActive")
+                else ""
+            )
+            return sanitize_speech_first_reply(f"Ringing your phone now.{dnd_note}")
+        if action == "stop_ringing":
+            return "Stopped ringing your phone."
+        if action == "send_url":
+            return "Sent that link to your phone."
+        if action == "send_clipboard":
+            return "Copied that text to your phone clipboard."
+        return "Completed phone handoff."
 
     friendly = tool_name.replace(".", " ").replace("_", " ")
     return sanitize_speech_first_reply(f"Completed {friendly}.")
@@ -2416,6 +2437,10 @@ class OfflineCircuitBreaker:
         spokes_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         knowledge_store: Any | None = None,
         reminder_scheduler: Any | None = None,
+        android_control_sender: AndroidControlSenderFn | None = None,
+        host_clipboard_reader: HostClipboardReaderFn | None = None,
+        handoff_state: HandoffRuntimeState | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> OfflineTurnResult:
         """Run offline STT -> Ollama -> PolicyEngine -> McpRouter -> Piper TTS turn."""
         if transcript_override is not None:
@@ -2635,6 +2660,12 @@ class OfflineCircuitBreaker:
                                         reminder_scheduler=reminder_scheduler,
                                         security_tier=p_dec.tier,
                                         nonce_id=confirmation_nonce,
+                                        android_control_sender=android_control_sender,
+                                        host_clipboard_reader=host_clipboard_reader,
+                                        handoff_state=handoff_state,
+                                        clock_fn=clock_fn,
+                                        foreground_process=foreground_process,
+                                        foreground_window_title=foreground_window_title,
                                     )
                                 spec = TOOL_REGISTRY.get(s_tool)
                                 return await mcp_router.dispatch(
@@ -2698,6 +2729,12 @@ class OfflineCircuitBreaker:
                         reminder_scheduler=reminder_scheduler,
                         security_tier=policy_decision.tier,
                         nonce_id=confirmation_nonce,
+                        android_control_sender=android_control_sender,
+                        host_clipboard_reader=host_clipboard_reader,
+                        handoff_state=handoff_state,
+                        clock_fn=clock_fn,
+                        foreground_process=foreground_process,
+                        foreground_window_title=foreground_window_title,
                     )
                 else:
                     spec = TOOL_REGISTRY.get(active_tool)

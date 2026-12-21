@@ -8,11 +8,20 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
@@ -26,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,9 +44,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -67,6 +79,8 @@ internal interface ManagedAudioWsClient {
     fun sendUplinkPcm(frame640: ByteArray): Boolean
     fun sendVisionControl(mode: String): Boolean
     fun sendVisionFrame(jpegBytes: ByteArray, facing: String): Boolean
+    fun sendTelemetry(payloadJson: String): Boolean = false
+    fun sendControlAck(payloadJson: String): Boolean = false
 }
 
 internal class HubConnectionCoordinator(
@@ -237,6 +251,20 @@ class VoiceForegroundService : Service() {
     private lateinit var audioStreamEngine: AudioStreamEngine
     private lateinit var wakeWordBridge: WakeWordBridge
     private lateinit var toolRegistry: ToolRegistry
+    private val telemetryTracker = DeviceTelemetryTracker()
+    private val controlNonceManager = AndroidNonceManager()
+    @Volatile
+    private var ringMediaPlayer: MediaPlayer? = null
+    @Volatile
+    private var ringAutoStopJob: Job? = null
+    @Volatile
+    private var telemetryLoopJob: Job? = null
+    private val phoneRingController: PhoneRingController by lazy {
+        PhoneRingController(
+            onStartAudio = { startPhoneRingPlayback() },
+            onStopAudio = { stopPhoneRingPlayback() },
+        )
+    }
     private val audioWsClient: ManagedAudioWsClient?
         get() = hubCoordinator.activeAudioWsClient()
     @Volatile
@@ -277,6 +305,11 @@ class VoiceForegroundService : Service() {
                     },
                     onStateChanged = { state, reason ->
                         wsStatusState.value = state
+                        if (state == WsConnectionState.CONNECTED) {
+                            emitDeviceTelemetryNow()
+                        } else if (state == WsConnectionState.DISCONNECTED || state == WsConnectionState.ERROR) {
+                            telemetryTracker.reset()
+                        }
                         refreshForegroundNotification()
                         notifySystemSurfaces(applicationContext)
                         if (
@@ -304,6 +337,10 @@ class VoiceForegroundService : Service() {
                     override fun sendVisionControl(mode: String) = realWs.sendVisionControl(mode)
                     override fun sendVisionFrame(jpegBytes: ByteArray, facing: String) =
                         realWs.sendVisionFrame(jpegBytes, facing)
+                    override fun sendTelemetry(payloadJson: String) =
+                        realWs.sendTelemetry(payloadJson)
+                    override fun sendControlAck(payloadJson: String) =
+                        realWs.sendControlAck(payloadJson)
                 }
             },
             onTlsConfigError = {
@@ -412,6 +449,11 @@ class VoiceForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_STOP_RINGING -> {
+                phoneRingController.stopRing()
+                cancelNotificationById(RING_NOTIFICATION_ID)
+                return if (running.get()) START_STICKY else START_NOT_STICKY
+            }
             ACTION_RECONNECT_HUB -> {
                 val stored = readEncryptedHubConfig()
                 if (!stored.hubUrl.isNullOrBlank() && !stored.bearerToken.isNullOrBlank()) {
@@ -480,6 +522,12 @@ class VoiceForegroundService : Service() {
             uplinkLoopJob = serviceScope.launch {
                 audioStreamEngine.startCaptureLoop(this)
             }
+            telemetryLoopJob = serviceScope.launch {
+                while (isActive && running.get()) {
+                    emitDeviceTelemetryNow()
+                    delay(15_000L)
+                }
+            }
             notifySystemSurfaces(applicationContext)
         }
 
@@ -526,9 +574,18 @@ class VoiceForegroundService : Service() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                emitDeviceTelemetryNow()
                 if (running.get() && wsStatusState.value != WsConnectionState.CONNECTED) {
                     triggerAutoDiscoveryIfNeeded("Wi-Fi / network changed")
                 }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                emitDeviceTelemetryNow()
+            }
+
+            override fun onLost(network: Network) {
+                emitDeviceTelemetryNow()
             }
         }
         runCatching {
@@ -630,6 +687,330 @@ class VoiceForegroundService : Service() {
                         visionFramesSentState.value = sentCount
                     }
                 }
+                "hub_control" -> {
+                    serviceScope.launch(Dispatchers.IO) {
+                        processSignedHubControl(rawMsg)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun emitDeviceTelemetryNow() {
+        val ws = audioWsClient ?: return
+        if (!ws.isConnected()) return
+        val batIntent = runCatching {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0 && scale > 0) ((level * 100) / scale).coerceIn(0, 100) else 0
+        val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        val netType = when {
+            caps == null -> "none"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            else -> "none"
+        }
+        val payload = telemetryTracker.maybeBuildPayload(
+            batteryPercent = pct,
+            isCharging = charging,
+            networkType = netType,
+        ) ?: return
+        ws.sendTelemetry(payload.toString())
+    }
+
+    private fun hasPostNotificationsPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun cancelNotificationById(notificationId: Int) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        nm.cancel(notificationId)
+    }
+
+    private fun ensureAlertChannel(channelId: String, title: String, importance: Int) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val ch = NotificationChannel(channelId, title, importance)
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun isDndOrSilentActive(): Boolean {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val dndOn = nm != null && nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL &&
+            nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val ringerSilent = am != null && am.ringerMode != AudioManager.RINGER_MODE_NORMAL
+        return dndOn || ringerSilent
+    }
+
+    private fun startPhoneRingPlayback() {
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        val player = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build(),
+            )
+            isLooping = true
+            setDataSource(applicationContext, uri)
+            prepare()
+            start()
+        }
+        ringMediaPlayer = player
+        ringAutoStopJob?.cancel()
+        ringAutoStopJob = serviceScope.launch {
+            delay(10_000L)
+            stopPhoneRingPlayback()
+            phoneRingController.markRingAutoFinished()
+            cancelNotificationById(RING_NOTIFICATION_ID)
+        }
+        if (hasPostNotificationsPermission()) {
+            ensureAlertChannel(
+                ALERT_CHANNEL_ID,
+                "OMNI-VOICE Continuity & Alerts",
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            val stopIntent = Intent(this, VoiceForegroundService::class.java).apply {
+                action = ACTION_STOP_RINGING
+            }
+            val stopPending = PendingIntent.getService(
+                this,
+                201,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_omni_voice)
+                .setContentTitle("Finding Phone")
+                .setContentText("Ringing from OMNI-VOICE PC")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Stop Ringing",
+                    stopPending,
+                )
+                .build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                ?.notify(RING_NOTIFICATION_ID, notif)
+        }
+    }
+
+    private fun stopPhoneRingPlayback() {
+        ringAutoStopJob?.cancel()
+        ringAutoStopJob = null
+        val player = ringMediaPlayer
+        ringMediaPlayer = null
+        if (player != null) {
+            runCatching {
+                if (player.isPlaying) {
+                    player.stop()
+                }
+            }
+            runCatching { player.release() }
+        }
+    }
+
+    private fun sendControlAckFrame(
+        requestId: String,
+        ok: Boolean,
+        errorCode: String? = null,
+        message: String = "",
+        data: kotlinx.serialization.json.JsonObject? = null,
+    ) {
+        val ack = buildJsonObject {
+            put("type", "control_ack")
+            put("requestId", requestId)
+            put("ok", ok)
+            if (errorCode != null) put("errorCode", errorCode)
+            if (message.isNotEmpty()) put("message", message)
+            if (data != null) put("data", data)
+        }
+        audioWsClient?.sendControlAck(ack.toString())
+    }
+
+    private suspend fun processSignedHubControl(rawMsg: String) {
+        val secret = activeBearerToken.get()?.takeIf { it.isNotBlank() }
+            ?: readEncryptedHubConfig().bearerToken
+        val parsed = HubControlSecurity.verifyAndParse(
+            rawJson = rawMsg,
+            nonceManager = controlNonceManager,
+            sharedSecret = secret,
+        )
+        if (!parsed.ok) {
+            if (parsed.requestId.isNotEmpty()) {
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = false,
+                    errorCode = parsed.errorCode,
+                    message = parsed.message,
+                )
+            }
+            return
+        }
+        when (parsed.action) {
+            "ring_phone" -> {
+                val res = phoneRingController.tryStartRing()
+                val dndActive = isDndOrSilentActive()
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = res.started,
+                    errorCode = res.errorCode,
+                    message = res.message,
+                    data = buildJsonObject {
+                        put("action", "ring_phone")
+                        put("ringing", res.started)
+                        put("dndOrSilentActive", dndActive)
+                    },
+                )
+            }
+            "stop_ringing" -> {
+                phoneRingController.stopRing()
+                cancelNotificationById(RING_NOTIFICATION_ID)
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = true,
+                    message = "Stopped ringing phone.",
+                    data = buildJsonObject {
+                        put("action", "stop_ringing")
+                        put("ringing", false)
+                    },
+                )
+            }
+            "send_url" -> {
+                val urlStr = parsed.payload["url"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (!PublicHttpsUrlValidator.isPublicHost(urlStr)) {
+                    sendControlAckFrame(
+                        requestId = parsed.requestId,
+                        ok = false,
+                        errorCode = "POLICY_TIER_3_BLOCKED",
+                        message = "Blocked unsafe or non-public URL.",
+                    )
+                    return
+                }
+                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (MainActivity.isForegrounded.get()) {
+                    val launched = runCatching { startActivity(viewIntent) }.isSuccess
+                    sendControlAckFrame(
+                        requestId = parsed.requestId,
+                        ok = launched,
+                        errorCode = if (launched) null else "INTERNAL_ERROR",
+                        message = if (launched) "Opened link on phone." else "Could not open browser.",
+                        data = buildJsonObject {
+                            put("action", "send_url")
+                            put("url", urlStr)
+                            put("openedDirectly", launched)
+                        },
+                    )
+                    return
+                }
+                if (!hasPostNotificationsPermission()) {
+                    sendControlAckFrame(
+                        requestId = parsed.requestId,
+                        ok = false,
+                        errorCode = "PERMISSION_REQUIRED",
+                        message = "Notification permission is needed to open sent links while app is in background.",
+                    )
+                    return
+                }
+                ensureAlertChannel(
+                    ALERT_CHANNEL_ID,
+                    "OMNI-VOICE Continuity & Alerts",
+                    NotificationManager.IMPORTANCE_HIGH,
+                )
+                val openPending = PendingIntent.getActivity(
+                    this,
+                    202,
+                    viewIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val hostLabel = runCatching { Uri.parse(urlStr).host }.getOrNull() ?: "link"
+                val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_omni_voice)
+                    .setContentTitle("Link from OMNI-VOICE PC")
+                    .setContentText("Tap Open Link to open $hostLabel")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(openPending)
+                    .addAction(
+                        android.R.drawable.ic_menu_view,
+                        "Open Link",
+                        openPending,
+                    )
+                    .build()
+                (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                    ?.notify(URL_NOTIFICATION_ID, notif)
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = true,
+                    message = "Sent Open Link notification to phone.",
+                    data = buildJsonObject {
+                        put("action", "send_url")
+                        put("url", urlStr)
+                        put("notified", true)
+                    },
+                )
+            }
+            "send_clipboard" -> {
+                val clipText = parsed.payload["text"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (clipText.isEmpty()) {
+                    sendControlAckFrame(
+                        requestId = parsed.requestId,
+                        ok = false,
+                        errorCode = "VALIDATION_ERROR",
+                        message = "Clipboard handoff text cannot be blank.",
+                    )
+                    return
+                }
+                val handler = android.os.Handler(mainLooper)
+                val outcome = kotlin.coroutines.suspendCoroutine<BridgeExecutionOutcome> { cont ->
+                    handler.post {
+                        val res = runCatching {
+                            RealAndroidPlatformBridge(applicationContext).clipboardManage("write", clipText)
+                        }.getOrElse { exc ->
+                            BridgeExecutionOutcome(
+                                ok = false,
+                                securityTier = SecurityTier.TIER_2,
+                                error = ToolErrorPayload(
+                                    code = ToolErrorCode.INTERNAL_ERROR.wireValue,
+                                    message = exc.message ?: "Clipboard write failed",
+                                    retryable = false,
+                                ),
+                            )
+                        }
+                        cont.resumeWith(Result.success(res))
+                    }
+                }
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = outcome.ok,
+                    errorCode = outcome.error?.code,
+                    message = outcome.error?.message ?: "Copied text to phone clipboard.",
+                    data = buildJsonObject {
+                        put("action", "send_clipboard")
+                    },
+                )
+            }
+            else -> {
+                sendControlAckFrame(
+                    requestId = parsed.requestId,
+                    ok = false,
+                    errorCode = "UNSUPPORTED_ON_PLATFORM",
+                    message = "Unsupported hub_control action: ${parsed.action}",
+                )
             }
         }
     }
@@ -733,6 +1114,9 @@ class VoiceForegroundService : Service() {
         }
         hubConnectJob?.cancel()
         hubConnectJob = null
+        telemetryLoopJob?.cancel()
+        telemetryLoopJob = null
+        stopPhoneRingPlayback()
         serverRequestStreamJob?.cancel()
         serverRequestStreamJob = null
         uplinkLoopJob?.cancel()
@@ -813,8 +1197,12 @@ class VoiceForegroundService : Service() {
     companion object {
         const val NOTIFICATION_CHANNEL_ID: String = "omni_voice_mic_channel"
         const val NOTIFICATION_ID: Int = 1001
+        const val ALERT_CHANNEL_ID: String = "omni_voice_alert_channel"
+        const val RING_NOTIFICATION_ID: Int = 1002
+        const val URL_NOTIFICATION_ID: Int = 1003
         const val ACTION_TOGGLE_MUTE: String = "com.omnivoice.spoke.ACTION_TOGGLE_MUTE"
         const val ACTION_STOP_SPOKE: String = "com.omnivoice.spoke.ACTION_STOP_SPOKE"
+        const val ACTION_STOP_RINGING: String = "com.omnivoice.spoke.ACTION_STOP_RINGING"
         const val ACTION_RECONNECT_HUB: String = "com.omnivoice.spoke.ACTION_RECONNECT_HUB"
         const val ACTION_TOGGLE_DIRECT_TALK: String = "com.omnivoice.spoke.ACTION_TOGGLE_DIRECT_TALK"
         const val ACTION_SET_DIRECT_TALK: String = "com.omnivoice.spoke.ACTION_SET_DIRECT_TALK"
