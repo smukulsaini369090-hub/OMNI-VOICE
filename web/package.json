@@ -13,20 +13,20 @@
   },
   "dependencies": {
     "lucide-react": "^0.577.0",
-    "next": "^16.1.6",
+    "next": "^16.5.3",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
-    "three": "^0.183.2",
+    "three": "^0.188.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
-    "@playwright/test": "^1.66.0",
+    "@biomejs/biome": "^2.6.11",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.1.18",
     "@types/node": "^22.15.30",
-    "@types/react": "^19.2.14",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.14",
-    "@types/three": "^0.183.1",
+    "@types/three": "^0.188.0",
     "tailwindcss": "^4.1.18",
     "typescript": "^5.8.3",
     "vitest": "^5.1.2"
